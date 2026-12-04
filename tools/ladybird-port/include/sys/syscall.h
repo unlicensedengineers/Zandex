@@ -11,6 +11,8 @@
 #define SYS_rt_sigprocmask 14
 #define SYS_mremap 25
 #define SYS_madvise 28
+#define SYS_capget 125
+#define SYS_capset 126
 #define SYS_gettid 186
 #define SYS_tkill 200
 #define SYS_futex 202

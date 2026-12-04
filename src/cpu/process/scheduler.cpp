@@ -978,6 +978,21 @@ void Scheduler::wakeParentOf(Process* process) {
         return;
     }
 
+    // A dead process that wait() can report only now (a CPU was still on its
+    // stack, or its threads were still dying) gets its SIGCHLD again: a parent
+    // that polls with WNOHANG from its SIGCHLD handler (libuv) found nothing
+    // at the first one and would never look again.
+    if (!process->isThread() && process->getState() == ProcessState::Terminated &&
+        !hasOtherThreads(process)) {
+        Process* parent = getProcessByPID(process->getParentPID());
+        if (parent && parent->getState() != ProcessState::Terminated) {
+            const int sig = process->termSignal;
+            const SignalInfo info{sig ? CLD_KILLED : CLD_EXITED,
+                                  static_cast<int32_t>(process->getPID()), process->getUID(),
+                                  sig ? sig : (process->getExitCode() & 0xFF), 0};
+            parent->sendSignal(SIGCHLD, &info);
+        }
+    }
     wakeThreadsOf(process->getParentPID());
 }
 
@@ -1058,7 +1073,26 @@ void Scheduler::wakeAllBlockedProcesses() {
     wakeChannel(nullptr);
 }
 
+namespace {
+constexpr uint32_t kGenerationSlots = 1024;
+uint64_t gChannelGenerations[kGenerationSlots];
+uint64_t gEveryChannelGeneration;
+uint32_t generationSlot(const void* channel) {
+    return static_cast<uint32_t>((reinterpret_cast<uint64_t>(channel) >> 4) % kGenerationSlots);
+}
+}  // namespace
+
+uint64_t Scheduler::channelGeneration(const void* channel) {
+    return gChannelGenerations[generationSlot(channel)] + gEveryChannelGeneration;
+}
+
 void Scheduler::wakeChannel(const void* a, const void* b) {
+    if (!a) {
+        gEveryChannelGeneration++;
+    } else {
+        gChannelGenerations[generationSlot(a)]++;
+        if (b) gChannelGenerations[generationSlot(b)]++;
+    }
     const uint64_t nowMs = time_get_uptime_ms();
     Process* process = allProcessesHead;
     while (process) {

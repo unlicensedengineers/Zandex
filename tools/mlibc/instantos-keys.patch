@@ -1,0 +1,13 @@
+--- a/options/internal/generic/threads.cpp
++++ b/options/internal/generic/threads.cpp
+@@ -295,8 +295,9 @@
+ 				key_mutex_.unlock();
+ 
+ 				if (dtor) {
+-					dtor(v);
++					// POSIX: a key's value is null when its destructor runs (abseil asserts it).
+ 					(*self->localKeys)[i].value = nullptr;
++					dtor(v);
+ 				}
+ 			}
+ 		}

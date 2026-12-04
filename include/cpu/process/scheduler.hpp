@@ -48,6 +48,9 @@ public:
     // Like it, but only for the threads waiting for `a` or `b` (or for anything;
     // see Process::beginWaitChannels). `a` must not be null.
     void wakeChannel(const void* a, const void* b = nullptr);
+    // Changes whenever `channel` has been woken (or everything was): how
+    // epoll's edge-triggered interests see that something happened since.
+    static uint64_t channelGeneration(const void* channel);
     // exec: sends SIGKILL to every other thread sharing proc's address space
     // and kicks the CPUs running them. True while any such thread has not
     // been reaped yet (its teardown still unmaps from the shared space).

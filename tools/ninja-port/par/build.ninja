@@ -1,0 +1,10 @@
+rule wait
+  command = sleep 2 && touch $out
+build s1: wait
+build s2: wait
+build s3: wait
+build s4: wait
+build s5: wait
+build s6: wait
+build s7: wait
+build s8: wait

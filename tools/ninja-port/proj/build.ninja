@@ -1,0 +1,78 @@
+# tools/run-ninja-check.sh: copies, a join, a count, a pool, a response file, restat.
+ninja_required_version = 1.10
+builddir = out
+rule copy
+  command = cp $in $out
+  description = COPY $out
+rule join
+  command = cat $in > $out
+rule count
+  command = wc -l < $in | tr -d ' ' > $out
+pool one
+  depth = 1
+rule serial
+  command = echo begin >> out/serial.log && sleep 1 && echo end >> out/serial.log && touch $out
+  pool = one
+rule rsp
+  command = cat $out.rsp > $out
+  rspfile = $out.rsp
+  rspfile_content = $words
+rule same
+  command = echo fixed > $out.tmp && if cmp -s $out.tmp $out; then rm $out.tmp; else mv $out.tmp $out; fi
+  restat = 1
+
+build out/in1.o: copy in1.txt
+build out/in2.o: copy in2.txt
+build out/in3.o: copy in3.txt
+build out/in4.o: copy in4.txt
+build out/in5.o: copy in5.txt
+build out/in6.o: copy in6.txt
+build out/in7.o: copy in7.txt
+build out/in8.o: copy in8.txt
+build out/in9.o: copy in9.txt
+build out/in10.o: copy in10.txt
+build out/in11.o: copy in11.txt
+build out/in12.o: copy in12.txt
+build out/in13.o: copy in13.txt
+build out/in14.o: copy in14.txt
+build out/in15.o: copy in15.txt
+build out/in16.o: copy in16.txt
+build out/in17.o: copy in17.txt
+build out/in18.o: copy in18.txt
+build out/in19.o: copy in19.txt
+build out/in20.o: copy in20.txt
+build out/in21.o: copy in21.txt
+build out/in22.o: copy in22.txt
+build out/in23.o: copy in23.txt
+build out/in24.o: copy in24.txt
+build out/in25.o: copy in25.txt
+build out/in26.o: copy in26.txt
+build out/in27.o: copy in27.txt
+build out/in28.o: copy in28.txt
+build out/in29.o: copy in29.txt
+build out/in30.o: copy in30.txt
+build out/in31.o: copy in31.txt
+build out/in32.o: copy in32.txt
+build out/in33.o: copy in33.txt
+build out/in34.o: copy in34.txt
+build out/in35.o: copy in35.txt
+build out/in36.o: copy in36.txt
+build out/in37.o: copy in37.txt
+build out/in38.o: copy in38.txt
+build out/in39.o: copy in39.txt
+build out/in40.o: copy in40.txt
+build out/all.txt: join out/in1.o out/in2.o out/in3.o out/in4.o out/in5.o out/in6.o out/in7.o out/in8.o $
+    out/in9.o out/in10.o out/in11.o out/in12.o out/in13.o out/in14.o out/in15.o out/in16.o out/in17.o $
+    out/in18.o out/in19.o out/in20.o out/in21.o out/in22.o out/in23.o out/in24.o out/in25.o out/in26.o $
+    out/in27.o out/in28.o out/in29.o out/in30.o out/in31.o out/in32.o out/in33.o out/in34.o out/in35.o $
+    out/in36.o out/in37.o out/in38.o out/in39.o out/in40.o
+build out/count.txt: count out/all.txt
+build out/s1: serial
+build out/s2: serial
+build out/s3: serial
+build out/rsp.txt: rsp
+  words = alpha beta gamma
+build out/same.txt: same same.in
+build out/same.copy: copy out/same.txt
+build all: phony out/count.txt out/s1 out/s2 out/s3 out/rsp.txt out/same.copy
+default all

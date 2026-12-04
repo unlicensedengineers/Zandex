@@ -53,10 +53,13 @@ fi
 # thread's block, not on every access.
 # instantos-stdio-lock.patch: a lock on the list of open FILEs (threads opening
 # and closing files at once broke it: getaddrinfo reads /etc/hosts).
+# instantos-keys.patch: a thread key's value is null before its destructor runs
+# (POSIX; abseil in Node.js asserts it and aborted at exit).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
-             "$ROOT/tools/mlibc/instantos-tls.patch" "$ROOT/tools/mlibc/instantos-stdio-lock.patch"; do
+             "$ROOT/tools/mlibc/instantos-tls.patch" "$ROOT/tools/mlibc/instantos-stdio-lock.patch" \
+             "$ROOT/tools/mlibc/instantos-keys.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

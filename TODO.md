@@ -493,8 +493,25 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
 - [ ] Drivers: "For this PC" (match `devices=` against PCI ids), `modload` after install
 - [ ] Touchpoints: start menu STORE results, toasts, the taskbar tile's progress, Settings › Installed apps, Files
 - [ ] Updates when idle; pause/cancel a download; the space check before one; screenshots on item pages
-- [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird and gcc are published
+- [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird, gcc, Lua 5.4.8 (`tools/build-lua.sh`, `tools/run-lua-check.sh`) and Ninja 1.13.1 (`tools/build-ninja.sh`, `tools/run-ninja-check.sh`) are published
+- [ ] A FIFO opened O_RDWR cannot be written (`openFifo` in `fs.cpp` makes it a read end): Ninja's FIFO jobserver client gets no slots under `make --jobserver-style=fifo` (the `GAP:` line of `tools/run-ninja-check.sh`)
 - [ ] The PC: try it by hand (Ladybird and gcc from the Store on the installed system)
+
+## V8, Node.js, then Chromium (started 2026-12-04)
+
+The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses Ladybird itself).
+
+- [x] V8 13.6.233.17 cross-built on hippo (`tools/v8-port`), `d8` in the OS: start, basics, WebAssembly, the optimizing compilers, Intl (5/5, KVM).
+- [x] epoll and eventfd in the kernel (`src/cpu/syscall/epoll.cpp`), 38 checks (`tools/epoll-test`), WHPX and KVM.
+- [x] Node.js 24.23.0 (`tools/node-port`) builds and runs in the OS (12-04, KVM, 5/5): start, files, timers, zlib, crypto, modules, Intl; child processes, pipes, kill, signal handlers, worker threads; TCP, HTTP, fetch, UDP, unix sockets.
+- [ ] Node, still open: `os.cpus()` is empty (no `/proc/cpuinfo`), `fs.watch` (inotify answers ENOSYS), HTTPS to real sites, npm, the shell check (the suite image has no `/bin/sh`), start-up takes ~0.3 s without the snapshot.
+- [ ] A loopback TCP stream's queue has no limit (a long write is queued whole, in 64 KiB pieces): add backpressure.
+- [ ] A child's stderr printed nothing after exec in `tools/node-port/probe.c` (fd 2 kept, fds 0/1 a socket): look.
+- [ ] Node's start-up snapshot (left out of the cross build; make it in the OS or under KVM).
+- [ ] V8's own tests (mjsunit) in the OS; the V8 sandbox (off).
+- [ ] Store items: `d8`, `node`.
+- [ ] PC test.
+- [ ] Chromium: content shell first; needs a windowing backend (Ozone) of ours, the GPU process on Vulkan/GL, sandbox off.
 
 ## Desktop polish (paused 2026-10-28)
 

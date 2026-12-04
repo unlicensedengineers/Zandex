@@ -94,10 +94,15 @@ FLAGS="-nostdlibinc -isystem $MLIBC_ROOT/include -D_GNU_SOURCE -fPIC -fno-stack-
 # LIBCXX_FULL=1 (the Ladybird port): localization, wide characters and filesystem,
 # shared as well as static, built with the port's compiler wrappers so that the
 # C++ programs and libraries of one system share one libc++.
+# LIBCXX_PREFIX installs it elsewhere than the sysroot (tools/build-ninja.sh:
+# build/libcxx-full, so the sysroot's own libc++ stays as it is), with
+# LIBCXX_CCW a folder holding instantos-cc and instantos-c++ (links to the
+# port's wrapper) and LIBCXX_OBJ the build folder.
 if [ "${LIBCXX_FULL:-0}" = 1 ]; then
-  OBJ="$WORK/build-full"
-  CCW="$ROOT/tools/ladybird-port"
-  ln -sf instantos-cc "$CCW/instantos-c++"
+  OBJ="${LIBCXX_OBJ:-$WORK/build-full}"
+  PREFIX="${LIBCXX_PREFIX:-$MLIBC_ROOT}"
+  CCW="${LIBCXX_CCW:-$ROOT/tools/ladybird-port}"
+  [ -n "${LIBCXX_CCW:-}" ] || ln -sf instantos-cc "$CCW/instantos-c++"
   export INSTANTOS_BUILDING_LIBCXX=1
   BUILTINS="$(ls /usr/lib/llvm-20/lib/clang/20/lib/linux/libclang_rt.builtins-x86_64.a)"
   rm -rf "$OBJ"
@@ -107,7 +112,7 @@ if [ "${LIBCXX_FULL:-0}" = 1 ]; then
     -DCMAKE_C_COMPILER="$CCW/instantos-cc" -DCMAKE_CXX_COMPILER="$CCW/instantos-c++" -DCMAKE_ASM_COMPILER="$CCW/instantos-cc" \
     -DCMAKE_C_COMPILER_TARGET=x86_64-unknown-linux-musl -DCMAKE_CXX_COMPILER_TARGET=x86_64-unknown-linux-musl \
     -DCMAKE_ASM_COMPILER_TARGET=x86_64-unknown-linux-musl \
-    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$MLIBC_ROOT" \
+    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DCMAKE_SHARED_LINKER_FLAGS="$BUILTINS" \
     -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
     -DLIBCXX_ENABLE_SHARED=ON -DLIBCXXABI_ENABLE_SHARED=ON -DLIBUNWIND_ENABLE_SHARED=ON \
@@ -123,7 +128,7 @@ if [ "${LIBCXX_FULL:-0}" = 1 ]; then
     -DLIBUNWIND_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_DOCS=OFF -DLIBUNWIND_INCLUDE_DOCS=OFF
   ninja -C "$OBJ"
   ninja -C "$OBJ" install
-  printf 'libc++ %s (full) installed into %s\n' "$LLVM_VERSION" "$MLIBC_ROOT"
+  printf 'libc++ %s (full) installed into %s\n' "$LLVM_VERSION" "$PREFIX"
   exit 0
 fi
 

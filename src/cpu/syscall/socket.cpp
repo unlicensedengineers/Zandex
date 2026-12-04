@@ -1270,10 +1270,22 @@ uint64_t Syscall::sys_send(uint64_t socketHandle, uint64_t buffer, uint64_t leng
         if (socket->peer->readClosed) {
             return syscall_error(SysErrBrokenPipe);
         }
-        if (length > static_cast<uint64_t>(socket->sendBufferSize)) {
-            return syscall_error(SysErrInvalid);
+        // A stream has no message size: a long write goes in pieces of the
+        // send buffer's size (it used to fail with EINVAL; Node.js writes
+        // hundreds of kilobytes at once). The loopback queue has no limit yet.
+        uint64_t sent = 0;
+        while (sent < length) {
+            uint64_t piece = length - sent;
+            if (piece > static_cast<uint64_t>(socket->sendBufferSize)) {
+                piece = static_cast<uint64_t>(socket->sendBufferSize);
+            }
+            const uint64_t result = enqueueDatagram(socket->peer, socket, buffer + sent, piece);
+            if (result != piece) {
+                return sent != 0 ? sent : result;
+            }
+            sent += piece;
         }
-        return enqueueDatagram(socket->peer, socket, buffer, length);
+        return sent;
     }
     if (socket->type != kSockDgram) {
         return syscall_error(SysErrNoSys);

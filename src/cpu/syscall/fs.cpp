@@ -3,6 +3,7 @@
 #include <graphics/intel_gen9_drm.hpp>
 #include <cpu/syscall/shm.hpp>
 #include <cpu/syscall/syscall.hpp>
+#include <cpu/syscall/epoll.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <time/tsc_timer.hpp>
@@ -707,6 +708,9 @@ int16_t pollHandle(Process* current, const PollFD& fd) {
     }
     if (drm::isDrmNode(node)) {
         return drm::poll(node, fd.events);   // sync_files and dma-bufs wait for the GPU
+    }
+    if (evt::isEventNode(node)) {
+        return evt::poll(current, node, fd.events);
     }
 
     if (node->getType() == FileType::CharDevice) {
@@ -2281,6 +2285,18 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
     }
 
     if (!current->getHandle(handle)) {
+        // The console's own descriptors (no handle behind them): open for
+        // reading and writing, never close-on-exec, flags accepted. Node.js
+        // records every stdio descriptor's flags at start and aborts without.
+        if (handle <= 2) {
+            switch (command) {
+                case kFcntlGetFL: return kOpenReadWrite;
+                case kFcntlGetFD:
+                case kFcntlSetFD:
+                case kFcntlSetFL: return 0;
+                default: break;
+            }
+        }
         return syscall_error(SysErrBadFile);
     }
 
@@ -2573,10 +2589,21 @@ const void* pollChannel(Process* current, const PollFD& fd) {
             PipeEndpoint* endpoint = pipeEndpoint(node);
             return endpoint ? endpoint->pipe : nullptr;
         }
+        if (evt::isEventNode(node)) {
+            return evt::channel(node);
+        }
     }
     return nullptr;
 }
 }  // namespace
+
+int16_t pollHandleFor(Process* current, int64_t handle, int16_t events) {
+    return pollHandle(current, PollFD{handle, events, 0});
+}
+
+const void* pollChannelFor(Process* current, int64_t handle, int16_t events) {
+    return pollChannel(current, PollFD{handle, events, 0});
+}
 
 uint64_t Syscall::sys_truncate(uint64_t target, uint64_t size, uint64_t byHandle) {
     if (byHandle) {

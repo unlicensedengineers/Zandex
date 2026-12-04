@@ -1,0 +1,10 @@
+rule ok
+  command = touch $out
+rule broken
+  command = echo this one breaks && exit 3
+build good1: ok
+build good2: ok
+build good3: ok
+build bad: broken
+build after: ok bad
+default good1 good2 good3 after

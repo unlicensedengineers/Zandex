@@ -1,0 +1,16 @@
+cc = gcc
+cflags = -O1 -Wall
+rule cc
+  command = $cc $cflags -MMD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+  description = CC $out
+rule link
+  command = $cc $in -o $out
+  description = LINK $out
+build build/main.o: cc main.c
+build build/square.o: cc square.c
+build build/circle.o: cc circle.c
+build build/shape.o: cc shape.c
+build build/app: link build/main.o build/square.o build/circle.o build/shape.o
+default build/app

@@ -2,6 +2,7 @@
 #include <cpu/clipboard.hpp>
 #include <cpu/profiler.hpp>
 #include <cpu/syscall/syscall.hpp>
+#include <cpu/syscall/epoll.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <cpu/percpu.hpp>
 #include <cpu/process/process.hpp>
@@ -489,6 +490,10 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_efi_variable(arg1, arg2);
         case SleepNs:
             return sys_sleep_ns(arg1);
+        case Epoll:
+            return evt::sysEpoll(arg1, arg2, arg3, arg4, arg5);
+        case EventFd:
+            return evt::sysEventFd(arg1, arg2);
         case PartitionInfo:
             return sys_partition_info(arg1, arg2, arg3);
         case Reboot:

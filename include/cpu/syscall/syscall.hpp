@@ -657,6 +657,8 @@ enum class SyscallNumber : uint64_t {
     EfiVariable,           // 187: (EfiVariableOp, EfiVariableRequest*) UEFI variables: the boot menu (set: root)
     PartitionInfo,         // 188: (disk, index, PartitionDetails*) a partition's file system, label and mount
     SleepNs,               // 189: (ns) sleep at least this long, to the tick (nanosleep)
+    Epoll,                 // 190: (op, a, b, c, d) Linux's epoll: 0 create(flags), 1 ctl(ep, op, handle, event*), 2 wait(ep, events*, max, ms)
+    EventFd,               // 191: (initial, flags) Linux's eventfd: a counter read and written as 8 bytes
 };
 
 // Clipboard (185): the system's clipboard and its history (cpu/clipboard.hpp,
