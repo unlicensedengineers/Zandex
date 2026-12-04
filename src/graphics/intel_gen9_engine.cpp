@@ -394,7 +394,7 @@ bool IntelGen9Driver::setUpEngine(EngineState& e) {
     // init_l3cc_table): what Mesa's MOCS indexes mean for caching. A reset
     // may clear them, so on every set-up; the render engine's are also in
     // its default context (they are context-saved).
-    const uint32_t mocsBase = &e == &engines[0] ? GEN9_RCS_MOCS_BASE : GEN9_BCS_MOCS_BASE;
+    const uint32_t mocsBase = e.mocsBase;
     for (uint32_t i = 0; i < MOCS_ENTRIES; ++i) {
         writeReg(mocsBase + i * 4, mocsControl(i));
     }
@@ -532,9 +532,9 @@ void IntelGen9Driver::logEngineState(const EngineState& e) {
 
 namespace {
 
-// Two stores: MI_STORE_DWORD_IMM, then on the blitter MI_FLUSH_DW's
-// post-sync write, on the render engine (which has no MI_FLUSH_DW) a second
-// MI_STORE_DWORD_IMM.
+// Two stores: MI_STORE_DWORD_IMM, then on the blitter and the video engine
+// MI_FLUSH_DW's post-sync write, on the render engine (which has no
+// MI_FLUSH_DW) a second MI_STORE_DWORD_IMM.
 uint32_t storeCommands(uint32_t* out, uint64_t target, bool blitter) {
     uint32_t n = 0;
     out[n++] = MI_STORE_DWORD_IMM_GEN4 | MI_USE_GGTT;
@@ -563,7 +563,7 @@ bool IntelGen9Driver::runStores(EngineState& e) {
     writeBufferDword(e.target, kStoreOffset, 0);
     writeBufferDword(e.target, kSecondOffset, 0);
     uint32_t commands[16];
-    const uint32_t count = storeCommands(commands, e.target->gttOffset, e.base == BLT_RING_BASE);
+    const uint32_t count = storeCommands(commands, e.target->gttOffset, e.base != RENDER_RING_BASE);
     const uint64_t start = submit(e, commands, count);
     const bool ok = waitMs(kRunMs, [&] {
         return readBufferDword(e.target, kStoreOffset) == kStoreValue &&
@@ -734,8 +734,9 @@ bool IntelGen9Driver::ppgttTest() {
     programPrivatePat();
     const bool render = runPpgttStores(engine(EngineId::Render));
     const bool blitter = runPpgttStores(engine(EngineId::Blitter));
+    const bool video = runPpgttStores(engine(EngineId::Video));
     forcewakePut();
-    return render && blitter;
+    return render && blitter && video;
 }
 
 // gen8_gt_irq_postinstall for the render and blitter engines: their user
@@ -750,14 +751,19 @@ bool IntelGen9Driver::enableInterrupts() {
         msiRegistered = true;
     }
     writeReg(REG_MASTER_IRQ, 0);
-    writeReg(REG_GT_IMR0, 0xFFFFFFFFu);
-    writeReg(REG_GT_IER0, 0);
-    writeReg(REG_GT_IIR0, 0xFFFFFFFFu);
-    writeReg(REG_GT_IIR0, 0xFFFFFFFFu);
-    const uint32_t enabled = kEngineInterrupts << RCS_IRQ_SHIFT | kEngineInterrupts << BCS_IRQ_SHIFT;
-    writeReg(REG_GT_IER0, enabled);
-    writeReg(REG_GT_IMR0, ~enabled);
-    (void)readReg(REG_GT_IMR0);
+    uint32_t enabled[2] = {};
+    for (const EngineState& e : engines) {
+        enabled[e.irqBank] |= kEngineInterrupts << e.irqShift;
+    }
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        writeReg(gtImr(bank), 0xFFFFFFFFu);
+        writeReg(gtIer(bank), 0);
+        writeReg(gtIir(bank), 0xFFFFFFFFu);
+        writeReg(gtIir(bank), 0xFFFFFFFFu);
+        writeReg(gtIer(bank), enabled[bank]);
+        writeReg(gtImr(bank), ~enabled[bank]);
+        (void)readReg(gtImr(bank));
+    }
     // RING_IMR takes the engine's bits where GT bank 0 has them (i915 writes
     // ~(irq_enable_mask | irq_keep_mask), both shifted): the blitter's user
     // interrupt is bit 16 there too.
@@ -780,8 +786,10 @@ bool IntelGen9Driver::enableInterrupts() {
 void IntelGen9Driver::disableInterrupts() {
     interruptsOn = false;
     writeReg(REG_MASTER_IRQ, 0);
-    writeReg(REG_GT_IER0, 0);
-    writeReg(REG_GT_IMR0, 0xFFFFFFFFu);
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        writeReg(gtIer(bank), 0);
+        writeReg(gtImr(bank), 0xFFFFFFFFu);
+    }
     for (EngineState& e : engines) {
         writeReg(e.base + RING_IMR, 0xFFFFFFFFu);
     }
@@ -793,25 +801,35 @@ void IntelGen9Driver::disableInterrupts() {
 void IntelGen9Driver::handleInterrupt() {
     writeReg(REG_MASTER_IRQ, 0);
     const uint32_t master = readReg(REG_MASTER_IRQ);
-    if (master & (MASTER_GT_RCS_IRQ | MASTER_GT_BCS_IRQ)) {
-        const uint32_t iir = readReg(REG_GT_IIR0);
-        if (iir != 0) {
-            lastIir = iir;
-            for (int i = 0; i < kEngineCount; ++i) {
-                if ((iir >> engines[i].irqShift) & GT_RENDER_USER_INTERRUPT) {
-                    userInterrupts[i] = userInterrupts[i] + 1;
-                    lastInterruptMs[i] = time_get_uptime_ms();
-                }
-                if ((iir >> engines[i].irqShift) & GT_CONTEXT_SWITCH_INTERRUPT) {
-                    contextSwitches[i] = contextSwitches[i] + 1;
-                }
-            }
-            writeReg(REG_GT_IIR0, iir);
+    constexpr uint32_t kBankMaster[2] = {MASTER_GT_RCS_IRQ | MASTER_GT_BCS_IRQ, MASTER_GT_VCS0_IRQ};
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        if (!(master & kBankMaster[bank])) {
+            continue;
         }
+        const uint32_t iir = readReg(gtIir(bank));
+        if (iir == 0) {
+            continue;
+        }
+        if (bank == 0) {
+            lastIir = iir;
+        }
+        for (int i = 0; i < kEngineCount; ++i) {
+            if (engines[i].irqBank != bank) {
+                continue;
+            }
+            if ((iir >> engines[i].irqShift) & GT_RENDER_USER_INTERRUPT) {
+                userInterrupts[i] = userInterrupts[i] + 1;
+                lastInterruptMs[i] = time_get_uptime_ms();
+            }
+            if ((iir >> engines[i].irqShift) & GT_CONTEXT_SWITCH_INTERRUPT) {
+                contextSwitches[i] = contextSwitches[i] + 1;
+            }
+        }
+        writeReg(gtIir(bank), iir);
     }
     interruptCount = interruptCount + 1;
     lastInterruptCpu = currentCpuIndex();
-    if (master & ~(MASTER_GT_RCS_IRQ | MASTER_GT_BCS_IRQ | MASTER_IRQ_CONTROL)) {
+    if (master & ~(MASTER_GT_RCS_IRQ | MASTER_GT_BCS_IRQ | MASTER_GT_VCS0_IRQ | MASTER_IRQ_CONTROL)) {
         foreignInterrupts = foreignInterrupts + 1;
     }
     if (foreignInterrupts < kMaxForeignInterrupts) {
@@ -891,8 +909,8 @@ bool IntelGen9Driver::interruptTest() {
         log(value == kInterruptValue ? " (expected)\n" : " (expected 0x1a7e0001)\n");
         if (!woke) {
             logEngineState(e);
-            logReg("GT_IIR0", readReg(REG_GT_IIR0));
-            logReg("GT_IMR0", readReg(REG_GT_IMR0));
+            logReg("GT_IIR", readReg(gtIir(e.irqBank)));
+            logReg("GT_IMR", readReg(gtImr(e.irqBank)));
             logReg("RING_IMR", readReg(e.base + RING_IMR));
             logReg("MASTER", readReg(REG_MASTER_IRQ));
             log("\n");
@@ -1010,7 +1028,7 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
             }
             cs = emitBatchStart(cs, nullState->gttOffset, false);
         } else {
-            cs = emitFlushXcs(cs, true);
+            cs = emitFlushXcs(cs, true, id == EngineId::Video);
         }
         cs = emitBreadcrumb(cs, render, seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
         if ((cs - commands) % 2 != 0) {
@@ -1188,7 +1206,7 @@ void IntelGen9Driver::dispatch(EngineState& e, Request* request) {
 
     uint32_t commands[64];
     uint32_t* cs = commands;
-    cs = render ? emitFlushRcs(cs, false, true) : emitFlushXcs(cs, true);
+    cs = render ? emitFlushRcs(cs, false, true) : emitFlushXcs(cs, true, e.base == VCS_RING_BASE);
     cs = emitBatchStart(cs, request->batchVa, true);
     cs = emitBreadcrumb(cs, render, request->seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
     if ((cs - commands) % 2 != 0) {
@@ -1393,7 +1411,7 @@ void IntelGen9Driver::processRequests() {
             if (!requestForcewake && forcewakeGet()) {
                 requestForcewake = true;
             }
-            if (!requestForcewake || !prepareEngine(e, i == 0 ? EngineId::Render : EngineId::Blitter)) {
+            if (!requestForcewake || !prepareEngine(e, static_cast<EngineId>(i))) {
                 // The engine cannot be woken or set up: fail the request
                 // rather than leave it waiting forever.
                 log("[drm] ");
@@ -1407,11 +1425,16 @@ void IntelGen9Driver::processRequests() {
                 progress = true;
                 continue;
             }
+            clockBusy();
             dispatch(e, next);
             progress = true;
         }
     }
-    if (requestForcewake && !engines[0].active && !engines[1].active) {
+    bool anyActive = false;
+    for (const EngineState& e : engines) {
+        anyActive = anyActive || e.active;
+    }
+    if (requestForcewake && !anyActive) {
         forcewakePut();
         requestForcewake = false;
     }
@@ -1456,6 +1479,9 @@ void IntelGen9Driver::logActiveRequest(EngineState& e) {
 // blocked in poll() on a sync_file, or one that just went away). Only then:
 // the interrupt retires everything else.
 void IntelGen9Driver::timerTick() {
+    if (!processing && !enginesClaimed) {
+        clockTick();
+    }
     if (queuedCount == 0 || processing || enginesClaimed) {
         return;
     }
@@ -1539,6 +1565,7 @@ void IntelGen9Driver::logRequestState() {
     log("), ");
     log(interruptsOn ? "on" : "off");
     log("\n");
+    logClock();
     if (!gttInitialized || !forcewakeGet()) {
         return;
     }

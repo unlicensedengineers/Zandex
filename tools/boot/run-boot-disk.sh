@@ -5,6 +5,8 @@
 #   tools/boot/run-boot-disk.sh [MARKER] [TIMEOUT_S]
 #   DISK=...        the disk (default build/boot-disk/disk.img; booted in place
 #                   with KEEP=1, else from a scratch copy)
+#   KEEP_VARS=1     keep the firmware's variables (OVMF_VARS.fd) from the
+#                   last boot, so a boot entry made then is still there
 #   QEMU_DISPLAY    none (default) or gtk to watch it
 #   QEMU_WIN=1      run Windows' QEMU (QEMU_DIR, default C:\Program Files\qemu)
 #                   with WHPX from WSL, near native speed instead of TCG; the
@@ -32,7 +34,9 @@ if [ "${KEEP:-0}" != "1" ]; then
   cp "$DISK" "$RUN_DISK"
 fi
 QEMU_DIR="${QEMU_DIR:-/mnt/c/Program Files/qemu}"
-if [ "${QEMU_WIN:-0}" = 1 ]; then
+if [ "${KEEP_VARS:-0}" = 1 ] && [ -f "$OUT_DIR/OVMF_VARS.fd" ]; then
+  :   # the firmware's variables as the last boot left them (boot entries)
+elif [ "${QEMU_WIN:-0}" = 1 ]; then
   rm -f "$OUT_DIR/OVMF_VARS.fd"
   cp "$QEMU_DIR/share/edk2-i386-vars.fd" "$OUT_DIR/OVMF_VARS.fd"
   chmod u+w "$OUT_DIR/OVMF_VARS.fd"   # Program Files' copy is read-only

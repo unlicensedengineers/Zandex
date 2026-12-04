@@ -68,6 +68,7 @@ class Vm:
             "-netdev", "user,id=net0",
             ] + accel + ["-m", "2G", "-smp", str(args.smp),
             "-display", "gtk" if args.show else "none", "-monitor", "none", "-qmp", qmp_arg,
+            "-fw_cfg", "name=opt/instantos/autologin,string=root",   # the system image signs in at once
             "-serial", "file:" + self.serial, "-no-reboot"])
         self.qmp = Qmp(sock)
 
@@ -157,6 +158,38 @@ def run_console(args, mode):
             time.sleep(0.3)
             got = "".join(reads()[before:])
             check(got == want, "%s console: %s" % (mode, "+".join(keys)), got if got == want else "got %s, want %s" % (got, want))
+
+        # The volume keys (PS/2 E0 20/30/2E, usb-kbd's boot-report usages
+        # 0x7F-0x81) arrive as key events with their KeyCodes, type nothing
+        # on the console, and Volume Up repeats while Mute does not. The
+        # probe prints the key events the kernel posts to the compositor.
+        def events():
+            return re.findall(r"\[kbdkey\] (\w+) ([0-9a-f]{4}) ([0-9a-f]{2})", vm.log())
+        if check(("press", "0004", "61") in events(),   # the first case's "a"
+                 "%s console: the probe sees key events" % mode):
+            for qcode, code in (("audiomute", "007f"), ("volumeup", "0080"), ("volumedown", "0081")):
+                ev_before, rd_before = len(events()), len(reads())
+                vm.qmp.keys(qcode)
+                vm.wait(lambda: ("release", code, "00") in events()[ev_before:], 3)
+                time.sleep(0.3)
+                got = events()[ev_before:]
+                ok = got == [("press", code, "00"), ("release", code, "00")]
+                check(ok, "%s console: %s is key 0x%s" % (mode, qcode, code), "" if ok else "events %s" % got)
+                vm.qmp.keys("a")   # its byte must be the only one since
+                vm.wait(lambda: "".join(reads()[rd_before:]) != "", 3)
+                time.sleep(0.3)
+                got = "".join(reads()[rd_before:])
+                check(got == "61", "%s console: %s types nothing" % (mode, qcode), "" if got == "61" else "read %s" % got)
+            for qcode, code, repeats in (("volumeup", "0080", True), ("audiomute", "007f", False)):
+                ev_before = len(events())
+                vm.hold(qcode, 1.2)
+                time.sleep(0.5)
+                got = events()[ev_before:]
+                n = sum(1 for e in got if e[0] == "repeat" and e[1] == code)
+                presses = sum(1 for e in got if e[0] == "press" and e[1] == code)
+                ok = presses == 1 and ((10 <= n <= 45) if repeats else n == 0)
+                check(ok, "%s console: holding %s %s" % (mode, qcode, "repeats it" if repeats else "does not repeat"),
+                      "%d presses, %d repeats" % (presses, n))
 
         before = len(reads())
         vm.hold("right", 1.2)

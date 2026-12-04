@@ -1,0 +1,16 @@
+// The Ladybird browser, /Apps/Ladybird (plans/layout.md): its tree is in
+// stuff/ (package.sh), ladybird.app runs stuff/bin/ladybird.
+{
+	"name": "Ladybird",
+	"description": {
+		"default": "A web browser",
+		"fr-FR": "Un navigateur web",
+	},
+	"launch": "ladybird.app",
+	"icon": "ladybird.svg",
+	"keywords": ["browser", "web", "internet", "www", "html"],
+	"extra": {
+		"window": "Ladybird",   // "PAGE - Ladybird" too
+		"note": "Web",
+	},
+}

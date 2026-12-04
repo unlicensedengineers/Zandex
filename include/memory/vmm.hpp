@@ -73,6 +73,9 @@ public:
     static uint64_t VirtualToPhysical(uint64_t virtualAddr);
     static uint64_t VirtualToPhysicalIn(PageTable* pml4, uint64_t virtualAddr);
     static uint64_t LeafEntryIn(PageTable* pml4, uint64_t virtualAddr);   // 4 KiB PTE or 0
+    // The first address in [virtualAddr, end) that something maps, or `end`:
+    // skips what no table covers, so a sparse range costs what is in it.
+    static uint64_t NextMappedIn(PageTable* pml4, uint64_t virtualAddr, uint64_t end);
     static bool     IsMapped(uint64_t virtualAddr);
     static bool     IsUserMapped(uint64_t virtualAddr);
 

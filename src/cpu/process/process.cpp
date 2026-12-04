@@ -1,8 +1,10 @@
 #include <memory/mapped_object.hpp>
 #include <cpu/process/process.hpp>
+#include <memory/mm_lock.hpp>
 #include <graphics/intel_gen9.hpp>
 #include <memory/heap.hpp>
 #include <memory/vmm.hpp>
+#include <memory/file_cache.hpp>
 #include <memory/pmm.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <cpu/syscall/syscall.hpp>
@@ -13,6 +15,9 @@
 #include <common/string.hpp>
 #include <common/ports.hpp>
 #include <cpu/tlb.hpp>
+#include <cpu/profiler.hpp>
+#include <cpu/cereal/cereal.hpp>
+#include <debug/diag.hpp>
 
 extern "C" void forkChildTrampoline();
 
@@ -20,7 +25,7 @@ extern "C" void enterUsermode(uint64_t entry, uint64_t stack);
 
 constexpr uint64_t USER_STACK_TOP = 0x00007FFFFFFFE000;
 constexpr size_t USER_STACK_PAGES = 32;
-constexpr uint64_t kUserStackReserve = 8ULL * 1024 * 1024;   // demand-paged below the 32 pages
+constexpr uint64_t kUserStackReserve = Process::kMainStackBytes;   // demand-paged below the 32 pages
 
 namespace {
 
@@ -43,14 +48,19 @@ struct VmaRegion {
 };
 
 struct ProcessSharedState {
+    MmLock mmLock;   // its regions and page-table entries (see MmLock)
     PageTable* pageTable;
     HandleTable handleTable;
     uint64_t mmapBase;
     uint32_t refCount;
     VmaRegion* vmaList;   // demand-paged mmap regions, sorted by start
+    // The region the last lookup found: faults come in runs over one region,
+    // and a big program has thousands. Cleared whenever a region is freed.
+    VmaRegion* vmaHint;
+    uint64_t cpuCycles = 0;   // run by all its threads (cpu/stats.hpp)
 
     ProcessSharedState()
-        : pageTable(nullptr), mmapBase(0x0000600000000000UL), refCount(1), vmaList(nullptr) {}
+        : pageTable(nullptr), mmapBase(0x0000600000000000UL), refCount(1), vmaList(nullptr), vmaHint(nullptr) {}
 };
 
 namespace {
@@ -90,6 +100,9 @@ void vmaWritebackRegion(PageTable* pageTable, VmaRegion* r) {
     VNode* node = r->file->getNode();
     if (!node || !node->ops || !node->ops->write) {
         return;
+    }
+    if (node->getFS() && node->getFS()->isReadOnly()) {
+        return;   // a read-only mount (sys_mmap_file refuses such a mapping anyway)
     }
     const uint64_t mappedEnd = r->fileOffset + r->fileLength;
     for (uint64_t va = r->start; va < r->end; va += PAGE_SIZE) {
@@ -378,6 +391,7 @@ Process::Process(uint32_t pid, Process* sharedFrom, uint64_t stackSize)
     }
     if (ustackPhys) {
         memset(reinterpret_cast<void*>(VMM::PhysToVirt(reinterpret_cast<uint64_t>(ustackPhys))), 0, userStackSize);
+        MmLockGuard mm(&sharedState->mmLock);
         VMM::MapRangeInto(sharedState->pageTable, userStackBase, reinterpret_cast<uint64_t>(ustackPhys),
                           userStackSize / PAGE_SIZE,
                           PageFlags::Present | PageFlags::ReadWrite | PageFlags::UserSuper | PageFlags::NoExecute);
@@ -443,6 +457,10 @@ void Process::dropFdStash() {
     fdStashCount = -1;
 }
 
+HandleTable* Process::getHandleTable() {
+    return sharedState ? &sharedState->handleTable : nullptr;
+}
+
 void Process::getNofileLimit(uint64_t* soft, uint64_t* hard) const {
     const bool have = sharedState != nullptr;
     *soft = have ? sharedState->handleTable.nofileSoft : HandleTable::DefaultNofileSoft;
@@ -483,7 +501,10 @@ Process::~Process() {
             // Unmap (and shoot down) before freeing: sibling threads may still
             // be running in this address space on other CPUs.
             uint64_t ustackPhys = VMM::VirtualToPhysicalIn(getPageTable(), userStackBase);
-            VMM::UnmapRangeFrom(getPageTable(), userStackBase, userStackSize / PAGE_SIZE);
+            {
+                MmLockGuard mm(mmLock());
+                VMM::UnmapRangeFrom(getPageTable(), userStackBase, userStackSize / PAGE_SIZE);
+            }
             if (ustackPhys) {
                 kfree(reinterpret_cast<void*>(ustackPhys));
             }
@@ -500,6 +521,9 @@ Process::~Process() {
         kfree(userFpuState);
     }
 
+    if (sharedState && sharedState->refCount == 1) {
+        profileNoteMaps();
+    }
     releaseSharedState(sharedState);
     sharedState = nullptr;
 }
@@ -541,6 +565,9 @@ bool Process::cloneAddressSpaceFrom(Process* parent) {
     }
     auto* stacks = reinterpret_cast<StackRange*>(kmalloc(stackCount * sizeof(StackRange)));
     if (!stacks) return false;
+    // The parent's other threads may fault meanwhile: the copy (and the
+    // copy-on-write marking of the parent's pages) is one step for them.
+    MmLockGuard parentMm(&parent->sharedState->mmLock);
     struct FreeStacks {
         StackRange* p;
         ~FreeStacks() { kfree(p); }
@@ -818,6 +845,7 @@ bool Process::mmapAddRegion(uint64_t start, uint64_t length, uint64_t prot) {
     if (!sharedState || length == 0) {
         return false;
     }
+    MmLockGuard mm(&sharedState->mmLock);
 
     const uint64_t end = start + length;
     // Drop any existing coverage first (MAP_FIXED / re-reservation semantics).
@@ -851,6 +879,7 @@ bool Process::mmapAddFileRegion(uint64_t start, uint64_t length, uint64_t prot,
     if (!sharedState || length == 0) {
         return false;
     }
+    MmLockGuard mm(&sharedState->mmLock);
 
     const uint64_t end = start + length;
     // Drop any existing coverage first (MAP_FIXED / re-reservation semantics).
@@ -889,6 +918,7 @@ bool Process::mmapAddObjectRegion(uint64_t start, uint64_t length, uint64_t prot
     if (!sharedState || length == 0 || !object) {
         return false;
     }
+    MmLockGuard mm(&sharedState->mmLock);
     mmapRemoveRange(start, length);
     VmaRegion* node = new VmaRegion{};
     if (!node) {
@@ -916,28 +946,53 @@ void Process::mmapRemoveRange(uint64_t start, uint64_t length) {
     }
 
     const uint64_t end = start + length;
-    // Split so no region straddles the range boundaries, then drop whole nodes.
-    vmaSplitAt(sharedState->vmaList, start);
-    vmaSplitAt(sharedState->vmaList, end);
+    VmaRegion* removed = nullptr;
+    {
+        MmLockGuard mm(&sharedState->mmLock);
+        // Split so no region straddles the range boundaries, then drop whole nodes.
+        vmaSplitAt(sharedState->vmaList, start);
+        vmaSplitAt(sharedState->vmaList, end);
 
-    VmaRegion** link = &sharedState->vmaList;
-    while (*link) {
-        VmaRegion* r = *link;
-        if (r->start >= start && r->end <= end) {
-            *link = r->next;
-            // Drop this region's backing-file reference. Callers that need the
-            // contents flushed (munmap, MAP_FIXED replace) run mmapSyncRange()
-            // before the frames are unmapped, so no writeback is needed here.
-            if (r->file) {
-                VFS::get().close(r->file);
+        VmaRegion** link = &sharedState->vmaList;
+        while (*link) {
+            VmaRegion* r = *link;
+            if (r->start >= start && r->end <= end) {
+                *link = r->next;
+                r->next = removed;
+                removed = r;
+                sharedState->vmaHint = nullptr;
+            } else {
+                link = &r->next;
             }
-            if (r->object) {
-                r->object->release();
-            }
-            delete r;
-        } else {
-            link = &r->next;
         }
+    }
+    // Their files and objects are let go of outside the lock (closing a file
+    // may wait for the disk). Callers that need the contents flushed (munmap,
+    // MAP_FIXED replace) run mmapSyncRange() first.
+    while (removed) {
+        VmaRegion* r = removed;
+        removed = r->next;
+        if (r->file) {
+            VFS::get().close(r->file);
+        }
+        if (r->object) {
+            r->object->release();
+        }
+        delete r;
+    }
+}
+
+void Process::mmapDiscardRange(uint64_t start, uint64_t length, void (*unmap)(PageTable*, uint64_t, size_t)) {
+    if (!sharedState || !sharedState->pageTable) {
+        return;
+    }
+    const uint64_t end = start + length;
+    MmLockGuard mm(&sharedState->mmLock);
+    for (VmaRegion* r = sharedState->vmaList; r && r->start < end; r = r->next) {
+        if (r->end <= start || r->shared || r->object) continue;
+        const uint64_t from = r->start > start ? r->start : start;
+        const uint64_t to = r->end < end ? r->end : end;
+        unmap(sharedState->pageTable, from, (to - from) / PAGE_SIZE);
     }
 }
 
@@ -947,12 +1002,30 @@ bool Process::mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot) {
     }
 
     const uint64_t end = start + length;
+    MmLockGuard mm(&sharedState->mmLock);
     if (!vmaSplitAt(sharedState->vmaList, start)) return false;
     if (!vmaSplitAt(sharedState->vmaList, end)) return false;
 
+    VmaRegion* before = nullptr;   // the last region that ends at or below the range
     for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
+        if (r->end <= start) before = r;
         if (r->start >= start && r->end <= end) {
             r->prot = prot;
+        }
+    }
+    // Anonymous neighbours that are alike again become one: code that flips the
+    // protection of pages back and forth (a JIT) would otherwise leave a region
+    // per page, and every fault walks the list.
+    for (VmaRegion* r = before ? before : sharedState->vmaList; r && r->start <= end;) {
+        VmaRegion* n = r->next;
+        if (n && n->start == r->end && n->prot == r->prot && !r->file && !n->file &&
+            !r->object && !n->object && r->shared == n->shared) {
+            r->end = n->end;
+            r->next = n->next;
+            sharedState->vmaHint = nullptr;
+            delete n;
+        } else {
+            r = n;
         }
     }
     return true;
@@ -985,6 +1058,240 @@ bool Process::mmapRegionCovers(uint64_t addr) const {
     return false;
 }
 
+void Process::profileNoteMaps() const {
+    if (!Profiler::active() || !sharedState) {
+        return;
+    }
+    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
+        if (r->file && r->file->getPath()[0] && (r->prot & MemoryProtExecute)) {
+            Profiler::addMap(getGroupPID(), r->start, r->end, r->fileOffset, r->file->getPath());
+        }
+    }
+    Profiler::addMap(getGroupPID(), 0x0000400000000000ULL, 0x0000400100000000ULL, 0, name);
+    Profiler::addMap(getGroupPID(), 0x0000500000000000ULL, 0x0000500010000000ULL, 0, "[ld.so]");
+}
+
+void Process::describeAddress(uint64_t addr, const char** file, uint64_t* offset) const {
+    constexpr uint64_t kExecBase = 0x0000400000000000ULL;     // exec.cpp's USER_ELF_BASE
+    constexpr uint64_t kInterpBase = 0x0000500000000000ULL;   // USER_INTERP_BASE
+    *file = "[anon]";
+    *offset = addr;
+    for (VmaRegion* r = sharedState ? sharedState->vmaList : nullptr; r; r = r->next) {
+        if (addr >= r->start && addr < r->end) {
+            if (r->file && r->file->getPath()[0]) {
+                *file = r->file->getPath();
+                *offset = r->fileOffset + (addr - r->start);
+            }
+            return;
+        }
+    }
+    if (addr >= kInterpBase && addr < kInterpBase + 0x10000000ULL) {
+        *file = "[ld.so]";
+        *offset = addr - kInterpBase;
+    } else if (addr >= kExecBase && addr < kExecBase + 0x100000000ULL) {
+        *file = name;
+        *offset = addr - kExecBase;
+    } else if (addr < 0x100000000ULL) {
+        *file = name;   // a program that is not position-independent
+    }
+}
+
+int16_t pollReadinessFor(Process* thread, int64_t fd, int16_t events);   // fs.cpp
+
+namespace {
+// A log line built in place and written whole, so lines of other CPUs do not
+// cut into it.
+struct HangLine {
+    char buf[480];
+    size_t n = 0;
+    void put(const char* s) { while (s && *s && n + 2 < sizeof buf) buf[n++] = *s++; }
+    void num(uint64_t v) {
+        char t[24];
+        int k = 0;
+        do { t[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 24);
+        while (k && n + 2 < sizeof buf) buf[n++] = t[--k];
+    }
+    void hex(uint64_t v) {
+        put("0x");
+        char t[17];
+        int k = 0;
+        do { t[k++] = "0123456789abcdef"[v & 0xf]; v >>= 4; } while (v && k < 16);
+        while (k && n + 2 < sizeof buf) buf[n++] = t[--k];
+    }
+    bool full() const { return n + 80 >= sizeof buf; }
+    void flush() {
+        buf[n++] = '\n';
+        buf[n] = 0;
+        Cereal::get().write(buf);
+        n = 0;
+    }
+};
+
+const char* baseName(const char* path) {
+    const char* base = path;
+    for (const char* p = path; p && *p; ++p) {
+        if (*p == '/') base = p + 1;
+    }
+    return base;
+}
+} // namespace
+
+void Process::logStuckState(uint64_t nowMs) {
+    HangLine line;
+    const Debug::SyscallTrace& trace = syscallTrace;
+    line.put("[hang]   tid ");
+    line.num(pid);
+    line.put(state == ProcessState::Blocked ? " blocked" : state == ProcessState::Running ? " running"
+             : state == ProcessState::Ready ? " ready" : " ended");
+    if (trace.active) {
+        line.put(" in ");
+        line.put(Debug::syscallName(trace.number));
+        line.put(" #");
+        line.num(trace.number);
+        line.put(" for ");
+        line.num(nowMs >= trace.startMs ? nowMs - trace.startMs : 0);
+        line.put(" ms (");
+        line.hex(trace.arg1);
+        line.put(", ");
+        line.hex(trace.arg2);
+        line.put(", ");
+        line.hex(trace.arg3);
+        line.put(", ");
+        line.hex(trace.arg4);
+        line.put(")");
+    } else {
+        line.put(" in user mode");
+    }
+    if (state == ProcessState::Blocked && (waitChannelCount != 0 || waitAnyChannel)) {
+        if (waitAnyChannel) {
+            line.put(", waits for any event");
+        } else {
+            line.put(", waits on ");
+            line.num(waitChannelCount);
+            line.put(" channels");
+        }
+    }
+    // In a syscall the program's registers are what syscallEntry pushed at the
+    // top of this thread's kernel stack (rax first: rcx, the return rip, is
+    // the third word down), and its rsp is the one the switch saved; `context`
+    // holds the kernel's own once the thread has been switched out.
+    uint64_t rip = 0;
+    uint64_t rsp = 0;
+    if (trace.active && kernelStack > 0x1000) {
+        rip = *reinterpret_cast<const uint64_t*>(kernelStack - 3 * 8);
+        rsp = state == ProcessState::Running ? 0 : savedUserRSP;
+    }
+    if (trace.active) {
+        const char* file = nullptr;
+        uint64_t offset = 0;
+        describeAddress(rip, &file, &offset);
+        line.put(" at ");
+        line.put(baseName(file));
+        line.put("+");
+        line.hex(offset);
+        line.put(" rsp ");
+        line.hex(rsp);
+    }
+    line.flush();
+    if (!trace.active || !sharedState || !sharedState->pageTable || rsp < 0x1000 ||
+        rsp >= 0x0000800000000000ULL) {
+        return;
+    }
+
+    // Return addresses: words on the stack that point into code (the top
+    // 16 KiB, as far as it is mapped). Some are stale, but the first ones are
+    // the calls the thread is in.
+    uint64_t savedCR3;
+    asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
+    VMM::SetAddressSpace(sharedState->pageTable);
+
+    // In poll: is any of its descriptors ready already? Then its wake-up was
+    // lost (it sleeps on while there is something to do).
+    if (trace.number == static_cast<uint64_t>(SyscallNumber::Poll) && trace.arg2 != 0 && trace.arg2 <= 1024) {
+        uint32_t ready = 0;
+        line.put("[hang]     poll of ");
+        line.num(trace.arg2);
+        line.put(" fds, ready now:");
+        for (uint64_t i = 0; i < trace.arg2; ++i) {
+            const uint64_t at = trace.arg1 + i * sizeof(PollFD);
+            if (!VMM::IsMapped(at & ~0xFFFULL) || !VMM::IsMapped((at + sizeof(PollFD) - 1) & ~0xFFFULL)) break;
+            const auto* user = reinterpret_cast<const volatile PollFD*>(at);
+            const int64_t pollFd = user->fd;
+            const int16_t pollEvents = user->events;
+            const int16_t revents = pollReadinessFor(this, pollFd, pollEvents);
+            if (revents == 0) continue;
+            ready++;
+            if (line.full()) continue;
+            line.put(" ");
+            line.hex(static_cast<uint64_t>(pollFd));
+            line.put("=");
+            line.hex(static_cast<uint16_t>(revents));
+        }
+        if (ready == 0) line.put(" none");
+        line.flush();
+    }
+
+    line.put("[hang]     stack:");
+    uint32_t found = 0;
+    uint64_t lastPrinted = 0;
+    uint64_t mappedPage = 0;
+    for (uint64_t addr = rsp & ~7ULL; addr < (rsp & ~7ULL) + 16384 && found < 40; addr += 8) {
+        const uint64_t page = addr & ~0xFFFULL;
+        if (page != mappedPage) {
+            if (!VMM::IsMapped(page)) break;
+            mappedPage = page;
+        }
+        const uint64_t word = *reinterpret_cast<const volatile uint64_t*>(addr);
+        if (word < 0x1000 || word >= 0x0000800000000000ULL || word == lastPrinted) continue;
+        // Code the program ran: a present user page without NX (the program's
+        // own image, ld.so and the libraries alike).
+        const uint64_t leaf = VMM::LeafEntryIn(sharedState->pageTable, word);
+        if (!(leaf & Present) || !(leaf & UserSuper) || (leaf & NoExecute)) continue;
+        const char* file = nullptr;
+        uint64_t offset = 0;
+        describeAddress(word, &file, &offset);
+        line.put(" ");
+        line.put(baseName(file));
+        line.put("+");
+        line.hex(offset);
+        lastPrinted = word;
+        found++;
+        if (line.full()) {
+            line.flush();
+            line.put("[hang]     stack:");
+        }
+    }
+    asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
+    if (line.n > 18) line.flush();
+}
+
+bool Process::pollHasReadyFd(int64_t* fd, int16_t* revents) {
+    const Debug::SyscallTrace& trace = syscallTrace;
+    if (state != ProcessState::Blocked || !trace.active ||
+        trace.number != static_cast<uint64_t>(SyscallNumber::Poll) || trace.arg2 == 0 || trace.arg2 > 1024 ||
+        !sharedState || !sharedState->pageTable) {
+        return false;
+    }
+    uint64_t savedCR3;
+    asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
+    VMM::SetAddressSpace(sharedState->pageTable);
+    bool found = false;
+    for (uint64_t i = 0; i < trace.arg2 && !found; ++i) {
+        const uint64_t at = trace.arg1 + i * sizeof(PollFD);
+        if (!VMM::IsMapped(at & ~0xFFFULL) || !VMM::IsMapped((at + sizeof(PollFD) - 1) & ~0xFFFULL)) break;
+        const auto* user = reinterpret_cast<const volatile PollFD*>(at);
+        const int64_t pollFd = user->fd;
+        const int16_t ready = pollReadinessFor(this, pollFd, user->events);
+        if (ready != 0) {
+            *fd = pollFd;
+            *revents = ready;
+            found = true;
+        }
+    }
+    asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
+    return found;
+}
+
 bool Process::mmapTouchShared(uint64_t addr) {
     if (!sharedState || !sharedState->pageTable) {
         return false;
@@ -1003,7 +1310,102 @@ bool Process::mmapTouchShared(uint64_t addr) {
     return false;
 }
 
-bool Process::handleDemandFault(uint64_t faultAddr) {
+MmLock* Process::mmLock() const {
+    return sharedState ? &sharedState->mmLock : nullptr;
+}
+
+namespace {
+// The region covering va (the address space's lock held).
+VmaRegion* findRegion(ProcessSharedState* state, uint64_t va) {
+    VmaRegion* region = state->vmaHint;
+    if (region && va >= region->start && va < region->end) {
+        return region;
+    }
+    region = nullptr;
+    for (VmaRegion* r = state->vmaList; r; r = r->next) {
+        if (va >= r->start && va < r->end) {
+            region = r;
+            break;
+        }
+        if (r->start > va) {
+            break;   // sorted by start
+        }
+    }
+    state->vmaHint = region;
+    return region;
+}
+
+// A fresh zero page at va in anonymous memory, and fault-around (the lock held).
+bool mapAnonymous(ProcessSharedState* state, VmaRegion* region, uint64_t va) {
+    uint64_t phys = PMM::AllocFrame();
+    if (!phys) {
+        return false;   // OOM -> fatal fault
+    }
+    // Anonymous region: zero the fresh frame before it becomes visible. Reach
+    // it through the higher-half direct map, NOT the low identity map: when the
+    // faulting process is a non-PIE (ET_EXEC) image mapped at a low VA, that
+    // image shadows the identity VA of this frame in the active address space,
+    // so an identity zero would clobber the user image (or fault) instead.
+    memset(reinterpret_cast<void*>(VMM::PhysToVirt(phys)), 0, PAGE_SIZE);
+    VMM::MapPageInto(state->pageTable, va, phys, vmaPageFlags(region->prot));
+
+    // Fault-around: memory a program walks through in order (an allocator
+    // handing out a fresh span) gets the next few untouched pages of the region
+    // with this one: one fault instead of eight. Only when the page below is
+    // there already, as a readahead would judge it: mapping ahead of a first
+    // touch cost the browser 60 MiB of pages it never used. Writable private
+    // memory, never past the region.
+    constexpr uint64_t kAnonFaultAround = 7;
+    if (!region->shared && (vmaPageFlags(region->prot) & ReadWrite) && va > region->start &&
+        VMM::VirtualToPhysicalIn(state->pageTable, va - PAGE_SIZE)) {
+        for (uint64_t i = 1; i <= kAnonFaultAround; ++i) {
+            const uint64_t next = va + i * PAGE_SIZE;
+            if (next >= region->end || VMM::VirtualToPhysicalIn(state->pageTable, next)) {
+                break;
+            }
+            const uint64_t frame = PMM::AllocFrame();
+            if (!frame) {
+                break;
+            }
+            memset(reinterpret_cast<void*>(VMM::PhysToVirt(frame)), 0, PAGE_SIZE);
+            VMM::MapPageInto(state->pageTable, next, frame, vmaPageFlags(region->prot));
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool Process::tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode) {
+    constexpr uint64_t kErrPresent = 1, kErrWrite = 2, kErrReserved = 8, kErrProtKey = 32;
+    if (!sharedState || !sharedState->pageTable || (errCode & (kErrReserved | kErrProtKey))) {
+        return false;
+    }
+    const uint64_t va = faultAddr & ~0xFFFULL;
+    if (va < kFastFaultMin || va >= 0x0000800000000000ULL) {
+        return false;
+    }
+    MmLock& lock = sharedState->mmLock;
+    if (!lock.tryLock()) {
+        return false;
+    }
+    bool handled = false;
+    if (errCode & kErrPresent) {
+        // A write to a present page: a copy-on-write break (anything else, as
+        // a stale TLB entry, goes the usual way).
+        if (errCode & kErrWrite) {
+            handled = VMM::HandleCowFault(sharedState->pageTable, faultAddr);
+        }
+    } else if (VmaRegion* region = findRegion(sharedState, va)) {
+        if (!region->file && !region->object && !(region->prot & MemoryProtNone)) {
+            handled = VMM::VirtualToPhysicalIn(sharedState->pageTable, va) != 0 ||
+                      mapAnonymous(sharedState, region, va);
+        }
+    }
+    lock.unlock();
+    return handled;
+}
+
+bool Process::handleDemandFault(uint64_t faultAddr, bool write) {
     if (!sharedState || !sharedState->pageTable) {
         return false;
     }
@@ -1012,15 +1414,14 @@ bool Process::handleDemandFault(uint64_t faultAddr) {
     if (va >= 0x0000800000000000ULL) {
         return false;   // not a user address
     }
+    // Dropped around what may sleep (reading the disk); the region is looked
+    // up again after.
+    MmLockGuard mm(&sharedState->mmLock);
+    int fills = 0;
+again:
 
     // Find the covering region.
-    VmaRegion* region = nullptr;
-    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
-        if (va >= r->start && va < r->end) {
-            region = r;
-            break;
-        }
-    }
+    VmaRegion* region = findRegion(sharedState, va);
     if (!region) {
         return false;   // address is in no mmap region -> genuine fault (SIGSEGV)
     }
@@ -1043,15 +1444,71 @@ bool Process::handleDemandFault(uint64_t faultAddr) {
         return true;
     }
 
-    uint64_t phys = PMM::AllocFrame();
-    if (!phys) {
-        return false;   // OOM -> fatal fault
+    // A page of a file mapped privately: the one kept for every process that
+    // maps it, read-only (copy-on-write where the mapping is writable), and its
+    // neighbours with it; or a copy of its own when it is being written.
+    if (region->file && !region->shared && FileCache::caches(region->file->getNode())) {
+        FileDescriptor* file = region->file;
+        VNode* node = file->getNode();
+        const uint64_t filePos = region->fileOffset + (va - region->start);
+        const uint64_t mappedEnd = region->fileOffset + region->fileLength;
+        if (filePos < mappedEnd) {
+            const uint64_t page = filePos / PAGE_SIZE;
+            uint64_t frame = FileCache::get(node, page);
+            if (!frame && fills++ < 3) {
+                // The big kernel lock may be gone for a while: the region too.
+                VFS::get().retain(file);
+                mm.drop();
+                const bool kept = FileCache::fill(node, page, (mappedEnd + PAGE_SIZE - 1) / PAGE_SIZE);
+                VFS::get().close(file);
+                mm.take();
+                if (!kept) fills = 3;
+                goto again;
+            }
+            if (frame) {
+                const uint64_t flags = vmaPageFlags(region->prot);
+                const bool writable = (flags & ReadWrite) != 0;
+                if (writable && write) {
+                    const uint64_t own = PMM::AllocFrame();
+                    if (!own) {
+                        PMM::FreeFrame(frame);
+                        return false;
+                    }
+                    memcpy(reinterpret_cast<void*>(VMM::PhysToVirt(own)),
+                           reinterpret_cast<const void*>(VMM::PhysToVirt(frame)), PAGE_SIZE);
+                    PMM::FreeFrame(frame);
+                    VMM::MapPageInto(sharedState->pageTable, va, own, flags);
+                    return true;
+                }
+                // (The upper tables stay writable, as fork's: a copy-on-write
+                // leaf becomes writable in place.)
+                const uint64_t shared = writable ? (flags & ~static_cast<uint64_t>(ReadWrite)) | kCowPage : flags;
+                VMM::MapPageInto(sharedState->pageTable, va, frame, shared);
+                if (!writable) {
+                    const uint64_t first = page - page % FileCache::kClusterPages;
+                    for (uint64_t p = first; p < first + FileCache::kClusterPages; p++) {
+                        const uint64_t pos = p * PAGE_SIZE;
+                        if (p == page || pos < region->fileOffset || pos >= mappedEnd) continue;
+                        const uint64_t at = region->start + (pos - region->fileOffset);
+                        if (at >= region->end || VMM::VirtualToPhysicalIn(sharedState->pageTable, at)) continue;
+                        if (const uint64_t other = FileCache::get(node, p)) {
+                            VMM::MapPageInto(sharedState->pageTable, at, other, shared);
+                        }
+                    }
+                }
+                return true;
+            }
+        }
     }
 
     // File-backed region: page in the file contents at the mapped offset and
     // zero-fill any bytes past the file window (EOF tail / short read). The read
     // uses the vnode's positioned read, so the process's fd offset is untouched.
     if (region->file) {
+        uint64_t phys = PMM::AllocFrame();
+        if (!phys) {
+            return false;   // OOM -> fatal fault
+        }
         // Reach the fresh frame through the higher-half direct map (see the
         // anonymous-zero path below for why the identity map is unsafe here).
         uint8_t* dst = reinterpret_cast<uint8_t*>(VMM::PhysToVirt(phys));
@@ -1065,10 +1522,25 @@ bool Process::handleDemandFault(uint64_t faultAddr) {
             }
             VNode* node = region->file->getNode();
             if (node && node->ops && node->ops->read) {
+                const uint64_t flags = vmaPageFlags(region->prot);
+                FileDescriptor* file = region->file;
+                VFS::get().retain(file);   // the region may go meanwhile
+                mm.drop();   // the read may wait for the disk
                 int64_t rd = node->ops->read(node, dst, want, filePos);
+                VFS::get().close(file);
+                mm.take();
                 if (rd > 0) {
                     got = static_cast<uint64_t>(rd);
                 }
+                for (uint64_t i = got; i < PAGE_SIZE; i++) {
+                    dst[i] = 0;
+                }
+                if (VMM::VirtualToPhysicalIn(sharedState->pageTable, va)) {
+                    PMM::FreeFrame(phys);   // mapped meanwhile
+                    return true;
+                }
+                VMM::MapPageInto(sharedState->pageTable, va, phys, flags);
+                return true;
             }
         }
         for (uint64_t i = got; i < PAGE_SIZE; i++) {
@@ -1078,18 +1550,8 @@ bool Process::handleDemandFault(uint64_t faultAddr) {
         return true;
     }
 
-    // Anonymous region: zero the fresh frame before it becomes visible. Reach
-    // it through the higher-half direct map, NOT the low identity map: when the
-    // faulting process is a non-PIE (ET_EXEC) image mapped at a low VA, that
-    // image shadows the identity VA of this frame in the active address space,
-    // so an identity zero would clobber the user image (or fault) instead.
-    uint64_t* z = reinterpret_cast<uint64_t*>(VMM::PhysToVirt(phys));
-    for (uint64_t i = 0; i < PAGE_SIZE / sizeof(uint64_t); i++) {
-        z[i] = 0;
-    }
-
-    VMM::MapPageInto(sharedState->pageTable, va, phys, vmaPageFlags(region->prot));
-    return true;
+    // Anonymous region.
+    return mapAnonymous(sharedState, region, va);
 }
 
 bool Process::mmapCloneRegionsFrom(const Process* parent) {
@@ -1114,6 +1576,7 @@ bool Process::mmapCloneRegionsFrom(const Process* parent) {
         }
         delete old;
     }
+    sharedState->vmaHint = nullptr;
     VmaRegion** link = &sharedState->vmaList;
     for (VmaRegion* r = parent->sharedState->vmaList; r; r = r->next) {
         VmaRegion* copy = new VmaRegion{};
@@ -1155,6 +1618,9 @@ bool Process::replaceImageFrom(Process* image) {
         return false;
     }
 
+    profileNoteMaps();
+    MmLockGuard mm(&sharedState->mmLock);
+    MmLockGuard imageMm(&image->sharedState->mmLock);
     PageTable* oldPageTable = sharedState->pageTable;
     const uint64_t oldMmapBase = sharedState->mmapBase;
     VmaRegion* oldVmaList = sharedState->vmaList;
@@ -1166,6 +1632,8 @@ bool Process::replaceImageFrom(Process* image) {
     sharedState->pageTable = image->sharedState->pageTable;
     sharedState->mmapBase = image->sharedState->mmapBase;
     sharedState->vmaList = image->sharedState->vmaList;
+    sharedState->vmaHint = nullptr;
+    image->sharedState->vmaHint = nullptr;
     userStackBase = image->userStackBase;
     userStackSize = image->userStackSize;
     userStack = image->userStack;
@@ -1385,4 +1853,81 @@ uint64_t Process::mmapRegionCount() const {
         n++;
     }
     return n;
+}
+
+// ---- the Task Manager's figures (cpu/stats.hpp) ----------------------------
+
+void Process::chargeCpu(uint64_t cycles) {
+    burstCycles += cycles;
+    if (sharedState) {
+        __atomic_add_fetch(&sharedState->cpuCycles, cycles, __ATOMIC_RELAXED);
+    }
+}
+
+uint64_t Process::cpuCycles() const {
+    return sharedState ? __atomic_load_n(&sharedState->cpuCycles, __ATOMIC_RELAXED) : 0;
+}
+
+// User pages present in the lower half: only tables this address space owns
+// (kPrivateTable, bit 9) are walked, so the kernel's shared identity tables are
+// skipped, and only user leaves (U/S set) are counted.
+uint64_t Process::residentBytes() const {
+    if (!sharedState || !sharedState->pageTable) {
+        return 0;
+    }
+    constexpr uint64_t kPrivateTable = 1ULL << 9;
+    auto table = [](uint64_t entry) {
+        return reinterpret_cast<const PageTable*>(VMM::PhysToVirt(entry & ADDR_MASK));
+    };
+    auto owned = [](uint64_t entry) {
+        return (entry & Present) && (entry & kPrivateTable);
+    };
+    uint64_t pages = 0;
+    const PageTable* pml4 = table(reinterpret_cast<uint64_t>(sharedState->pageTable));
+    for (int i4 = 0; i4 < 256; ++i4) {
+        const uint64_t e4 = pml4->entries[i4];
+        if (!owned(e4)) {
+            continue;
+        }
+        const PageTable* pdpt = table(e4);
+        for (int i3 = 0; i3 < 512; ++i3) {
+            const uint64_t e3 = pdpt->entries[i3];
+            if (!(e3 & Present) || (e3 & LargePage)) {
+                continue;   // 1 GiB pages are the kernel's identity map
+            }
+            if (!(e3 & kPrivateTable)) {
+                continue;
+            }
+            const PageTable* pd = table(e3);
+            for (int i2 = 0; i2 < 512; ++i2) {
+                const uint64_t e2 = pd->entries[i2];
+                if (!(e2 & Present)) {
+                    continue;
+                }
+                if (e2 & LargePage) {
+                    if (e2 & UserSuper) {
+                        pages += 512;
+                    }
+                    continue;
+                }
+                if (!(e2 & kPrivateTable)) {
+                    continue;
+                }
+                const PageTable* pt = table(e2);
+                for (int i1 = 0; i1 < 512; ++i1) {
+                    const uint64_t e1 = pt->entries[i1];
+                    if ((e1 & Present) && (e1 & UserSuper)) {
+                        ++pages;
+                    }
+                }
+            }
+        }
+    }
+    return pages * PAGE_SIZE;
+}
+
+// root, or an administrator (cpu/user/user.hpp): the account system lets
+// administrators change the system as root can.
+bool Process::isPrivileged() const {
+    return uid == ROOT_UID || UserManager::get().isAdmin(uid);
 }

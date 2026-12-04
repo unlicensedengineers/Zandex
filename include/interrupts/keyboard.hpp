@@ -9,6 +9,7 @@
 #include <cpu/syscall/syscall.hpp>
 #include <common/ports.hpp>
 #include <graphics/console.hpp>
+#include <boot/splash.hpp>
 #include <interrupts/keymap.hpp>
 #include <ipc/ipc.hpp>
 #include <time/tsc_timer.hpp>
@@ -228,6 +229,9 @@ public:
             return false;
         }
         setDown(keycode, down);
+        if (down && keycode == KeyEscape) {
+            BootSplash::escape();   // the boot screen's details (nothing once it is gone)
+        }
         if (down && (keycode == KeyCapsLock || keycode == KeyNumLock || keycode == KeyScrollLock)) {
             if (keycode == KeyCapsLock) capsLock = !capsLock;
             if (keycode == KeyNumLock) numLock = !numLock;
@@ -289,7 +293,14 @@ public:
     // One mouse report. Returns false (and posts nothing) when it changes
     // nothing: no motion, no wheel, the same buttons. A report that only
     // releases a button is not empty.
-    bool injectPointerDelta(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel = 0, const char* prefix = "[mouse]") {
+    // Deltas are as wide as the device's fields (a report-protocol USB mouse
+    // may have 12- or 16-bit X/Y); they are clamped to 16 bits here. The
+    // wheel is positive away from the user (HID's sense).
+    bool injectPointerDelta(uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel = 0, const char* prefix = "[mouse]") {
+        auto clamp16 = [](int32_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; };
+        dx = clamp16(dx);
+        dy = clamp16(dy);
+        wheel = clamp16(wheel);
         if (dx == 0 && dy == 0 && wheel == 0 && static_cast<uint16_t>(buttons & 0x07) == mouseButtons) {
             return false;
         }

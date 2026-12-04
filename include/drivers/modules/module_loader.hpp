@@ -28,7 +28,7 @@ public:
     static constexpr size_t MAX_MODULES = 32;
 
     // Every *.idrv in `directory` whose table matches a device present. At
-    // boot the root disk's /drivers goes first, then the initrd's /lib/drivers:
+    // boot the root disk's /drivers goes first, then /System/Drivers:
     // a module whose name is already loaded is skipped, so one on the disk
     // replaces the built-in one (a driver update without a new initrd).
     static void loadBootModules(const char* directory);

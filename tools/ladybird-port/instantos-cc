@@ -1,0 +1,72 @@
+#!/bin/bash
+# The C and C++ compiler of the Ladybird port (instantos-cc, and instantos-c++,
+# a link to it): clang 20 for x86_64-unknown-linux-musl, so that __linux__ is
+# defined and every configure script and CMake file sees an ordinary Linux
+# compiler, with mlibc's headers, startup object, loader and libraries
+# (MLIBC_ROOT) instead of musl's. C++ uses the shared libc++ built for it.
+#
+#   MLIBC_ROOT=...  the sysroot; default: build/mlibc-root of this tree
+set -e
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+: "${MLIBC_ROOT:=$(cd "$here/../.." && pwd)/build/mlibc-root}"
+LLVM="${LLVM_BIN:-/usr/lib/llvm-20/bin}"
+BUILTINS="$(ls /usr/lib/llvm-20/lib/clang/20/lib/linux/libclang_rt.builtins-x86_64.a 2>/dev/null || true)"
+
+case "$(basename "$0")" in
+  *++*) cxx=1; drv="$LLVM/clang++" ;;
+  *)    cxx=0; drv="$LLVM/clang" ;;
+esac
+
+link=1; shared=0; stdlibs=1; nostart=0; nocxx=0; lang=
+prev=; inputs=0
+for a in "$@"; do
+  case "$a" in
+    -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dumpversion|-dumpmachine|-print-*|--print-*) link=0 ;;
+    -l*|*.o|*.a|*.so|*.so.*|*.lo|*.obj|*.c|*.cc|*.cpp|*.cxx|*.C|*.s|*.S|*.sx|*.m|*.mm|*.bc|*.ll|*.ii|*.i) inputs=1 ;;
+  esac
+  case "$a" in
+    -shared) shared=1 ;;
+    -nostdlib|-nodefaultlibs) stdlibs=0 ;;
+    -nostdlib++) nocxx=1 ;;
+    -nostartfiles) nostart=1 ;;
+    -r) stdlibs=0; nostart=1 ;;
+  esac
+  [ "$prev" = -x ] && lang="$a"
+  prev="$a"
+done
+case "$lang" in c++*|objective-c++*) cxx=1 ;; esac
+# A query (clang -v, -###): nothing to link. Response files (@file) are inputs.
+case " $* " in *" @"*) inputs=1 ;; esac
+[ "$inputs" = 0 ] && [ -z "$lang" ] && link=0
+
+# --sysroot keeps the driver off the host's libraries and headers.
+flags=(--target=x86_64-unknown-linux-musl --sysroot="$MLIBC_ROOT" -nostdlibinc -D_GNU_SOURCE -fno-stack-protector -fPIC
+       -D__INSTANTOS__=1 -Wno-unused-command-line-argument)
+if [ "$cxx" = 1 ]; then
+  flags+=(-nostdinc++)
+  # Not while libc++ itself is built (tools/build-libcxx.sh): its own headers.
+  [ -z "${INSTANTOS_BUILDING_LIBCXX:-}" ] && flags+=(-isystem "$MLIBC_ROOT/include/c++/v1")
+fi
+# Linux headers that mlibc lacks and the ports use (include_next where it has them).
+flags+=(-isystem "$here/include" -isystem "$MLIBC_ROOT/include")
+
+# Nothing to link: the compile alone (or a version query).
+if [ "$link" = 0 ]; then
+  exec "$drv" "${flags[@]}" "$@"
+fi
+
+pre=(-fuse-ld=lld -nostdlib -L"$MLIBC_ROOT/lib" -Wl,--build-id=sha1)
+post=()
+if [ "$shared" = 0 ] && [ "$nostart" = 0 ] && [ "$stdlibs" = 1 ]; then
+  pre+=(-pie -Wl,--dynamic-linker,/lib/mlibc/ld-instantos.so "$MLIBC_ROOT/lib/crt1.o")
+fi
+pre+=(-Wl,-rpath,/lib/mlibc)
+# clang's driver must not add libstdc++'s own -lstdc++ for a C++ link.
+[ "$cxx" = 1 ] && pre+=(-nostdlib++)
+if [ "$stdlibs" = 1 ]; then
+  [ "$cxx" = 1 ] && [ "$nocxx" = 0 ] && post+=(-lc++ -lc++abi -lunwind)
+  [ -f "$MLIBC_ROOT/lib/librust-compat.a" ] && post+=(-lrust-compat)
+  [ -n "$BUILTINS" ] && post+=("$BUILTINS")
+  post+=(-lc)
+fi
+exec "$drv" "${flags[@]}" "${pre[@]}" "$@" "${post[@]}"

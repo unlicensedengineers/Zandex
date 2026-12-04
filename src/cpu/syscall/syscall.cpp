@@ -1,3 +1,6 @@
+#include <cpu/stats.hpp>
+#include <cpu/clipboard.hpp>
+#include <cpu/profiler.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <cpu/percpu.hpp>
@@ -135,8 +138,11 @@ void Syscall::initializeCpu() {
     uint64_t efer = rdmsr(MSR_EFER);
     wrmsr(MSR_EFER, efer | 0x1);
 
+    // SYSRET takes SS = base + 8 and CS = base + 16. Intel forces their RPL to 3;
+    // AMD takes SS's from the base, so it carries it (0x10 | 3): with a 0 the
+    // program ran with SS 0x18 and the return from its first interrupt faulted.
     uint64_t star = (static_cast<uint64_t>(0x08) << 32) |
-                    (static_cast<uint64_t>(0x10) << 48);
+                    (static_cast<uint64_t>(0x13) << 48);
     wrmsr(MSR_STAR, star);
 
     wrmsr(MSR_LSTAR, reinterpret_cast<uint64_t>(&syscallEntry));
@@ -166,8 +172,17 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_serial_write(arg1, arg2);
         case Read:
             return sys_read(arg1, arg2, arg3);
-        case Open:
-            return sys_open(arg1, arg2, arg3);
+        case Open: {
+            if (!Profiler::active()) {
+                return sys_open(arg1, arg2, arg3);
+            }
+            const uint64_t start = Profiler::cycles();
+            const uint64_t r = sys_open(arg1, arg2, arg3);
+            char path[200] = {};
+            copyStringFromUser(arg1, path, sizeof(path));
+            Profiler::addEvent("open", Profiler::cycles() - start, static_cast<int64_t>(r), path);
+            return r;
+        }
         case Close:
             return sys_close(arg1);
         case GetPID:
@@ -429,7 +444,7 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
         case PartitionList:
             return sys_partition_list(arg1, arg2);
         case PartitionSetType:
-            return sys_partition_set_type(arg1, arg2);
+            return sys_partition_set_type(arg1, arg2, arg3);
         case PartitionMount:
             return sys_partition_mount(arg1, arg2, arg3);
         case FutexWait:
@@ -454,6 +469,28 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_getrlimit(arg1, arg2);
         case SetRlimit:
             return sys_setrlimit(arg1, arg2);
+        case Madvise:
+            return sys_madvise(arg1, arg2, arg3);
+        case Profile:
+            return Profiler::syscall(arg1, arg2, arg3);
+        case AudioTest:
+            return sys_audio_test(arg1, arg2, arg3, arg4, arg5);
+        case Audio:
+            return sys_audio(arg1, arg2, arg3, arg4);
+        case SharedGrant:
+            return sys_shared_grant(arg1, arg2);
+        case SysStats:
+            return Stats::syscall(arg1, arg2, arg3, arg4);
+        case Clipboard:
+            return SystemClipboard::syscall(arg1, arg2, arg3, arg4, arg5);
+        case Accounts:
+            return sys_accounts(arg1, arg2, arg3, arg4);
+        case EfiVariable:
+            return sys_efi_variable(arg1, arg2);
+        case SleepNs:
+            return sys_sleep_ns(arg1);
+        case PartitionInfo:
+            return sys_partition_info(arg1, arg2, arg3);
         case Reboot:
             return sys_reboot(arg1);
         case Display:
@@ -655,8 +692,12 @@ extern "C" uint64_t syscallHandler(uint64_t syscall_num, uint64_t arg1, uint64_t
     {
         StorageLock::AllowUnlocked unlocked(storageMayRunUnlocked(syscall_num));
         getPerCPU()->currentSyscall = syscall_num;
+        const uint64_t profileStart = Profiler::active() ? Profiler::cycles() : 0;
         result = Syscall::get().handle(syscall_num, arg1, arg2, arg3, arg4, arg5);
         getPerCPU()->currentSyscall = ~0ULL;   // this thread may have moved CPUs
+        if (profileStart) {
+            Profiler::noteSyscall(syscall_num, Profiler::cycles() - profileStart);
+        }
     }
     Debug::endSyscallTrace(current);
 

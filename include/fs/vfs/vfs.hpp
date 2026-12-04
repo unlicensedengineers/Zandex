@@ -112,15 +112,27 @@ public:
     // Backed by a block device (ext4, FAT32): its operations run under the
     // storage lock instead of the big kernel lock (fs/storage/storage_lock.hpp).
     virtual bool isBlockBacked() const { return false; }
+    // Its files' pages may be kept and shared between the programs that map
+    // them (memory/file_cache.hpp): their data changes only through write,
+    // truncate and create, which tell the cache.
+    virtual bool cachesPages() const { return false; }
     // Called by the VFS when it is done with a node this filesystem returned
     // (from lookup/create/mkdir/...). Filesystems that make a fresh node per
     // lookup (ext4) free it here; the in-memory ones keep theirs (no-op).
     virtual void releaseNode(VNode* node) { (void)node; }
     
     const char* getName() { return name; }
-    
+
+    // Mounted read-only (VFS::mount with readOnly): the VFS refuses every
+    // write path with EROFS, and the drivers that can write (ext4, FAT32)
+    // check it as well, so nothing reaches the disk. Set before mount(), so a
+    // driver can skip what it would write while mounting (journal replay).
+    bool isReadOnly() const { return readOnly; }
+    void setReadOnly(bool value) { readOnly = value; }
+
 protected:
     char name[64];
+    bool readOnly = false;
 };
 
 class FileDescriptor {
@@ -149,6 +161,7 @@ private:
 
 struct MountPoint {
     char path[256];
+    char source[32];   // the device, e.g. "/dev/disk0p2" (empty: none)
     FileSystem* fs;
     MountPoint* next;
 };
@@ -161,8 +174,19 @@ public:
     
     void initialize();
     
-    int mount(FileSystem* fs, const char* path);
+    // readOnly: see FileSystem::isReadOnly. source names the device for
+    // /etc/mtab ("/dev/disk0p2"), or nullptr.
+    int mount(FileSystem* fs, const char* path, bool readOnly = false, const char* source = nullptr);
     int unmount(const char* path);
+    // Records a file system its caller mounted (fs->mount, under the storage
+    // lock, read-only) at `path`: the other partitions are mounted before
+    // their mount point is known, since it is named after their label.
+    int attach(FileSystem* fs, const char* path, const char* source);
+    // Takes the mount at `path` off the tree (not "/"). The file system is
+    // not freed: nodes of it may still be held. 0, or -1 when nothing is
+    // mounted there.
+    int detach(const char* path);
+    bool isMountPoint(const char* path);
     
     int open(const char* path, int flags, FileDescriptor** fd, uint32_t mode = 0666);
     void retain(FileDescriptor* fd);
@@ -196,6 +220,31 @@ public:
     int symlink(const char* target, const char* linkPath);
     int getLastError() const { return lastError; }
 
+    // Whether a write through `path` would hit a read-only mount. entryInParent:
+    // the operation changes the directory holding the last component (create,
+    // mkdir, unlink, rmdir, rename, link, symlink, mknod), so the parent's file
+    // system counts; otherwise the node's own (open for writing, truncate,
+    // chmod, chown, utime), or its parent's when it does not exist yet.
+    bool isReadOnly(const char* path, bool entryInParent);
+    static bool isReadOnly(FileDescriptor* fd);
+    // The read-only directory mounted at /XTDrives that lists the mounts below it.
+    static FileSystem* mountDirectory();
+    // Another such directory (/Apps and /Users when the root has none).
+    static FileSystem* newMountDirectory();
+
+    // The old name of a moved system path (plans/layout.md): `from` and every
+    // path below it are looked up as the same path below `to` ("/mnt" ->
+    // "/XTDrives", "/bin/icons" -> "/System/Assets/icons"). Added at boot
+    // only, before anything runs, so lookups read the table without a lock.
+    bool addAlias(const char* from, const char* to);
+    // `path` with its alias applied (written into `buffer`, 256 bytes), or
+    // `path` itself.
+    const char* dealias(const char* path, char* buffer) const;
+    template <typename Fn>
+    void forEachAlias(Fn fn) const {
+        for (int i = 0; i < aliasCount; ++i) fn(aliases[i].from, aliases[i].to);
+    }
+
     // Resolve a path to its VNode (following the final symlink unless
     // followFinal is false). Used by the syscall layer for special files (FIFOs)
     // that need the underlying node without a FileDescriptor.
@@ -211,6 +260,20 @@ public:
             fn(mp->path, mp->fs ? mp->fs->getName() : "unknown");
         }
     }
+    // The same with the device and read-only flag: fn(path, type, source, ro),
+    // oldest mount first ("/" is not in the list).
+    template <typename Fn>
+    void forEachMountDetailed(Fn fn) {
+        MountPoint* list[64];
+        int n = 0;
+        for (MountPoint* mp = mountPoints; mp && n < 64; mp = mp->next) list[n++] = mp;
+        while (n > 0) {
+            MountPoint* mp = list[--n];
+            fn(mp->path, mp->fs ? mp->fs->getName() : "unknown", mp->source,
+               mp->fs && mp->fs->isReadOnly());
+        }
+    }
+    FileSystem* rootFileSystem() const { return rootFS; }
     
 private:
     VNode* resolvePath(const char* path, char* lastComponent, bool followFinal = true, int symlinkDepth = 0);
@@ -222,4 +285,13 @@ private:
     MountPoint* mountPoints;
     bool initialized;
     int lastError;
+
+    struct Alias {
+        char from[64];
+        char to[128];
+        int fromLength;
+    };
+    static constexpr int kMaxAliases = 48;
+    Alias aliases[kMaxAliases];
+    int aliasCount = 0;
 };

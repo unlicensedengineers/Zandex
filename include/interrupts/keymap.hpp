@@ -31,10 +31,15 @@ inline uint16_t fromPs2Set1(uint8_t scancode) {
 
 // The same for the codes that follow an E0 prefix. The "fake shifts" some
 // keyboards wrap around their extended keys (E0 2A, E0 36) are not keys.
+// The volume keys are the Microsoft multimedia codes every PS/2 keyboard
+// with them sends (and QEMU's i8042 for audiomute/volumeup/volumedown).
 inline uint16_t fromPs2Set1Extended(uint8_t scancode) {
     switch (scancode) {
     case 0x1C: return KeypadEnter;
     case 0x1D: return KeyRightControl;
+    case 0x20: return KeyMute;
+    case 0x2E: return KeyVolumeDown;
+    case 0x30: return KeyVolumeUp;
     case 0x35: return KeypadSlash;
     case 0x37: return KeyPrintScreen;
     case 0x38: return KeyRightAlt;
@@ -59,11 +64,13 @@ inline bool isModifierKey(uint16_t key) {
     return key >= KeyLeftControl && key <= KeyRightSuper;
 }
 
-// Keys that do not repeat while held: modifiers, the locks, Print Screen and
-// Pause.
+// Keys that do not repeat while held: modifiers, the locks, Print Screen,
+// Pause and Mute (a toggle; Volume Up/Down repeat, so holding one keeps
+// stepping the volume).
 inline bool repeats(uint16_t key) {
     return !isModifierKey(key) && key != KeyCapsLock && key != KeyNumLock &&
-           key != KeyScrollLock && key != KeyPrintScreen && key != KeyPause && key != KeyNone;
+           key != KeyScrollLock && key != KeyPrintScreen && key != KeyPause && key != KeyMute &&
+           key != KeyNone;
 }
 
 // With Num Lock off the keypad's digits and point are its navigation keys.

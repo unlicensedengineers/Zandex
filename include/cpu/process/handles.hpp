@@ -17,7 +17,8 @@ enum class HandleType : uint16_t {
   GpuContext,
   Font,
   Pipe,
-  Socket
+  Socket,
+  Audio      // an audio device's stream (the Audio syscall)
 };
 
 enum HandleRights : uint32_t {

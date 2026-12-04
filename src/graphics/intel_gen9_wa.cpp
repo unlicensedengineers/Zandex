@@ -179,6 +179,7 @@ bool IntelGen9Driver::prepareRendering() {
     log(" set, ");
     logDec(holding);
     log(" hold\n");
+    initializeClock();
 
     contextWorkaroundCount = gen9ContextWorkarounds(contextWorkarounds, sseu);
 
@@ -227,7 +228,7 @@ bool IntelGen9Driver::prepareRendering() {
 
 void IntelGen9Driver::applyEngineWorkarounds(EngineState& e) {
     static bool reported[kEngineCount] = {};
-    const int index = &e == &engines[0] ? 0 : 1;
+    const int index = static_cast<int>(&e - engines);
     if (e.base != RENDER_RING_BASE) {
         e.workaroundsApplied = true;   // Skylake has none for the blitter
         return;

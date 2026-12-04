@@ -2,6 +2,7 @@
 
 #include <graphics/console.hpp>
 #include <time/rtc.hpp>
+#include <time/time_page.hpp>
 #include <time/tsc_timer.hpp>
 
 uint64_t boot_unix_time = 0;
@@ -59,6 +60,10 @@ bool time_init() {
     return true;
 }
 
+uint64_t time_wall_offset_ns() {
+    return wall_offset_ns;
+}
+
 uint64_t time_get_unix_ns() {
     return wall_offset_ns + time_get_uptime_ns();
 }
@@ -74,6 +79,7 @@ bool time_set_unix_ns(uint64_t unix_ns) {
     }
     wall_offset_ns = unix_ns - uptime;
     boot_unix_time = wall_offset_ns / 1000000000ULL;
+    TimePage::publish();
     return true;
 }
 

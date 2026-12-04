@@ -238,7 +238,7 @@ uint64_t installSocket(UnixSocket* socket, bool cloexec) {
 }
 
 uint64_t deadline(uint64_t timeoutMs) {
-    return timeoutMs == 0 ? 0 : time_get_uptime_ms() + timeoutMs;
+    return timeoutMs == 0 ? 0 : time_deadline_after_ms(timeoutMs);
 }
 
 // Sleep until something changes, the deadline passes (-EAGAIN, as Linux's
@@ -258,9 +258,14 @@ uint64_t waitForEvent(UnixSocket* socket, uint64_t deadlineMs) {
         current->sleepUntil(deadlineMs, true);
     }
     retainSocket(socket);
+    // Its own socket: what arrives for it, and room made by its peer's reads,
+    // are announced on it (listeners and connects: every event, see wakeAll).
+    current->beginWaitChannels();
+    current->addWaitChannel(socket->listening ? nullptr : socket);
     current->setState(ProcessState::Blocked);
     Scheduler::get().scheduleFromSyscall();
     current->clearSleep();
+    current->endWaitChannels();
     const bool closed = socket->refs == 1;
     releaseSocket(socket);
     if (closed) {
@@ -471,7 +476,7 @@ uint64_t sendCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
             }
             peer->rxTail = chunk;
             peer->rxBytes += n;
-            wakeAll();
+            Scheduler::get().wakeChannel(peer, peer->peer);
             return n;
         }
         if (nonBlocking) {
@@ -561,7 +566,7 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
                 }
                 socket->rxBytes -= chunk->length;
                 freeChunk(chunk);
-                wakeAll();
+                Scheduler::get().wakeChannel(socket, socket->peer);   // room for its sender
                 result->bytes = n;
                 return 0;
             }
@@ -610,7 +615,7 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
                 }
             }
             if (!peek) {
-                wakeAll();
+                Scheduler::get().wakeChannel(socket, socket->peer);   // room for its sender
             }
             if (!waitAll || copied >= length || tookRights) {
                 result->bytes = copied;

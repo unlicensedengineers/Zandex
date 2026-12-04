@@ -22,10 +22,12 @@
 #include <cpu/idt/idt.hpp>
 #include <cpu/apic/irqs.hpp>
 #include <memory/pmm.hpp>
+#include <memory/file_cache.hpp>
 #include <memory/heap.hpp>
 #include <memory/vmm.hpp>
 #include <graphics/framebuffer.hpp>
 #include <graphics/gpu.hpp>
+#include <boot/splash.hpp>
 #include <graphics/console.hpp>
 #include <cpu/acpi/acpi.hpp>
 #include <cpu/acpi/pci_bus.hpp>
@@ -39,7 +41,10 @@
 #include <drivers/usb/xhci.hpp>
 #include <drivers/modules/module_loader.hpp>
 #include <boot/boot_config.hpp>
+#include <boot/efi_runtime.hpp>
 #include <fs/partition/disk_registry.hpp>
+#include <fs/partition/other_mounts.hpp>
+#include <fs/layout/layout.hpp>
 #include <interrupts/keyboard.hpp>
 #include <interrupts/timer.hpp>
 #include <drivers/net/net_device.hpp>
@@ -761,7 +766,9 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     Console::get().initialize(&fb);
     Console::get().setBackgroundColor(0);
     Console::get().setTextColor(0xFFFFFF);
-    fb.clear(0);
+    // The boot screen iboot drew stays (iboot/splash.hpp); the log goes to
+    // the serial port and the ring until Esc.
+    BootSplash::begin(fb, bootInfo);
 #ifdef INSTANTOS_BOOT_SPINNER
     BootSpinner bootSpinner(fb);
     activeBootSpinner = &bootSpinner;
@@ -814,6 +821,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
 #endif
     
     PMM::Initialize(bootInfo->memoryMap, bootInfo->kernelBase, bootInfo->kernelSize);
+    BootSplash::progress(260);
     // The boot CPU still runs on the stack the firmware gave iboot, and keeps
     // it for good (this frame never returns). That stack is EfiBootServicesData,
     // which iboot hands the PMM as free memory, so without this the PMM gave its
@@ -891,9 +899,13 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
         }
     }
     heap_init(heapBase, heapSize);
+    PMM::SetReclaim(FileCache::reclaim);
 #ifdef INSTANTOS_BOOT_SPINNER
     bootSpinner.step();
 #endif
+
+    BootSplash::progress(320);
+    EfiRuntime::initialize(bootInfo);   // the firmware's variables (the installer's boot entry)
 
     if(!ACPI::get().initialize(bootInfo->rsdp)) {
         Console::get().drawText("ACPI: [ ");
@@ -909,6 +921,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     IDT::get();
     PIC::disable();
 
+    BootSplash::progress(380);
     if(!APICManager::get().initialize()) {
         Console::get().drawText("APIC: [ ");
         Console::get().setTextColor(0xFF0000);
@@ -928,6 +941,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     apic.mapIRQ(IRQ_TIMER, VECTOR_TIMER, targetCore);
     drawTextLine("[BOOT] after mapIRQ timer");
     Scheduler::get().initialize();
+    BootSplash::progress(430);
 #ifdef INSTANTOS_BOOT_SPINNER
     bootSpinner.step();
 #endif
@@ -957,6 +971,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
         drawHexLine("[BOOT] PCI devices=", pciDevices);
     }
     USBInput::get().initialize();
+    BootSplash::progress(500);
     I2CHIDController::get().initialize();
 #ifdef INSTANTOS_BOOT_SPINNER
     bootSpinner.step();
@@ -981,6 +996,28 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     Console::get().drawText("x");
     Console::get().drawNumber(static_cast<int64_t>(fb.getHeight()));
     Console::get().drawText("\n");
+    {
+        // iboot's report on the screen mode: the mode it chose, the monitor's
+        // native size (EDID) and what GOP offered.
+        char gop[256];
+        char edid[24];
+        char mode[24];
+        if (BootConfig::get("gopmode", mode, sizeof(mode))) {
+            Console::get().drawText("[BOOT] video: mode ");
+            Console::get().drawText(mode);
+            if (BootConfig::get("edid", edid, sizeof(edid))) {
+                Console::get().drawText(", monitor ");
+                Console::get().drawText(edid);
+            } else {
+                Console::get().drawText(", no EDID");
+            }
+            if (BootConfig::get("gop", gop, sizeof(gop))) {
+                Console::get().drawText(", offered ");
+                Console::get().drawText(gop);
+            }
+            Console::get().drawText("\n");
+        }
+    }
     if (gpu.initialize(&fb) && gpu.getActiveBackendKind() == GPUBackendKind::VirtIO) {
         uint32_t gpuWidth = 0;
         uint32_t gpuHeight = 0;
@@ -989,6 +1026,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
         Console::get().setCopyScrollEnabled(true);
         fb.clear(0);
         gpu.flush(0, 0, gpuWidth, gpuHeight);
+        BootSplash::redraw();   // (the virtio-gpu's own framebuffer)
 #ifdef INSTANTOS_BOOT_SPINNER
         bootSpinner.step();
 #endif
@@ -1022,12 +1060,14 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     bootSpinner.step();
 #endif
     
+    BootSplash::progress(600);
     Syscall::get().initialize();
 #ifdef INSTANTOS_BOOT_SPINNER
     bootSpinner.step();
 #endif
 
     SMP::startAPs();
+    BootSplash::progress(660);
 
     TableRegister gdtr = {};
     TableRegister idtr = {};
@@ -1040,6 +1080,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     drawHexLine("[BOOT] IDTR base=", idtr.base);
 
     UserManager::get().initialize();
+    BootSplash::progress(700);
     SessionManager::get().initialize();
     VFS::get().initialize();
 #ifdef INSTANTOS_BOOT_SPINNER
@@ -1200,6 +1241,12 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
         Console::get().setTextColor(0xFFFFFF);
         Console::get().drawText(" ]\n");
     }
+    // The other partitions (Windows' C: and D:, the EFI partition, ...),
+    // read-only under /XTDrives; it needs no directory on the root.
+    OtherMounts::mountDirectory();
+    if (controller) {
+        OtherMounts::mountAll();
+    }
 #ifdef INSTANTOS_BOOT_SPINNER
     bootSpinner.step();
 #endif
@@ -1215,8 +1262,8 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     }
     
     // An installed system (instant-install wrote /.installed on its root) has
-    // its own /bin, /lib, /include and /netsurf: the initrd's are not mounted
-    // over them. The initrd is still loaded, as the rescue system (a boot
+    // its own /bin, /lib, /include, /netsurf, /System and /Apps: the initrd's
+    // are not mounted over them. The initrd is still loaded, as the rescue system (a boot
     // without root=) and for /etc/ssl.
     FileStats installedStats = {};
     const bool installedRoot = VFS::get().stat("/.installed", &installedStats) == 0;
@@ -1283,6 +1330,11 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
             Console::get().setTextColor(0xFFFFFF);
             Console::get().drawText(" ]\n");
 
+            // /System (assets, drivers), the app bundles at /Apps/<Name> and
+            // /Users (plans/layout.md).
+            Layout::mountSystemTrees(reinterpret_cast<void*>(bootInfo->initrdBase), bootInfo->initrdSize,
+                                     installedRoot);
+
             // A writable in-memory /tmp (tmpfs). RamFS supports the full Unix
             // surface (ownership, mknod/mkfifo, etc.) that FAT32 cannot.
             static RamFS tmpfs;
@@ -1316,10 +1368,22 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 );
                 VFS::get().mkdir("/etc/ssl", 0755);
                 VFS::get().mount(&sslInitrdfs, "/etc/ssl");
-                writeSystemFile("/etc/passwd",
-                    "root:x:0:0:root:/:/bin/bash\n");
-                writeSystemFile("/etc/group",
-                    "root:x:0:\n");
+                // The Vulkan loader's driver manifests (initrd "vulkan/icd.d/",
+                // Mesa's anv), where it looks on Linux: /etc/vulkan/icd.d.
+                static InitrdFS vulkanInitrdfs(
+                    reinterpret_cast<void*>(bootInfo->initrdBase),
+                    bootInfo->initrdSize,
+                    "vulkan"
+                );
+                VFS::get().mkdir("/etc/vulkan", 0755);
+                VFS::get().mount(&vulkanInitrdfs, "/etc/vulkan");
+                // The accounts: /config/users.db on a disk we may write (an
+                // installed system, a test disk), else the live account;
+                // they write /etc/passwd and /etc/group.
+                {
+                    FileSystem* rootFs = VFS::get().rootFileSystem();
+                    UserManager::get().startStorage(rootFs && !rootFs->isReadOnly());
+                }
                 writeSystemFile("/etc/hostname",
                     "instantos\n");
                 // /etc/resolv.conf is written by network-manager once DHCP
@@ -1355,20 +1419,26 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 // and mount can enumerate filesystems. Each line has the six
                 // standard fields: fsname dir type opts freq passno.
                 {
-                    char mtab[1024];
+                    static char mtab[4096];   // (static: over 4 KiB of stack needs __chkstk)
                     size_t off = 0;
                     auto appendStr = [&](const char* s) {
                         for (const char* p = s; *p && off + 1 < sizeof(mtab); ++p) {
                             mtab[off++] = *p;
                         }
                     };
-                    VFS::get().forEachMount([&](const char* path, const char* type) {
-                        appendStr(type);   // mnt_fsname (device) - use fs type name
+                    if (FileSystem* root = VFS::get().rootFileSystem()) {
+                        appendStr("/dev/root / ");
+                        appendStr(root->getName());
+                        appendStr(root->isReadOnly() ? " ro 0 0\n" : " rw 0 0\n");
+                    }
+                    VFS::get().forEachMountDetailed([&](const char* path, const char* type, const char* source,
+                                                        bool readOnly) {
+                        appendStr(source[0] ? source : type);   // mnt_fsname: the device, else the type
                         appendStr(" ");
                         appendStr(path);   // mnt_dir
                         appendStr(" ");
                         appendStr(type);   // mnt_type
-                        appendStr(" rw 0 0\n");  // opts freq passno
+                        appendStr(readOnly ? " ro 0 0\n" : " rw 0 0\n");  // opts freq passno
                     });
                     mtab[off] = '\0';
                     writeSystemFile("/etc/mtab", mtab);
@@ -1407,14 +1477,19 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
 
 
 
+            // The old names of what moved (/mnt, /lib/drivers, /bin/icons, ...).
+            Layout::addCompatibilityAliases();
+
             if (libMountResult == 0) {
                 // Driver modules for the devices present, before anything
                 // asks for a NIC (docs/idrv.md): the root disk's /drivers
-                // first, so a module there replaces the initrd's of that name.
+                // first, so a module there replaces the system's of that name,
+                // then /System/Drivers (the initrd's, or an installed disk's).
                 ModuleLoader::loadBootModules("/drivers");
-                ModuleLoader::loadBootModules("/lib/drivers");
+                ModuleLoader::loadBootModules("/System/Drivers");
                 Debug::initializeKernelSymbols();
                 // graphics-compositor takes over the framebuffer, so login starts it after authentication.
+                BootSplash::progress(800);
                 launchInitrdService("/bin/input-manager");
                 launchInitrdService("/bin/storage-manager");
                 // Real hardware has no serial port: keep the kernel log on our
@@ -1422,10 +1497,15 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 if (instantOSDisk) {
                     launchInitrdService("/bin/log-saver");
                 }
+                // The settings store first: audio-manager and the compositor
+                // read theirs when they start.
+                launchInitrdService("/bin/settings-manager");
                 launchInitrdService("/bin/process-manager");
                 launchInitrdService("/bin/network-manager");
                 launchInitrdService("/bin/font-manager");
+                launchInitrdService("/bin/audio-manager");
                 launchInitrdService("/bin/session-manager");
+                BootSplash::progress(880);
                 launchInitrdService("/bin/login");
             }
         }
@@ -1444,6 +1524,7 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     // APs were parked); from here on every CPU schedules and all kernel code
     // runs under it. The first switch passes the lock to the process (its
     // trampoline drops it before entering user mode) or to idle.
+    BootSplash::progress(900);
     SMP::startScheduling();
     KernelLock::enter();
     Scheduler::get().yield(); // Start running processes

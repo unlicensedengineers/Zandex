@@ -129,6 +129,7 @@ public:
     // watchdog, which may run while a hung CPU holds those locks.
     void drawRawUnlocked(const char* str);
     void setFramebufferOutputEnabled(bool enabled) { framebufferOutputEnabled = enabled; }
+    bool framebufferOutputOn() const { return framebufferOutputEnabled; }
     iFramebuffer* getFramebuffer() { return framebuffer; }
     // For a kernel exception's report: when this CPU faulted while holding the
     // console lock, its report would wait for that lock forever, so the lock

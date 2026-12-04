@@ -1,0 +1,14 @@
+/* File system types as statfs reports them (Linux's values). */
+#ifndef _INSTANTOS_LINUX_MAGIC_H
+#define _INSTANTOS_LINUX_MAGIC_H
+#define EXT4_SUPER_MAGIC 0xEF53
+#define MSDOS_SUPER_MAGIC 0x4d44
+#define TMPFS_MAGIC 0x01021994
+#define RAMFS_MAGIC 0x858458f6
+#define SYSFS_MAGIC 0x62656572
+#define PROC_SUPER_MAGIC 0x9fa0
+#define NFS_SUPER_MAGIC 0x6969
+#define SMB_SUPER_MAGIC 0x517B
+#define FUSE_SUPER_MAGIC 0x65735546
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
+#endif

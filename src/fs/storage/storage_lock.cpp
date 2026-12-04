@@ -7,6 +7,7 @@
 #include <cpu/process/scheduler.hpp>
 #include <cpu/tlb.hpp>
 #include <fs/vfs/vfs.hpp>
+#include <memory/file_cache.hpp>
 #include <time/tsc_timer.hpp>
 
 namespace {
@@ -45,6 +46,13 @@ bool mayDropBkl() {
     if (!running) {
         return false;
     }
+    // Only while it is Running: one already marked Blocked (on its way into
+    // schedule()) may be woken and queued by what happens meanwhile, and
+    // without the lock another CPU would then switch to it while this CPU is
+    // still on its kernel stack.
+    if (running->getState() != ProcessState::Running) {
+        return false;
+    }
     const uint32_t depth = running->getStorageUnlockDepth();
     return depth != 0 && KernelLock::depth() == depth;
 }
@@ -59,15 +67,34 @@ bool mayDropBkl() {
 STORAGE_OP(open, int, (VNode* n, int flags), (n, flags))
 STORAGE_OP(close, int, (VNode* n), (n))
 STORAGE_OP(read, int64_t, (VNode* n, void* buf, uint64_t size, uint64_t off), (n, buf, size, off))
-STORAGE_OP(write, int64_t, (VNode* n, const void* buf, uint64_t size, uint64_t off), (n, buf, size, off))
+// These three change a file's data (or make a file under a number another had):
+// pages of it that are kept for mappings are no longer its own.
+int64_t locked_write(VNode* n, const void* buf, uint64_t size, uint64_t off) {
+    StorageLock::Section section;
+    const int64_t written = innerOps(n).write(n, buf, size, off);
+    FileCache::invalidate(n->getFS(), n->getInode(), off, size);
+    return written;
+}
 STORAGE_OP(stat, int, (VNode* n, FileStats* st), (n, st))
 STORAGE_OP(readdir, int, (VNode* n, DirEntry* e, uint64_t count, uint64_t* read), (n, e, count, read))
 STORAGE_OP(lookup, VNode*, (VNode* n, const char* name), (n, name))
-STORAGE_OP(create, int, (VNode* n, const char* name, uint32_t mode, VNode** out), (n, name, mode, out))
+int locked_create(VNode* n, const char* name, uint32_t mode, VNode** out) {
+    StorageLock::Section section;
+    const int result = innerOps(n).create(n, name, mode, out);
+    if (result == 0 && out && *out) {
+        FileCache::invalidate((*out)->getFS(), (*out)->getInode());
+    }
+    return result;
+}
 STORAGE_OP(mkdir, int, (VNode* n, const char* name, uint32_t mode, VNode** out), (n, name, mode, out))
 STORAGE_OP(unlink, int, (VNode* n, const char* name), (n, name))
 STORAGE_OP(rmdir, int, (VNode* n, const char* name), (n, name))
-STORAGE_OP(truncate, int, (VNode* n, uint64_t size), (n, size))
+int locked_truncate(VNode* n, uint64_t size) {
+    StorageLock::Section section;
+    const int result = innerOps(n).truncate(n, size);
+    FileCache::invalidate(n->getFS(), n->getInode());
+    return result;
+}
 STORAGE_OP(rename, int, (VNode* n, const char* a, VNode* np, const char* b), (n, a, np, b))
 STORAGE_OP(chmod, int, (VNode* n, uint32_t mode), (n, mode))
 STORAGE_OP(utime, int, (VNode* n, uint64_t atime, uint64_t mtime), (n, atime, mtime))
@@ -152,7 +179,7 @@ void Section::acquire(uint32_t& bklDepth) {
             return;
         }
         Process* self = getPerCPU()->currentProcess;
-        if (!self || time_get_uptime_ms() < spinUntil) {
+        if (!self || !self->storageMaySleep || time_get_uptime_ms() < spinUntil) {
             TLB::pollPending();
             asm volatile("pause");
             continue;
@@ -175,18 +202,21 @@ Section::~Section() {
     KernelLock::resume(savedBklDepth);
 }
 
-AllowUnlocked::AllowUnlocked(bool allow)
-    : process(getPerCPU()->currentProcess), savedDepth(0) {
+AllowUnlocked::AllowUnlocked(bool allow, bool maySleep)
+    : process(getPerCPU()->currentProcess), savedDepth(0), savedMaySleep(true) {
     if (!process) {
         return;
     }
     savedDepth = process->getStorageUnlockDepth();
+    savedMaySleep = process->storageMaySleep;
     process->setStorageUnlockDepth(allow ? KernelLock::depth() : 0);
+    process->storageMaySleep = maySleep;
 }
 
 AllowUnlocked::~AllowUnlocked() {
     if (process) {
         process->setStorageUnlockDepth(savedDepth);
+        process->storageMaySleep = savedMaySleep;
     }
 }
 

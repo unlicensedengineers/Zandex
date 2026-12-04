@@ -40,10 +40,25 @@ public:
     void onProcessTerminated(Process* process);
     void wakeExpiredSleepers(uint64_t nowMs);
     void wakeAllBlockedProcesses();
+    void purgeFromQueues(Process* proc);
+    void checkNotElsewhere(Process* next, int line);
+    // Sends the reschedule IPIs kickIdleCpu deferred (KernelLock's unlock).
+    void flushKicks();
+    bool kickIdleCpuNow(Process* proc);
+    // Like it, but only for the threads waiting for `a` or `b` (or for anything;
+    // see Process::beginWaitChannels). `a` must not be null.
+    void wakeChannel(const void* a, const void* b = nullptr);
     // exec: sends SIGKILL to every other thread sharing proc's address space
     // and kicks the CPUs running them. True while any such thread has not
     // been reaped yet (its teardown still unmaps from the shared space).
     bool killSiblingThreads(Process* proc);
+    // Logs what every thread of proc's process is doing (Process::logStuckState),
+    // at most a few times per boot.
+    void logThreadsOf(Process* proc, const char* why);
+    // Every 2 s from the boot CPU's tick: a thread asleep in poll for 2 s or
+    // more although one of its descriptors is ready missed its wake-up. It is
+    // logged ("[hang] ... lost wake-up") and woken.
+    void checkLostWakeups(uint64_t nowMs);
     // exit() or a fatal fault in any thread ends the whole process: the main
     // thread (if `caller` is not it) dies with `code` as the process's exit
     // status, every other thread by SIGKILL. Does not wait.
@@ -81,6 +96,10 @@ private:
     void addToReadyQueue(Process* proc);
     void addToReadyQueueFront(Process* proc);
     void removeFromReadyQueue(Process* proc);
+    // The queue a process goes in: its priority, but a Normal one that ran
+    // kHogMs or more without blocking goes Low (a CPU hog), so threads that
+    // sleep and wake (audio, video, the desktop) come first.
+    static int effectivePriority(const Process* proc);
 
     // True while some CPU runs `proc` or still sits on its kernel stack; such a
     // process must not be freed or queued.

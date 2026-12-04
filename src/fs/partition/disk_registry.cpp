@@ -4,7 +4,11 @@
 #include <cpu/cereal/cereal.hpp>
 #include <fs/ahci/ahci.hpp>
 #include <fs/partition/partition.hpp>
+#include <fs/ext4/ext4.hpp>
+#include <fs/fat32/fat32.hpp>
+#include <fs/ntfs/ntfs.hpp>
 #include <fs/storage/storage_lock.hpp>
+#include <fs/vfs/vfs.hpp>
 #include <memory/heap.hpp>
 
 namespace {
@@ -12,6 +16,10 @@ namespace {
 DiskRegistry::Partition gPartitions[DiskRegistry::kMaxPartitions];
 size_t gCount = 0;
 BlockDevice* gDisks[32];   // the whole disk of each partition's `disk`
+
+// Microsoft reserved: e3c9e316-0b5c-4db8-817d-f92df00215ae.
+constexpr uint8_t kMsReservedGuid[16] = {0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D,
+                                         0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE};
 
 // EFI system partition: c12a7328-f81f-11d2-ba4b-00a0c93ec93b.
 constexpr uint8_t kEspGuid[16] = {0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
@@ -131,6 +139,9 @@ void DiskRegistry::scan(AHCIController* controller, int rootPort, uint64_t rootS
                 p.esp = memcmp(p.typeGuid, kEspGuid, 16) == 0;
                 p.instantOS = gptEntryIsInstantOS(device, entry);
                 p.mounted = port == rootPort && p.startByte == rootStart;
+                if (p.mounted) {
+                    memcpy(p.mountPath, "/", 2);
+                }
                 if (p.instantOS) {
                     p.device = new PartitionBlockDevice(device, p.startByte, p.lengthByte);
                 }
@@ -179,12 +190,26 @@ DiskRegistry::Partition* DiskRegistry::find(uint32_t disk, uint32_t index) {
     return nullptr;
 }
 
-int DiskRegistry::setInstantOSType(Partition& p) {
-    if (!p.instantOS) {
-        return -13;   // EACCES: not InstantOS's
+BlockDevice* DiskRegistry::diskDevice(uint32_t disk) {
+    return disk < 32 ? gDisks[disk] : nullptr;
+}
+
+int DiskRegistry::setInstantOSType(Partition& p, bool claim) {
+    if (!p.instantOS && (!claim || p.esp || memcmp(p.typeGuid, kMsReservedGuid, 16) == 0)) {
+        return -13;   // EACCES: not InstantOS's, or one no system can do without
     }
     if (p.mounted) {
         return -16;   // EBUSY
+    }
+    if (!p.instantOS && p.readOnlyMount) {
+        // Its files go: the read-only mount is taken off the tree (the file
+        // system object stays for whoever still holds a node of it; it only
+        // reads, through a ReadOnlyBlockDevice).
+        if (VFS::get().detach(p.mountPath) != 0) {
+            return -16;
+        }
+        p.readOnlyMount = false;
+        p.mountPath[0] = 0;
     }
     BlockDevice* disk = p.disk < 32 ? gDisks[p.disk] : nullptr;
     if (!disk) {
@@ -219,6 +244,12 @@ int DiskRegistry::setInstantOSType(Partition& p) {
             disk->flush();
             if (backup && primary) {
                 memcpy(p.typeGuid, kGptInstantOSDataGuid, 16);
+                if (!p.instantOS) {
+                    p.instantOS = true;
+                    p.device = new PartitionBlockDevice(disk, p.startByte, p.lengthByte);
+                }
+                p.fsType[0] = 0;   // erased next
+                p.label[0] = 0;
                 result = 0;
             }
         } else {
@@ -229,4 +260,31 @@ int DiskRegistry::setInstantOSType(Partition& p) {
     Cereal::get().write(result == 0 ? "[storage] partition given the InstantOS type\n"
                                     : "[storage] setting the InstantOS type failed\n");
     return result;
+}
+
+void DiskRegistry::probeType(Partition& p) {
+    if (p.fsType[0] != 0) {
+        return;
+    }
+    BlockDevice* disk = p.disk < 32 ? gDisks[p.disk] : nullptr;
+    if (!disk || p.lengthByte == 0) {
+        return;
+    }
+    PartitionBlockDevice view(disk, p.startByte, p.lengthByte);
+    ReadOnlyBlockDevice device(&view);
+    const char* type = "unknown";
+    {
+        StorageLock::Section storage;
+        uint8_t s[512];
+        if (Ext4FS::probe(&device)) type = "ext4";
+        else if (FAT32FS::probe(&device)) type = "fat32";
+        else if (NtfsFS::probe(&device)) type = "ntfs";
+        else if (device.read(0, s, sizeof(s)) && memcmp(s + 3, "-FVE-FS-", 8) == 0) type = "bitlocker";
+        else if (device.read(0, s, sizeof(s)) && memcmp(s, "LUKS\xBA\xBE", 6) == 0) type = "luks";
+        else if (device.read(0x10000 + 0x40, s, 8) && memcmp(s, "_BHRfS_M", 8) == 0) type = "btrfs";
+        else if (device.read(4096 - 10, s, 10) && memcmp(s, "SWAPSPACE2", 10) == 0) type = "swap";
+    }
+    size_t n = 0;
+    for (; type[n] && n + 1 < sizeof(p.fsType); ++n) p.fsType[n] = type[n];
+    p.fsType[n] = 0;
 }

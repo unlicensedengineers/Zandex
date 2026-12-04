@@ -7,7 +7,9 @@
 #include <cpu/apic/lapic.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/idt/interrupt.hpp>
+#include <cpu/process/scheduler.hpp>
 #include <cpu/smp.hpp>
+#include <drivers/audio/audio.hpp>
 #include <drivers/net/net_device.hpp>
 #include <fs/vfs/vfs.hpp>
 #include <memory/heap.hpp>
@@ -183,6 +185,15 @@ public:
         if (requests & IDRV_IRQ_NET_RECEIVE) {
             netDeviceInterrupt(frame, msi);
         }
+        // The audio writer sleeps on the device's context, which the driver
+        // passed to both irqRegister and audioRegister. The wake only queues
+        // it; the IPI goes out when the big kernel lock is released.
+        if (requests & IDRV_IRQ_AUDIO_PERIOD) {
+            Audio::periodInterrupt(context);
+        }
+        if (requests & IDRV_IRQ_AUDIO_JACK) {
+            Audio::jackInterrupt(context);
+        }
     }
 
     const IdrvIrqOps* ops = nullptr;
@@ -293,6 +304,15 @@ int apiNetRegister(const IdrvNetOps* ops, void* context) {
     return IDRV_OK;
 }
 
+int apiAudioRegister(const IdrvAudioOps* ops, void* context) {
+    if (!ops || !ops->name || !ops->open || !ops->start || !ops->stop || !ops->close || !ops->position ||
+        !ops->periodsDone) {
+        return IDRV_EINVAL;
+    }
+    // registerDevice logs "[audio] device N (name: label) registered".
+    return Audio::registerDevice(ops, context) ? IDRV_OK : IDRV_ENOMEM;
+}
+
 void* apiMemcpy(void* dst, const void* src, size_t n) {
     return memcpy(dst, src, n);
 }
@@ -322,6 +342,7 @@ const IdrvKernelApi kApi = {
     apiMemset,
     apiIrqRegisterMsix,
     apiRandom,
+    apiAudioRegister,
 };
 
 // ---- Loading -------------------------------------------------------------

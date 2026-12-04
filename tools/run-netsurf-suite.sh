@@ -35,7 +35,7 @@ if [ "${SKIP_CMAKE:-0}" != "1" ]; then
   cmake --build "$BUILD_DIR" --target make_initrd BOOTX64.EFI --parallel 4 >/dev/null
 fi
 ENTRY_LIST="$BUILD_DIR/initrd-entries.txt"
-if [ ! -f "$ENTRY_LIST" ] || ! grep -q "^bin/nsfb:" "$ENTRY_LIST" || ! grep -q "^bin/netsurf:" "$ENTRY_LIST"; then
+if [ ! -f "$ENTRY_LIST" ] || ! grep -q "^bin/nsfb:" "$ENTRY_LIST" || ! grep -q "^Apps/NetSurf/netsurf.app:" "$ENTRY_LIST"; then
   echo "nssuite: NetSurf is not in the system image; build it and rerun cmake" >&2; exit 2
 fi
 rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"

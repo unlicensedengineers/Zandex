@@ -1,3 +1,4 @@
+#include <cpu/cereal/cereal.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/process/exec.hpp>
@@ -39,6 +40,55 @@ void retainThreadObject(void* object) {
 
 void releaseThreadObject(void* object) {
     reinterpret_cast<ThreadObject*>(object)->release();
+}
+
+// Diagnostics: an environment entry without '=' (ld.so refuses to start then).
+// Says where it came from: the user's vector, the entry's address and the frame
+// behind it, so a damaged copy (fork) can be told from a program's own bug.
+void reportBadEnvironment(uint64_t vectorPtr, int count, const char** values) {
+    for (int i = 0; i < count; ++i) {
+        const char* v = values[i];
+        bool hasEq = false;
+        for (const char* c = v; c && *c; ++c) {
+            if (*c == '=') { hasEq = true; break; }
+        }
+        if (hasEq) continue;
+        Process* current = Scheduler::get().getCurrentProcess();
+        uint64_t itemPtr = 0;
+        Syscall::copyFromUser(&itemPtr, vectorPtr + i * sizeof(uint64_t), sizeof(itemPtr));
+        auto hex = [](uint64_t x) {
+            char b[19] = "0x";
+            for (int k = 0; k < 16; ++k) {
+                const uint32_t d = static_cast<uint32_t>(x >> (60 - 4 * k)) & 0xF;
+                b[2 + k] = static_cast<char>(d < 10 ? '0' + d : 'a' + d - 10);
+            }
+            b[18] = 0;
+            Cereal::get().write(b);
+        };
+        Cereal::get().write("[exec] environment entry without '=': pid ");
+        hex(current ? current->getPID() : 0);
+        Cereal::get().write(" parent ");
+        hex(current ? current->getParentPID() : 0);
+        Cereal::get().write(" index ");
+        hex(static_cast<uint64_t>(i));
+        Cereal::get().write(" of ");
+        hex(static_cast<uint64_t>(count));
+        Cereal::get().write(" vector ");
+        hex(vectorPtr);
+        Cereal::get().write(" entry ");
+        hex(itemPtr);
+        Cereal::get().write(" frame ");
+        hex(current ? VMM::LeafEntryIn(current->getPageTable(), itemPtr) : 0);
+        Cereal::get().write(" vector frame ");
+        hex(current ? VMM::LeafEntryIn(current->getPageTable(), vectorPtr + i * sizeof(uint64_t)) : 0);
+        Cereal::get().write(" bytes");
+        for (int k = 0; k < 16 && v && v[k]; ++k) {
+            Cereal::get().write(" ");
+            hex(static_cast<uint8_t>(v[k]));
+        }
+        Cereal::get().write("\n");
+        return;
+    }
 }
 
 bool copyStringVectorFromUser(uint64_t vectorPtr, int* outCount, const char*** outValues) {
@@ -297,6 +347,7 @@ uint64_t Syscall::sys_fork() {
     child->setSessionID(parent->getSessionID());
     child->setCwd(parent->getCwd());
     child->setName(parent->getName());
+    child->setExePath(parent->getExePath());
     child->setUserFsBase(parentFsBase);
     child->setUserGsBase(parentGsBase);
     child->setCpuAffinity(parent->getCpuAffinity());
@@ -351,7 +402,8 @@ uint64_t Syscall::sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
         freeStringVector(kernelArgv, argc);
         return syscall_error(SysErrInvalid);
     }
-    
+    reportBadEnvironment(envp, envc, kernelEnvp);
+
     uint64_t userCR3;
     asm volatile("mov %%cr3, %0" : "=r"(userCR3));
 
@@ -602,8 +654,10 @@ KernelTimeval msToTimeval(uint64_t ms) {
 
 void currentItimer(Process* process, KernelItimerval* out) {
     const uint64_t now = time_get_uptime_ms();
-    const uint64_t left = process->alarmDeadlineMs > now ? process->alarmDeadlineMs - now
-                        : (process->alarmDeadlineMs != 0 ? 1 : 0);
+    uint64_t left = process->alarmDeadlineMs > now ? process->alarmDeadlineMs - now
+                  : (process->alarmDeadlineMs != 0 ? 1 : 0);
+    // The deadline is rounded up to a tick, so it can be a millisecond over.
+    if (process->alarmRequestMs != 0 && left > process->alarmRequestMs) left = process->alarmRequestMs;
     out->interval = msToTimeval(process->alarmIntervalMs);
     out->value = msToTimeval(left);
 }
@@ -633,7 +687,8 @@ uint64_t Syscall::sys_setitimer(uint64_t which, uint64_t newValue, uint64_t oldV
     }
     if (newValue != 0) {
         const uint64_t ms = timevalToMs(next.value);
-        current->alarmDeadlineMs = ms ? time_get_uptime_ms() + ms : 0;
+        current->alarmDeadlineMs = ms ? time_deadline_after_ms(ms) : 0;
+        current->alarmRequestMs = ms;
         current->alarmIntervalMs = ms ? timevalToMs(next.interval) : 0;
     }
     return 0;
@@ -657,15 +712,9 @@ uint64_t Syscall::sys_sleep(uint64_t ms) {
         return syscall_error(SysErrInvalid);
     }
 
-    const uint64_t start = Timer::get().getMilliseconds();
-    uint64_t target = start;
-    if (UINT64_MAX - target < ms) {
-        target = UINT64_MAX;
-    } else {
-        target += ms;
-    }
+    const uint64_t target = time_deadline_after_ms(ms);
 
-    while (Timer::get().getMilliseconds() < target) {
+    while (time_get_uptime_ms() < target) {
         current->sleepUntil(target);
         current->setState(ProcessState::Blocked);
         Scheduler::get().scheduleFromSyscall();
@@ -675,6 +724,25 @@ uint64_t Syscall::sys_sleep(uint64_t ms) {
         }
     }
 
+    current->clearSleep();
+    return 0;
+}
+
+uint64_t Syscall::sys_sleep_ns(uint64_t ns) {
+    if (ns == 0) return 0;
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) return syscall_error(SysErrInvalid);
+    const uint64_t now = time_get_uptime_ns();
+    const uint64_t target = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+    while (time_get_uptime_ns() < target) {
+        current->sleepUntilNs(target);
+        current->setState(ProcessState::Blocked);
+        Scheduler::get().scheduleFromSyscall();
+        if (current->hasDeliverableSignal()) {
+            current->clearSleep();
+            return syscall_error(SysErrInterrupted);
+        }
+    }
     current->clearSleep();
     return 0;
 }
@@ -712,6 +780,7 @@ uint64_t Syscall::sys_spawn(uint64_t path, uint64_t argv, uint64_t envp) {
         freeStringVector(kernelArgv, argc);
         return syscall_error(SysErrInvalid);
     }
+    reportBadEnvironment(envp, envc, kernelEnvp);
 
     // Load the ELF with the kernel page table active. The loader writes freshly
     // allocated segment frames through the identity map (memset/memcpy on the
@@ -760,6 +829,7 @@ uint64_t Syscall::sys_spawn(uint64_t path, uint64_t argv, uint64_t envp) {
 
 namespace {
 constexpr uint64_t kRlimitNofile = 7;            // Linux's RLIMIT_NOFILE
+constexpr uint64_t kRlimitStack = 3;             // RLIMIT_STACK
 constexpr uint64_t kRlimInfinity = ~0ULL;
 struct RlimitPair {
     uint64_t cur;
@@ -778,6 +848,8 @@ uint64_t Syscall::sys_getrlimit(uint64_t resource, uint64_t limitPtr) {
     RlimitPair limit{kRlimInfinity, kRlimInfinity};
     if (resource == kRlimitNofile) {
         current->getNofileLimit(&limit.cur, &limit.max);
+    } else if (resource == kRlimitStack) {
+        limit.cur = Process::kMainStackBytes;   // as much as a main thread's stack can grow
     }
     if (!copyToUser(limitPtr, &limit, sizeof(limit))) return syscall_error(SysErrFault);
     return 0;
@@ -898,6 +970,7 @@ uint64_t Syscall::sys_thread_create(uint64_t entry, uint64_t arg, uint64_t stack
     thread->setCpuAffinity(current->getCpuAffinity());
     thread->setCwd(current->getCwd());
     thread->setName(current->getName());
+    thread->setExePath(current->getExePath());
 
     uint64_t userStack = thread->getUserStackBase() + thread->getUserStackSize() - 40;
     thread->setUserStack(userStack);
@@ -980,6 +1053,7 @@ uint64_t Syscall::sys_thread_clone(uint64_t entry, uint64_t userStack) {
     thread->setCpuAffinity(current->getCpuAffinity());
     thread->setCwd(current->getCwd());
     thread->setName(current->getName());
+    thread->setExePath(current->getExePath());
 
     thread->setUserStack(userStack);
 

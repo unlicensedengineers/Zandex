@@ -1,3 +1,6 @@
+#include <cpu/stats.hpp>
+#include <memory/mm_lock.hpp>
+#include <cpu/profiler.hpp>
 #include <cpu/watchdog.hpp>
 #include <cpu/idt/interrupt.hpp>
 #include <cpu/idt/isr.hpp>
@@ -7,6 +10,7 @@
 #include <graphics/intel_gen9.hpp>
 #include <cpu/cpuid.hpp>
 #include <memory/vmm.hpp>
+#include <fs/storage/storage_lock.hpp>
 #include <memory/pmm.hpp>
 #include <memory/heap.hpp>
 #include <cpu/cereal/cereal.hpp>
@@ -132,9 +136,11 @@ static void handleException(InterruptFrame* frame) {
         uint64_t cr2;
         asm volatile("mov %%cr2, %0" : "=r"(cr2));
         Process* faulting = Scheduler::get().getCurrentProcess();
-        if (faulting && faulting->getPageTable() &&
-            VMM::HandleCowFault(faulting->getPageTable(), cr2)) {
-            return;   // fault serviced; re-execute the faulting instruction
+        if (faulting && faulting->getPageTable()) {
+            MmLockGuard mm(faulting->mmLock());
+            if (VMM::HandleCowFault(faulting->getPageTable(), cr2)) {
+                return;   // fault serviced; re-execute the faulting instruction
+            }
         }
     }
 
@@ -157,11 +163,22 @@ static void handleException(InterruptFrame* frame) {
             // PTE store scribbles into the process's .data/.got instead. Run the
             // fault-in on the kernel address space, whose full low identity map
             // is never shadowed by a user image (mirrors sys_fork/sys_exec).
+            // (Skipping this for position-independent programs, whose images
+            // shadow nothing, made the kernel fault on a program's TLS address
+            // with a stack pointer in kernel code, every second Ladybird run;
+            // not understood yet, so it stays for every process.)
             uint64_t savedCR3;
             asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
             PageTable* kpml4 = VMM::GetKernelAddressSpace();
             if (kpml4) VMM::SetAddressSpace(kpml4);
-            bool handled = faulting->handleDemandFault(cr2);
+            bool handled;
+            if (frame->cs == kUserCodeSelector) {
+                // A page of a file: the disk is read without the big kernel lock.
+                StorageLock::AllowUnlocked unlocked(true, false);
+                handled = faulting->handleDemandFault(cr2, (frame->errCode & 0x2) != 0);
+            } else {
+                handled = faulting->handleDemandFault(cr2, (frame->errCode & 0x2) != 0);
+            }
             asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
             if (handled) {
                 return;   // page populated; re-execute the faulting instruction
@@ -413,6 +430,24 @@ static void serialExceptionDump(InterruptFrame* frame, uint64_t runtimeBase) {
     if (current) {
         serialHex("\n[exception] pid=", current->getPID());
     }
+    // Where the frame itself is (a stack overwritten by something else showed
+    // instruction bytes as registers): the heap block holding it, and its owner.
+    serialHex("\n[exception] frame at ", reinterpret_cast<uint64_t>(frame));
+    {
+        uintptr_t start = 0, caller = 0;
+        size_t size = 0;
+        bool isFree = false;
+        const uintptr_t at = reinterpret_cast<uintptr_t>(frame);
+        const uintptr_t dm = VMM::DirectMapBase();
+        if (heap_describe(dm && at >= dm ? at - dm : at, &start, &size, &isFree, &caller)) {
+            serialHex(" in heap block ", start);
+            serialHex(" size ", size);
+            Cereal::get().write(isFree ? " FREE" : " allocated by");
+            if (!isFree) serialHex(" ", caller);
+        } else {
+            Cereal::get().write(" (not in the heap)");
+        }
+    }
     // Frame-pointer walk (the kernel keeps frame pointers), as map addresses.
     Cereal::get().write("\n[exception] stack:");
     uint64_t rbp = frame->rbp;
@@ -453,8 +488,43 @@ int kernelIrqFpuDepth = 0;
 extern "C" void exceptionHandler(InterruptFrame* frame) {
     // The watchdog's NMI (cpu/watchdog.hpp): record where this CPU was and go
     // straight back, taking no lock (this CPU may be the one stuck holding it).
-    if (frame->interrupt == 2 && Watchdog::onNmi(frame)) {
+    if (frame->interrupt == 2 && (Watchdog::onNmi(frame) || Profiler::onNmi(frame))) {
         return;
+    }
+    // A user page fault on anonymous memory, or a copy-on-write break, needs
+    // only its address space's lock (Process::tryFaultWithoutBkl): page faults
+    // were the largest holder of the big kernel lock under a browser's load,
+    // and every other CPU waited behind them. On the kernel's address space,
+    // as the locked path does (see handleException).
+    if (frame->interrupt == 0x0E && (frame->cs & 3) == 3) {
+        Process* current = Scheduler::get().getCurrentProcess();
+        if (current && current->userFpuState) {
+            uint64_t cr2;
+            asm volatile("mov %%cr2, %0" : "=r"(cr2));
+            CPU::saveExtendedState(current->userFpuState);
+            uint64_t savedCR3;
+            asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
+            if (PageTable* kpml4 = VMM::GetKernelAddressSpace()) VMM::SetAddressSpace(kpml4);
+            const bool handled = current->tryFaultWithoutBkl(cr2, frame->errCode);
+            asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
+            if (handled && !current->killPending() && !current->signalMayBeDeliverable()) {
+                CPU::restoreExtendedState(current->userFpuState);
+                return;
+            }
+            if (handled) {
+                // A signal to act on before going back: the locked exit.
+                KernelLock::enter(KernelLock::kSiteException + 0x0E);
+                FPUState* fpu = deliverOnReturnToUser(frame, current->userFpuState);
+                if (fpu) {
+                    CPU::restoreExtendedState(fpu);
+                }
+                KernelLock::leave();
+                return;
+            }
+            // The usual way, which saves the vector registers itself: give
+            // the program's back first (kernel code may have used them).
+            CPU::restoreExtendedState(current->userFpuState);
+        }
     }
     KernelLock::enter(KernelLock::kSiteException + (frame->interrupt & 0xFF));
     const bool fromUser = (frame->cs & 3) == 3;
@@ -499,6 +569,10 @@ extern "C" void irqHandler(InterruptFrame* frame) {
     Watchdog::noteIrq(static_cast<uint8_t>(frame->interrupt));
     if (frame->interrupt == VECTOR_AP_TIMER) {
         Watchdog::apTick();   // before any lock: it watches for a hung boot CPU
+    }
+    if (frame->interrupt == VECTOR_AP_TIMER || frame->interrupt == VECTOR_TIMER) {
+        Stats::account();   // CPU time to whatever ran since (the Task Manager)
+        Profiler::onTimer(frame);
     }
     // Served without the lock: the sender holds it while waiting for us.
     if (frame->interrupt == VECTOR_TLB_SHOOTDOWN) {

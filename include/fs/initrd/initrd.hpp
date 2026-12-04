@@ -23,7 +23,12 @@ public:
     int mount(const char* path) override;
     int unmount() override;
     VNode* getRoot() override;
-    
+    bool cachesPages() const override { return true; }   // never changes
+
+    // The names of the directories right below `prefix` ("Apps" -> Terminal,
+    // Files, ...), at most `max`; their count.
+    int childDirectories(const char* prefix, char (*names)[64], int max) const;
+
     static int nodeOpen(VNode* node, int flags);
     static int nodeClose(VNode* node);
     static int64_t nodeRead(VNode* node, void* buffer, uint64_t size, uint64_t offset);

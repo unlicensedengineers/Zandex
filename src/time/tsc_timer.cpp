@@ -455,6 +455,12 @@ uint64_t time_get_uptime_ns() {
     return time_get_uptime_ms() * 1000000ULL;
 }
 
+uint64_t time_deadline_after_ms(uint64_t ms) {
+    const uint64_t now = time_get_uptime_ns();
+    const uint64_t start = now / 1000000 + (now % 1000000 ? 1 : 0);
+    return ms > UINT64_MAX - start ? UINT64_MAX : start + ms;
+}
+
 uint64_t time_get_uptime_ms() {
     if (tsc_clock_running()) {
         return (rdtsc() - boot_tsc) / cycles_per_ms;
@@ -482,6 +488,13 @@ void Timer::Run(InterruptFrame* frame) {
         // Before scheduling, so a process woken by a packet can run now.
         netTimerTick();
         gpu_timer_tick();
+        Scheduler::get().checkLostWakeups(time_get_uptime_ms());
         Scheduler::get().schedule(frame);
     }
+}
+
+// For the time page (time/time_page.hpp): uptime is computed from these.
+void time_tsc_parameters(uint64_t* bootTsc, uint64_t* cyclesPerMs) {
+    *bootTsc = boot_tsc;
+    *cyclesPerMs = tsc_clock_running() ? cycles_per_ms : 0;
 }

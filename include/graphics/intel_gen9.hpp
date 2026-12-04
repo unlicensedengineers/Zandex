@@ -74,8 +74,9 @@ constexpr uint32_t REG_PLANE_SURFLIVE_A = 0x701AC; // the surface being scanned 
 enum class EngineId : uint8_t {
     Render = 0,
     Blitter = 1,
+    Video = 2,      // VCS0, the MFX/HCP decoder (GT2 has one)
 };
-constexpr int kEngineCount = 2;
+constexpr int kEngineCount = 3;
 
 // A buffer object: system RAM pages bound at one place in the GGTT.
 struct GpuBuffer {
@@ -348,6 +349,13 @@ public:
     // gpu-test state: the queue, the engines and what the requests took, as
     // log lines (forcewake taken for the registers).
     void logRequestState();
+
+    // The GPU's clock (intel_gen9_rps.cpp): Auto raises it to the maximum
+    // while requests run and drops it to the minimum when idle; Max and Min
+    // hold it (gpu-test clock).
+    enum class ClockMode { Auto, Max, Min };
+    void setClockMode(ClockMode mode);
+    void logClock();
     // A context's image and ring (GGTT buffers); false if out of space.
     bool createHwContext(EngineId id, HwContext& context);
     void destroyHwContext(HwContext& context);
@@ -469,7 +477,9 @@ private:
         uint32_t resetDomain;       // its GDRST bit
         const uint8_t* layout;      // its context image layout
         uint64_t contextBytes;      // per-process status page + register state
-        uint32_t irqShift;          // its bits in GT interrupt bank 0
+        uint32_t irqShift;          // its bits in its GT interrupt bank
+        uint32_t irqBank;           // 0 render and blitter, 1 video
+        uint32_t mocsBase;          // its MOCS table
         GpuBuffer* statusPage;      // RING_HWS_PGA
         GpuBuffer* context;
         GpuBuffer* ring;
@@ -486,10 +496,12 @@ private:
         uint64_t idleEvents = 0;           // switches to idle read so far
     };
     EngineState engines[kEngineCount] = {
-        {"render", RENDER_RING_BASE, GRDOM_RENDER, kGen9RcsOffsets, 22 * GTT_PAGE_SIZE, RCS_IRQ_SHIFT,
-         nullptr, nullptr, nullptr, nullptr},
-        {"blitter", BLT_RING_BASE, GRDOM_BLT, kGen9XcsOffsets, 4 * GTT_PAGE_SIZE, BCS_IRQ_SHIFT,
-         nullptr, nullptr, nullptr, nullptr},
+        {"render", RENDER_RING_BASE, GRDOM_RENDER, kGen9RcsOffsets, 22 * GTT_PAGE_SIZE, RCS_IRQ_SHIFT, 0,
+         GEN9_RCS_MOCS_BASE, nullptr, nullptr, nullptr, nullptr},
+        {"blitter", BLT_RING_BASE, GRDOM_BLT, kGen9XcsOffsets, 4 * GTT_PAGE_SIZE, BCS_IRQ_SHIFT, 0,
+         GEN9_BCS_MOCS_BASE, nullptr, nullptr, nullptr, nullptr},
+        {"video", VCS_RING_BASE, GRDOM_MEDIA, kGen9XcsOffsets, 4 * GTT_PAGE_SIZE, VCS_IRQ_SHIFT, 1,
+         GEN9_VCS0_MOCS_BASE, nullptr, nullptr, nullptr, nullptr},
     };
     bool forcewakeReset = false;
     uint32_t forcewakeCount = 0;
@@ -512,6 +524,18 @@ private:
     uint32_t queuedCount = 0;           // requests queued or running, both engines
     bool requestForcewake = false;      // forcewake held for running requests
     bool processing = false;            // processRequests is on the stack
+    // The clock, in the PCU's 16.67 MHz units (0: not controlled).
+    uint32_t rpsMin = 0;
+    uint32_t rpsEfficient = 0;
+    uint32_t rpsMax = 0;
+    uint32_t rpsRequested = 0;
+    uint64_t rpsLastBusyNs = 0;
+    uint64_t rpsChanges = 0;
+    ClockMode rpsMode = ClockMode::Auto;
+    void initializeClock();
+    void setClock(uint32_t units);
+    void clockBusy();
+    void clockTick();
     bool inInterrupt = false;           // processRequests runs from the MSI handler
     // What requests took, for gpu-test state (since boot).
     struct RequestStats {

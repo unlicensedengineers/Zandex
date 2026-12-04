@@ -43,8 +43,20 @@ fi
 # and condition variables make no syscall without contention and wake one waiter,
 # semaphores, deferred cancellation, threads give back their stack and TCB.
 # instantos-mm.patch: memfd_create without the Linux option.
+# instantos-posix.patch: nl_types.h (message catalogues).
+# instantos-net.patch: recvmmsg and sendmmsg; a resolver that tries every name
+# server more than once, takes long answers (TCP) and knows an empty one; ppoll
+# without a mask is poll (it made two sigprocmask syscalls a wait).
+# instantos-string.patch: memcpy/memset with rep movsb/stosb from 256 bytes,
+# memmove and strlen a word at a time (they went byte by byte).
+# instantos-tls.patch: __tls_get_addr takes ld.so's TLS lock only to make a
+# thread's block, not on every access.
+# instantos-stdio-lock.patch: a lock on the list of open FILEs (threads opening
+# and closing files at once broke it: getaddrinfo reads /etc/hosts).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
-             "$ROOT/tools/mlibc/instantos-mm.patch"; do
+             "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
+             "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
+             "$ROOT/tools/mlibc/instantos-tls.patch" "$ROOT/tools/mlibc/instantos-stdio-lock.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then
@@ -96,13 +108,23 @@ if [ -d "$FRIGG_DIR/.git" ] && git -C "$FRIGG_DIR" apply --check "$FRIGG_FIX" 2>
 fi
 
 "$MESON" compile -C "$MLIBC_BUILD_DIR"
-"$MESON" install -C "$MLIBC_BUILD_DIR" --destdir /
+"$MESON" install -C "$MLIBC_BUILD_DIR" --destdir / --only-changed   # what depends on a header is not built again for nothing
 # Install supplementary headers that live in the instantos sysdeps include dir
 # but are not part of mlibc's own install_headers set (e.g. mntent.h, whose
 # getmntent() family is provided by the sysdeps builtins).
 if [ -f "$SYSDEPS_SOURCE/include/mntent.h" ]; then
-  cp "$SYSDEPS_SOURCE/include/mntent.h" "$MLIBC_INSTALL_DIR/include/mntent.h"
+  cmp -s "$SYSDEPS_SOURCE/include/mntent.h" "$MLIBC_INSTALL_DIR/include/mntent.h" ||
+    cp "$SYSDEPS_SOURCE/include/mntent.h" "$MLIBC_INSTALL_DIR/include/mntent.h"
 fi
+# The audio client (audio-manager's protocol, raw syscalls) lives in ilibcxx, for
+# native programs and mlibc ones alike: Ladybird's AudioServer includes it.
+AUDIO_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/audio.h"
+cmp -s "$AUDIO_H" "$MLIBC_INSTALL_DIR/include/instantos/audio.h" ||
+  install -D -m 644 "$AUDIO_H" "$MLIBC_INSTALL_DIR/include/instantos/audio.h"
+# The system clipboard (Ladybird's front end, the compositor).
+CLIPBOARD_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/clipboard.h"
+cmp -s "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h" ||
+  install -D -m 644 "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h"
 # Strip the installed runtime libraries: the debug build of libc.so is ~9 MiB
 # but strips to ~1 MiB, which matters for fitting the initrd in the EFI image.
 for lib in libc.so ld-instantos.so libdl.so libm.so libpthread.so librt.so; do

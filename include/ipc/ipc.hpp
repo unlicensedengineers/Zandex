@@ -176,6 +176,11 @@ private:
     int32_t restoreY;
     int32_t restoreWidth;
     int32_t restoreHeight;
+    // Where the window was before fullscreen (maximized or not).
+    int32_t fullscreenRestoreX = 0;
+    int32_t fullscreenRestoreY = 0;
+    int32_t fullscreenRestoreWidth = 0;
+    int32_t fullscreenRestoreHeight = 0;
     MessageQueueObject* queue;
     SurfaceObject* surface;
     char title[64];
@@ -256,6 +261,9 @@ public:
                        int32_t maxHeight);
     bool postEventToFocusedWindow(const Event& event);
     bool postKeyEventToFocusedWindow(const Event& event);
+    // The compositor takes the keys for itself (a screenshot's area selection:
+    // Escape must not close the focused app). Dropped when that process is gone.
+    void setKeyboardGrab(uint32_t pid) { keyboardGrabPID = pid; }
     // Queues an input event on one window (the compositor routes the pointer).
     bool postEventToWindow(uint64_t windowId, const Event& event);
 
@@ -322,6 +330,7 @@ private:
     uint64_t surfaceIDCounter;
     uint64_t windowIDCounter;
     uint64_t focusedWindowID;
+    uint32_t keyboardGrabPID = 0;   // 0: keys go to the focused window
     uint32_t nextWindowZOrder;
 
     void registerSharedObject(SharedMemoryObject* object);

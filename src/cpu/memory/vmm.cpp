@@ -588,6 +588,35 @@ uint64_t VMM::LeafEntryIn(PageTable* pml4, uint64_t virtualAddr) {
     return (pte & Present) ? pte : 0;
 }
 
+uint64_t VMM::NextMappedIn(PageTable* pml4, uint64_t virtualAddr, uint64_t end) {
+    uint64_t va = virtualAddr;
+    const auto skip = [&](int shift) { va = ((va >> shift) + 1) << shift; };
+    while (pml4 && va < end) {
+        const uint64_t pml4e = pml4->entries[PML4Index(va)];
+        if (!(pml4e & Present)) {
+            skip(39);
+            continue;
+        }
+        const uint64_t pdpte = reinterpret_cast<PageTable*>(pml4e & ADDR_MASK)->entries[PDPTIndex(va)];
+        if (!(pdpte & Present)) {
+            skip(30);
+            continue;
+        }
+        if (pdpte & LargePage) return va;
+        const uint64_t pde = reinterpret_cast<PageTable*>(pdpte & ADDR_MASK)->entries[PDIndex(va)];
+        if (!(pde & Present)) {
+            skip(21);
+            continue;
+        }
+        if (pde & LargePage) return va;
+        auto* pt = reinterpret_cast<PageTable*>(pde & ADDR_MASK);
+        for (uint64_t i = PTIndex(va); i < 512 && va < end; i++, va += PAGE_SIZE) {
+            if (pt->entries[i] & Present) return va;
+        }
+    }
+    return end;
+}
+
 void VMM::MapRange(uint64_t virtualBase, uint64_t physBase,
                    uint64_t pageCount, uint64_t flags) {
     for (uint64_t i = 0; i < pageCount; i++)

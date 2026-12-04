@@ -479,4 +479,15 @@ fix("anv-instantos-surface", "src/intel/vulkan/anv_instance.c",
 #endif
 """)
 
+# Video decode (H.264, H.265) is on by default on InstantOS, the HD 530 being
+# the only GPU it drives: upstream 24.3 keeps it behind ANV_VIDEO_DECODE=1.
+# ANV_VIDEO_DECODE=0 still turns it off.
+fix("anv-video-decode-default", "src/intel/vulkan/anv_physical_device.c",
+    """   device->video_decode_enabled = debug_get_bool_option("ANV_VIDEO_DECODE", false);""",
+    """#ifdef __instantos__
+   device->video_decode_enabled = debug_get_bool_option("ANV_VIDEO_DECODE", true);
+#else
+   device->video_decode_enabled = debug_get_bool_option("ANV_VIDEO_DECODE", false);
+#endif""")
+
 print("patch-mesa:", ", ".join(applied) if applied else "nothing to do")

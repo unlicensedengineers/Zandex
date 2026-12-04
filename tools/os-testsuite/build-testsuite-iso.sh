@@ -24,7 +24,7 @@ mkdir -p "$OUT_DIR"
 # a full cmake dependency rescan on the /mnt/c 9p mount is slow).
 if [ "${SKIP_CMAKE:-0}" != "1" ]; then
   cmake --build "$BUILD_DIR" --target INSTANTOS.EFI BOOTX64.EFI mkInitrd_proj ld-instantos \
-        input-manager storage-manager process-manager network-manager font-manager session-manager         idrv_modules
+        input-manager storage-manager process-manager network-manager font-manager audio-manager play audioctl session-manager         idrv_modules
 fi
 
 compile_freestanding() { # <src> <out>
@@ -69,14 +69,17 @@ ENTRIES=(
   bin/process-manager:"$SUBSTRATE_DIR/process-manager"
   bin/network-manager:"$SUBSTRATE_DIR/network-manager"
   bin/font-manager:"$SUBSTRATE_DIR/font-manager"
+  bin/audio-manager:"$SUBSTRATE_DIR/audio-manager"
+  bin/play:"$SUBSTRATE_DIR/play"
+  bin/audioctl:"$SUBSTRATE_DIR/audioctl"
   bin/session-manager:"$SUBSTRATE_DIR/session-manager"
   lib/ld-instantos.so:"$SUBSTRATE_DIR/ld-instantos.so"
   lib/libinstant.so:"$LIBINSTANT_SO"
 )
-[ -f "$TTF" ] && ENTRIES+=("bin/JetBrainsMono-Regular.ttf:$TTF")
-# Driver modules (PCnet is one now): the kernel loads /lib/drivers/*.idrv.
+[ -f "$TTF" ] && ENTRIES+=("System/Assets/fonts/JetBrainsMono-Regular.ttf:$TTF")
+# Driver modules (PCnet is one now): the kernel loads /System/Drivers/*.idrv.
 for idrv in "$BUILD_DIR"/drivers/*.idrv; do
-  [ -f "$idrv" ] && ENTRIES+=("lib/drivers/$(basename "$idrv"):$idrv")
+  [ -f "$idrv" ] && ENTRIES+=("System/Drivers/$(basename "$idrv"):$idrv")
 done
 # Test modules (runner.c's test_modules loads them at run time).
 for idrv in "$BUILD_DIR"/drivers-test/*.idrv; do
@@ -91,7 +94,7 @@ cp "$BUILD_DIR/BOOTX64.EFI" "$EFI_DIR/BOOTX64.EFI"
 cp "$BUILD_DIR/INSTANTOS.EFI" "$EFI_DIR/INSTANTOS.EFI"
 cp "$INITRD" "$EFI_DIR/INITRD"
 
-dd if=/dev/zero of="$EFI_IMG" bs=1M count=64 status=none
+dd if=/dev/zero of="$EFI_IMG" bs=1M count="${EFI_MB:-64}" status=none
 mformat -i "$EFI_IMG" ::
 mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT
 mcopy -i "$EFI_IMG" "$BUILD_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
@@ -109,7 +112,7 @@ if [ "${SKIP_DISK:-0}" != "1" ] || [ ! -f "$DISK" ]; then
   printf "label: dos\nstart=2048, type=83\n" | sfdisk "$DISK" >/dev/null 2>&1
   SEED="$(mktemp -d)"; printf 'InstantOS ext4 in-OS test seed\n' > "$SEED/readme.txt"
   # IDRV_ON_DISK=1: the test modules in the disk's /drivers, which the kernel
-  # reads at boot before /lib/drivers (runner.c's test_modules checks either way).
+  # reads at boot before /System/Drivers (runner.c's test_modules checks either way).
   if [ "${IDRV_ON_DISK:-0}" = "1" ]; then
     mkdir -p "$SEED/drivers"; cp "$BUILD_DIR"/drivers-test/*.idrv "$SEED/drivers/"
   fi

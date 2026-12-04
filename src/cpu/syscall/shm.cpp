@@ -103,7 +103,10 @@ uint64_t Syscall::sys_memfd_create(uint64_t name, uint64_t flags) {
     if (!current) return syscall_error(SysErrInvalid);
     if (flags & ~(kMfdCloseOnExec | kMfdAllowSealing)) return syscall_error(SysErrInvalid);
     char text[256];
-    if (name && !copyUserString(name, text, sizeof(text))) return syscall_error(SysErrFault);
+    char first = 0;
+    if (name && !copyFromUser(&first, name, 1)) return syscall_error(SysErrFault);
+    // copyUserString takes no empty string; as a name it is fine.
+    if (first && !copyUserString(name, text, sizeof(text))) return syscall_error(SysErrFault);
 
     gMemfdOps.truncate = memfdTruncate;
     SharedPages* pages = SharedPages::create();

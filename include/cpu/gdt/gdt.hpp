@@ -63,6 +63,11 @@ private:
     GDTEntry gdt[8];
     GDTPointer gdtp;
     TSS tss;
+    // IST2: NMIs (the watchdog's, the profiler's) run on this, never on the
+    // stack they interrupt: one may land between syscall and the switch to the
+    // kernel stack, or after the switch back before sysret, where RSP is the
+    // program's (an NMI frame pushed there at CPL 0 wrecked a thread's stack).
+    alignas(16) uint8_t nmiStack[8192];
 public:
     // The executing CPU's GDT (the boot CPU's until per-CPU data is set up).
     static GDT& get();

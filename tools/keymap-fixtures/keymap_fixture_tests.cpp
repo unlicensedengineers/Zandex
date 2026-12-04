@@ -124,6 +124,7 @@ static void testPs2() {
         {0x49, KeyPageUp}, {0x4B, KeyLeft}, {0x4D, KeyRight}, {0x4F, KeyEnd},
         {0x50, KeyDown}, {0x51, KeyPageDown}, {0x52, KeyInsert}, {0x53, KeyDelete},
         {0x5B, KeyLeftSuper}, {0x5C, KeyRightSuper}, {0x5D, KeyApplication},
+        {0x20, KeyMute}, {0x30, KeyVolumeUp}, {0x2E, KeyVolumeDown},
     };
     for (const auto& p : extended) {
         CHECK_EQ(keymap::fromPs2Set1Extended(p.code), p.key);
@@ -131,6 +132,25 @@ static void testPs2() {
     // The fake shifts around extended keys are not keys.
     CHECK_EQ(keymap::fromPs2Set1Extended(0x2A), (uint16_t)KeyNone);
     CHECK_EQ(keymap::fromPs2Set1Extended(0x36), (uint16_t)KeyNone);
+    // Without the prefix those codes are D, B and C.
+    CHECK_EQ(keymap::fromPs2Set1(0x20), (uint16_t)KeyD);
+    CHECK_EQ(keymap::fromPs2Set1(0x30), (uint16_t)KeyB);
+    CHECK_EQ(keymap::fromPs2Set1(0x2E), (uint16_t)KeyC);
+    // The volume keys are the keyboard page's own usages.
+    CHECK_EQ((int)KeyMute, 0x7F);
+    CHECK_EQ((int)KeyVolumeUp, 0x80);
+    CHECK_EQ((int)KeyVolumeDown, 0x81);
+
+    // No two extended codes name the same key.
+    for (int a = 0; a < 0x80; ++a) {
+        for (int b = a + 1; b < 0x80; ++b) {
+            const uint16_t ka = keymap::fromPs2Set1Extended((uint8_t)a);
+            if (ka != KeyNone && ka == keymap::fromPs2Set1Extended((uint8_t)b)) {
+                ++g_failures;
+                std::printf("  FAIL: E0 codes 0x%02x and 0x%02x are both key 0x%02x\n", a, b, ka);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -145,11 +165,11 @@ static void testClasses() {
     }
     CHECK(!keymap::isModifierKey(KeyCapsLock));
     CHECK(!keymap::isModifierKey(KeyA));
-    for (uint16_t k : {KeyCapsLock, KeyNumLock, KeyScrollLock, KeyPrintScreen, KeyPause, KeyNone}) {
+    for (uint16_t k : {KeyCapsLock, KeyNumLock, KeyScrollLock, KeyPrintScreen, KeyPause, KeyMute, KeyNone}) {
         CHECK(!keymap::repeats(k));
     }
     for (uint16_t k : {KeyA, KeyZ, Key1, KeySpace, KeyBackspace, KeyDelete, KeyLeft, KeyUp,
-                       KeyEnter, KeyTab, KeypadEnter, Keypad4, KeyF5}) {
+                       KeyEnter, KeyTab, KeypadEnter, Keypad4, KeyF5, KeyVolumeUp, KeyVolumeDown}) {
         CHECK(keymap::repeats(k));
     }
 
@@ -200,7 +220,7 @@ static void testText() {
     CHECK_EQ(keymap::usText(KeyNonUsBackslash, false, false), '\\');
     CHECK_EQ(keymap::usText(KeySpace, true, false), ' ');
     for (uint16_t k : {KeyEnter, KeyEscape, KeyBackspace, KeyTab, (KeyCode)0x32, KeyF1, KeyLeft,
-                       KeyLeftShift, KeyCapsLock, KeyDelete, Keypad1}) {
+                       KeyLeftShift, KeyCapsLock, KeyDelete, Keypad1, KeyMute, KeyVolumeUp, KeyVolumeDown}) {
         CHECK_EQ(keymap::usText(k, false, false), (char)0);
         CHECK_EQ(keymap::usText(k, true, false), (char)0);
     }
@@ -250,6 +270,13 @@ static void testConsole() {
     for (uint16_t k : {KeyLeftShift, KeyRightControl, KeyLeftAlt, KeyLeftSuper, KeyCapsLock,
                        KeyNumLock, KeyScrollLock, KeyPrintScreen, KeyPause, KeyApplication}) {
         CHECK_EQ(console(k, 0, 0).size(), (size_t)0);
+    }
+    // The volume keys type nothing whatever is held (no ESC for Alt, no
+    // control for Ctrl): they are for the desktop, not the console.
+    for (uint16_t k : {KeyMute, KeyVolumeUp, KeyVolumeDown}) {
+        for (uint16_t mods = 0; mods < 64; ++mods) {
+            CHECK_EQ(console(k, 0, mods).size(), (size_t)0);
+        }
     }
 
     // The cursor and editing keys and F-keys, as xterm sends them.

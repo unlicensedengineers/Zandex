@@ -18,6 +18,7 @@ IDT::IDT(){
         }
     }
     setEntry(8, (uint64_t)isrTable[8], 0x08, 1, 0x8E);
+    setEntry(2, (uint64_t)isrTable[2], 0x08, 2, 0x8E);   // NMI: its own stack (GDT::nmiStack)
 
     for (unsigned int i = 32; i < 256; i++) {
         if (irqTable[i-32] != nullptr) {

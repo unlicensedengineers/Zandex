@@ -7,13 +7,14 @@ class AHCIController;
 class BlockDevice;
 
 // The GPT partitions of every AHCI disk, scanned once at boot, for the
-// installer (instant-install) and the /dev/diskNpM nodes. Only partitions that
-// are InstantOS's by the rule in partition.hpp (the InstantOS data type, or
+// installer (instant-install) and the /dev/diskNpM nodes. Partitions that are
+// InstantOS's by the rule in partition.hpp (the InstantOS data type, or
 // Windows basic data holding FAT32 labelled INSTANTOS or ext4 labelled
-// InstantOS) can be written, mounted
-// or re-typed, so nothing here can touch another system's partitions; the
-// rule is applied at the boot scan and holds for the session, so a partition
-// that was InstantOS's stays so while instant-install formats it.
+// InstantOS) can be written, mounted and re-typed. Any other partition (not
+// the EFI system partition, Microsoft reserved or the root) becomes one when
+// the installer claims it (setInstantOSType with claim: the user chose to
+// erase it); its read-only mount under /XTDrives is detached first. The EFI
+// system partition can be mounted read-write for the boot files.
 class DiskRegistry {
 public:
     struct Partition {
@@ -27,7 +28,11 @@ public:
         bool instantOS;         // eligible (see above)
         bool esp;               // the EFI system partition
         bool mounted;           // the root, or mounted by PartitionMount
+        bool readOnlyMount;     // mounted read-only under /XTDrives (other_mounts)
         BlockDevice* device;    // a PartitionBlockDevice (eligible ones only)
+        char fsType[24];        // "ext4", "fat32", "ntfs", "bitlocker", ... ("" not probed yet)
+        char label[64];         // the volume's label, when mounted
+        char mountPath[96];     // where it is mounted ("" nowhere)
     };
 
     static constexpr size_t kMaxPartitions = 64;
@@ -38,8 +43,13 @@ public:
     static size_t count();
     static Partition* at(size_t i);
     static Partition* find(uint32_t disk, uint32_t index);
+    // The whole disk `disk` (a SATABlockDevice), or nullptr.
+    static BlockDevice* diskDevice(uint32_t disk);
 
     // Gives an eligible, unmounted partition the InstantOS data type in both
     // GPT copies (CRCs recomputed). 0 or a negative errno.
-    static int setInstantOSType(Partition& p);
+    // claim: also another system's partition (erased next by the caller).
+    static int setInstantOSType(Partition& p, bool claim = false);
+    // Fills fsType by looking at the partition when nothing has yet.
+    static void probeType(Partition& p);
 };

@@ -12,6 +12,8 @@ public:
     char read();
     void write(char c);
     void write(const char* str);
+    // `count` bytes in one piece: no other writer lands in the middle.
+    void write(const char* data, size_t count);
 
     // Everything written is also kept in a ring (the last kLogSize bytes),
     // whether or not a serial port exists: real hardware rarely has one, and

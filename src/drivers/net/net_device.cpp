@@ -18,7 +18,7 @@ void ensureDriversRegistered() {
         return;
     }
     gDriversRegistered = true;
-    // The PCI NICs are modules (modules/<name>, /lib/drivers/<name>.idrv:
+    // The PCI NICs are modules (modules/<name>, /System/Drivers/<name>.idrv:
     // virtio-net, e1000, rtl8169, vmxnet3, rtl8139, pcnet); they register
     // through the driver API. USB Ethernet stays here until there is a USB API.
     NetDeviceRegistry::registerDevice(&UsbNetDriver::get());

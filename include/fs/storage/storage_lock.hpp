@@ -46,10 +46,12 @@ private:
     uint32_t savedBklDepth;
 };
 
-// For the current syscall: storage operations may run without the BKL.
+// For the current syscall: storage operations may run without the BKL. A page
+// fault of a program does the same for its file's pages, but waits for the
+// storage lock without sleeping (maySleep false).
 class AllowUnlocked {
 public:
-    explicit AllowUnlocked(bool allow);
+    explicit AllowUnlocked(bool allow, bool maySleep = true);
     ~AllowUnlocked();
 
     AllowUnlocked(const AllowUnlocked&) = delete;
@@ -58,6 +60,7 @@ public:
 private:
     Process* process;
     uint32_t savedDepth;
+    bool savedMaySleep;
 };
 
 } // namespace StorageLock

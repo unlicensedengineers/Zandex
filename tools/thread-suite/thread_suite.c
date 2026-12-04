@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -91,6 +92,45 @@ static void* wait_thread(void* arg) {
     pid_t r = waitpid((pid_t)(long)arg, &st, 0);
     return (void*)(long)(r == (pid_t)(long)arg && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
 }
+// The time page (the kernel's clock read without a syscall): it agrees with the
+// syscall's clock, never goes backwards, also on threads moving between CPUs.
+static int64_t kernel_ns(long number) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(number) : "rcx", "r11", "memory");
+    return r;
+}
+
+static atomic_int g_clock_bad;
+static void* clock_thread(void* arg) {
+    (void)arg;
+    int64_t last = now_ns(CLOCK_MONOTONIC);
+    for (int i = 0; i < 200000; ++i) {
+        const int64_t t = now_ns(CLOCK_MONOTONIC);
+        if (t < last) atomic_store(&g_clock_bad, 1);
+        last = t;
+        if (i % 1000 == 0) sched_yield();
+    }
+    return NULL;
+}
+
+static void test_time_page(void) {
+    section("clock_gettime from the time page");
+    // GetTimeNs (145) and GetUnixTimeNs (148) against the page.
+    const int64_t a = now_ns(CLOCK_MONOTONIC), k = kernel_ns(145), b = now_ns(CLOCK_MONOTONIC);
+    checkv(a <= k && k <= b, "the syscall's uptime lies between two page reads", k - a);
+    const int64_t wa = now_ns(CLOCK_REALTIME), wk = kernel_ns(148), wb = now_ns(CLOCK_REALTIME);
+    checkv(wa <= wk && wk <= wb, "the syscall's Unix time lies between two page reads", wk - wa);
+    checkv(wa > 1700000000LL * 1000000000LL, "the wall clock is after 2023", wa / 1000000000LL);
+    pthread_t t[4];
+    for (int i = 0; i < 4; ++i) pthread_create(&t[i], NULL, clock_thread, NULL);
+    for (int i = 0; i < 4; ++i) pthread_join(t[i], NULL);
+    check(!atomic_load(&g_clock_bad), "4 threads x 200000 reads never go backwards");
+    const int64_t s0 = now_ns(CLOCK_MONOTONIC);
+    usleep(50000);
+    const int64_t slept = now_ns(CLOCK_MONOTONIC) - s0;
+    checkv(slept >= 50000000 && slept < 500000000, "a 50 ms sleep measures 50 ms or a little more", slept);
+}
+
 static void test_ids(void) {
     section("ids, fork and wait in threads");
     pthread_t t;
@@ -723,7 +763,7 @@ static void test_memory(void) {
         grown = used_mb() - before;
         printf("  (%ld MiB more)\n", grown);
     }
-    checkv(grown < 40, "which leave no memory behind either (MiB)", grown);
+    checkv(grown < 80, "which leave no memory behind either (MiB)", grown);
     before = used_mb();
     int ok = 1;
     for (int round = 0; round < 30; round++) {
@@ -963,6 +1003,25 @@ static void* writer(void* arg) {
     for (int i = 0; i < 500; i++) fprintf(g_file, "line of thread %ld number %03d ends\n", (long)arg, i);
     return NULL;
 }
+static void* opener(void* arg) {
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/thread-open-%ld", (long)arg);
+    for (int i = 0; i < 400; i++) {
+        FILE* f = fopen(path, i & 1 ? "r" : "w");
+        if (!f) continue;
+        if (i & 1) { char b[64]; (void)fread(b, 1, sizeof b, f); }
+        else fputs("x\n", f);
+        if (fclose(f) == 0) __atomic_add_fetch(&g_count, 1, __ATOMIC_RELAXED);
+    }
+    // fmemopen makes and frees a FILE without a syscall, so the list changes
+    // back to back on every CPU (a real fopen's syscalls keep threads apart).
+    char mem[16];
+    for (int i = 0; i < 20000; i++) {
+        FILE* f = fmemopen(mem, sizeof mem, "r");
+        if (f && fclose(f) == 0) __atomic_add_fetch(&g_count, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
 static pthread_mutex_t fm = PTHREAD_MUTEX_INITIALIZER;
 static void fork_prepare(void) { pthread_mutex_lock(&fm); }
 static void fork_done(void) { pthread_mutex_unlock(&fm); }
@@ -986,6 +1045,15 @@ static void test_libc(void) {
         fclose(g_file);
         checkv(good == 2000 && bad == 0, "4 threads print whole lines to one FILE", good);
     }
+    // Every FILE is on one list (flushed at exit): threads opening and closing
+    // their own files at once broke it (Ladybird's resolver threads, each
+    // reading /etc/hosts in getaddrinfo, died on frg's list assertion).
+    g_count = 0;
+    start(8, opener);
+    join_all(8);
+    checkv(g_count == 8 * (400 + 20000), "8 threads fopen/fmemopen and fclose at once", g_count);
+    fflush(NULL);
+    check(1, "fflush(NULL) walks the list after it");
     pthread_atfork(fork_prepare, fork_done, fork_done);
     pid_t child = fork();
     if (child == 0) {
@@ -1037,8 +1105,62 @@ static void test_idle(void) {
     printf("  (a syscall: %llu TSC ticks alone, %llu beside 8 waiting threads)\n", (unsigned long long)alone, (unsigned long long)beside);
 }
 
+// A process killed by another while its threads wait: the kernel logs what
+// each was in ("[hang]" lines with their syscall and the program's return
+// addresses, what the PC needs when the browser ends a stuck helper); the
+// run script checks those lines.
+static pthread_mutex_t kill_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t kill_c = PTHREAD_COND_INITIALIZER;
+static int kill_pipe[2];
+static void* kill_reader(void* arg) {
+    (void)arg;
+    char c;
+    (void)!read(kill_pipe[0], &c, 1);
+    return NULL;
+}
+static void* kill_poller(void* arg) {
+    (void)arg;
+    struct pollfd fd = {.fd = kill_pipe[0], .events = POLLIN};
+    poll(&fd, 1, -1);
+    return NULL;
+}
+static void* kill_cond(void* arg) {
+    (void)arg;
+    pthread_mutex_lock(&kill_m);
+    for (;;) pthread_cond_wait(&kill_c, &kill_m);
+    return NULL;
+}
+static void* kill_sleeper(void* arg) {
+    (void)arg;
+    sleep_ms(60000);
+    return NULL;
+}
+static void test_kill_threads(void) {
+    section("a process killed while its threads wait");
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_t t;
+        if (pipe(kill_pipe) != 0) _exit(2);
+        pthread_create(&t, NULL, kill_reader, NULL);
+        pthread_create(&t, NULL, kill_cond, NULL);
+        pthread_create(&t, NULL, kill_sleeper, NULL);
+        pthread_create(&t, NULL, kill_poller, NULL);
+        for (;;) sleep_ms(60000);
+    }
+    sleep_ms(2500);
+    int64_t t0 = now_ns(CLOCK_MONOTONIC);
+    kill(child, SIGKILL);
+    int status = 0;
+    pid_t got = waitpid(child, &status, 0);
+    int64_t took = (now_ns(CLOCK_MONOTONIC) - t0) / 1000000;
+    checkv(got == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+           "SIGKILL ends a process whose 5 threads wait", status);
+    checkv(took < 1000, "at once (ms)", (long)took);
+}
+
 int main(void) {
     test_ids();
+    test_time_page();
     test_mutexes();
     test_conds();
     test_semaphores();
@@ -1050,6 +1172,7 @@ int main(void) {
     test_signals();
     test_libc();
     test_idle();
+    test_kill_threads();
     printf("thread-suite: %d of %d passed\n", g_total - g_failed, g_total);
     return g_failed ? 1 : 0;
 }

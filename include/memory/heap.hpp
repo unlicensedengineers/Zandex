@@ -21,4 +21,6 @@ size_t heap_size();
 int heap_arena_count();
 int heap_low_arena_count();   // grows refused: no memory above the non-PIE window
 bool heap_contains(const void* ptr);
-void heap_dump_callers(int top);   // live blocks by allocating caller (leak hunting)
+void heap_dump_callers(int top);
+bool heap_describe(uintptr_t address, uintptr_t* start, size_t* size, bool* isFree, uintptr_t* caller,
+                   uintptr_t* freer0 = nullptr, uintptr_t* freer1 = nullptr);

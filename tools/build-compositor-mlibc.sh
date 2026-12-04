@@ -31,10 +31,10 @@ done
 INC="$OUT/include"
 OBJ="$OUT/obj"
 rm -rf "$INC" "$OBJ"
-mkdir -p "$INC/ui" "$OBJ"
+mkdir -p "$INC/ui" "$INC/instantos" "$OBJ"
 cp "$APP/mlibc/shim/"*.hpp "$INC/"
 for header in resizer.hpp anti_aliasing.hpp service_protocol.hpp svg_renderer.hpp time.hpp \
-              stb_image.h stb_truetype.h; do
+              stb_image.h stb_image_write.h stb_truetype.h; do
   cp "$ILIBCXX/include/$header" "$INC/"
 done
 # mlibc's <sys/stat.h> makes st_atime/st_mtime/st_ctime macros (st_atim.tv_sec
@@ -48,6 +48,11 @@ cp "$ILIBCXX/include/syscall.hpp" "$INC/syscall_ilibcxx.hpp"
   for m in st_atime st_mtime st_ctime; do echo "#pragma pop_macro(\"$m\")"; done
 } > "$INC/syscall.hpp"
 cp "$ILIBCXX/include/ui/"*.hpp "$INC/ui/"
+cp "$ILIBCXX/include/instantos/audio.h" "$INC/instantos/"   # the tray talks to audio-manager
+cp "$ILIBCXX/include/instantos/paths.h" "$INC/instantos/"
+cp "$ILIBCXX/include/instantos/clipboard.h" "$INC/instantos/"   # screenshots, Super+V
+cp "$ILIBCXX/include/instantos/settings.h" "$INC/instantos/"    # the settings store
+cp "$ILIBCXX/include/instantos/accounts.h" "$INC/instantos/"    # sign-in, lock
 
 CXXFLAGS=(--target=x86_64-unknown-elf -std=c++23 -O2 -finline-functions -fPIE -fno-stack-protector
           -fno-rtti -fno-exceptions -nostdlibinc -nostdinc++
@@ -64,7 +69,8 @@ LDFLAGS=(--target=x86_64-unknown-elf -pie -nostdlib -fuse-ld=lld -L"$MLIBC_ROOT/
 
 SOURCES=("$APP"/src/*.cpp
          "$ILIBCXX/src/ui/canvas.cpp" "$ILIBCXX/src/ui/font.cpp" "$ILIBCXX/src/ui/image.cpp"
-         "$ILIBCXX/src/ui/theme.cpp" "$ILIBCXX/src/svg_renderer.cpp" "$ILIBCXX/src/syscall.cpp")
+         "$ILIBCXX/src/ui/theme.cpp" "$ILIBCXX/src/ui/app.cpp" "$ILIBCXX/src/svg_renderer.cpp"
+         "$ILIBCXX/src/syscall.cpp")
 objects=()
 for source in "${SOURCES[@]}"; do
   object="$OBJ/$(basename "$(dirname "$source")")_$(basename "${source%.cpp}").o"
@@ -72,6 +78,6 @@ for source in "${SOURCES[@]}"; do
   objects+=("$object")
 done
 # mlibc's libc.so holds pthreads and libm too (their .so files are empty).
-clang++ "${LDFLAGS[@]}" "${objects[@]}" -lc++ -lc++abi -lunwind -ldl -lc -o "$OUT/graphics-compositor"
+clang++ "${LDFLAGS[@]}" "${objects[@]}" -l:libc++.a -l:libc++abi.a -l:libunwind.a -ldl -lc -o "$OUT/graphics-compositor"
 llvm-strip --strip-unneeded "$OUT/graphics-compositor"
 ls -la "$OUT/graphics-compositor"

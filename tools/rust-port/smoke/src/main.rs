@@ -103,7 +103,7 @@ fn time() {
     let t0 = Instant::now();
     std::thread::sleep(Duration::from_millis(50));
     let took = t0.elapsed();
-    check(took >= Duration::from_millis(50) && took < Duration::from_secs(2), "sleep 50 ms by Instant");
+    check(took >= Duration::from_millis(50) && took < Duration::from_secs(2), &format!("sleep 50 ms by Instant ({took:?})"));
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     check(now > 1_700_000_000, "SystemTime after 2023");
 }
@@ -173,6 +173,7 @@ fn sockets() {
 }
 
 fn panics_and_hashing() {
+    std::panic::set_hook(Box::new(|_| {}));   // this panic is expected
     let caught = std::panic::catch_unwind(|| {
         let v: Vec<i32> = Vec::new();
         v[3]
@@ -194,7 +195,6 @@ fn main() {
         println!("{}", n * 2);
         return;
     }
-    std::panic::set_hook(Box::new(|_| {}));   // the panic test is expected
     threads();
     time();
     files();

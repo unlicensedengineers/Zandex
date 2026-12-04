@@ -18,16 +18,20 @@ uint64_t Syscall::sys_login(uint64_t login_info_ptr){
     username[sizeof(username) - 1] = '\0';
     password[sizeof(password) - 1] = '\0';
 
-    if (!UserManager::get().authenticate(username, password)) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) return (uint64_t)-1;
+
+    // A process that is root already (login, started by the kernel) may log
+    // in as root without the password: root's own password is set at the
+    // first start (onboarding), and login has no one to ask it of.
+    const bool rootAsRoot = current->getUID() == ROOT_UID && strcmp(username, "root") == 0;
+    if (!rootAsRoot && !UserManager::get().authenticate(username, password)) {
         return (uint64_t)-1;
     }
 
     uint32_t uid = UserManager::get().getUIDByName(username);
     User* user   = UserManager::get().getUserByUID(uid);
     if (!user) return (uint64_t)-1;
-
-    Process* current = Scheduler::get().getCurrentProcess();
-    if (!current) return (uint64_t)-1;
 
     Session* existing = SessionManager::get().getSessionByPID(current->getPID());
     if (existing) {

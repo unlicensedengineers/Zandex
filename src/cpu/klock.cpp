@@ -130,6 +130,8 @@ void dumpProfile() {
 #endif
 
 void unlock() {
+    // Still the owner: the queues are stable while it looks.
+    Scheduler::get().flushKicks();
 #ifdef KLOCK_PROFILE
     if (s_holdSite < KernelLock::kSiteCount) {
         s_stats[s_holdSite].holdCycles += rdtsc() - s_holdStart;

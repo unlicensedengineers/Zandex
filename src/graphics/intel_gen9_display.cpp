@@ -5,6 +5,7 @@
 // frame is never scanned out half old, half new. The plane keeps the
 // firmware's mode, format and stride; only its surface address changes.
 
+#include <memory/mm_lock.hpp>
 #include <graphics/intel_gen9.hpp>
 #include <graphics/intel_gen9_drm.hpp>
 
@@ -74,6 +75,7 @@ bool IntelGen9Driver::displayAcquire(Process* owner, uint64_t userBase, uint64_t
     // frames stay the driver's: kSharedFrame keeps the process from freeing
     // them when it unmaps them or exits.
     const uint64_t flags = Present | ReadWrite | UserSuper | NoExecute | kSharedFrame | WriteCombine;
+    MmLockGuard mm(owner->mmLock());
     for (uint32_t i = 0; i < kScanoutBuffers; ++i) {
         const uint64_t base = userBase + i * userStride;
         for (uint32_t page = 0; page < scanout[i]->pageCount; ++page) {

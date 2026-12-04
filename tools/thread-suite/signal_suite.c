@@ -193,7 +193,7 @@ static void fp_handler(int sig, siginfo_t* si, void* uc) {
 }
 static double fp_work(void) {
     double a = 0.0, b = 1.0;
-    for (int i = 1; i < 6000000; i++) {
+    for (int i = 1; i < 60000000; i++) {
         a += b / (double)i;
         b = -b * 0.999999999;
     }

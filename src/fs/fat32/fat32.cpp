@@ -3,6 +3,7 @@
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
 #include <common/string.hpp>
+#include <time/time.hpp>
 
 FAT32FS::FAT32FS(BlockDevice* device) : FileSystem("fat32"), device(device), rootNode(nullptr), fatStart(0), dataStart(0), clusterSize(0), rootDirCluster(0) {
     ops.open = nodeOpen;
@@ -104,6 +105,65 @@ int FAT32FS::unmount() {
     return 0;
 }
 
+bool FAT32FS::probe(BlockDevice* device) {
+    uint8_t s[512];
+    if (!device || !device->read(0, s, 512) || s[510] != 0x55 || s[511] != 0xAA) {
+        return false;
+    }
+    if (s[0] != 0xEB && s[0] != 0xE9) {
+        return false;
+    }
+    const uint16_t bytesPerSector = static_cast<uint16_t>(s[11] | (s[12] << 8));
+    const uint8_t spc = s[13];
+    const uint16_t reserved = static_cast<uint16_t>(s[14] | (s[15] << 8));
+    const uint8_t fats = s[16];
+    const uint16_t rootEntries = static_cast<uint16_t>(s[17] | (s[18] << 8));
+    const uint16_t fat16Size = static_cast<uint16_t>(s[22] | (s[23] << 8));
+    const uint32_t fat32Size = static_cast<uint32_t>(s[36] | (s[37] << 8) | (s[38] << 16) | (s[39] << 24));
+    const uint32_t total = static_cast<uint32_t>(s[32] | (s[33] << 8) | (s[34] << 16) | (s[35] << 24));
+    const bool sectorOk = bytesPerSector == 512 || bytesPerSector == 1024 || bytesPerSector == 2048 ||
+                          bytesPerSector == 4096;
+    const bool spcOk = spc != 0 && (spc & (spc - 1)) == 0;
+    return sectorOk && spcOk && reserved != 0 && (fats == 1 || fats == 2) && rootEntries == 0 &&
+           fat16Size == 0 && fat32Size != 0 && total > reserved + fats * fat32Size &&
+           static_cast<uint64_t>(bytesPerSector) * spc <= 65536;
+}
+
+void FAT32FS::copyLabel(char* out, size_t size) {
+    if (!size) return;
+    out[0] = '\0';
+    char label[12];
+    bool found = false;
+    void* buffer = clusterSize ? kmalloc(clusterSize) : nullptr;
+    if (buffer && readCluster(rootDirCluster, buffer)) {
+        const FAT32DirEntry* e = static_cast<const FAT32DirEntry*>(buffer);
+        for (uint32_t i = 0; i < clusterSize / sizeof(FAT32DirEntry); ++i) {
+            const uint8_t first = static_cast<uint8_t>(e[i].name[0]);
+            if (first == 0) break;
+            if (first == 0xE5 || e[i].attr == FAT32_ATTR_LONG_NAME) continue;
+            if ((e[i].attr & (FAT32_ATTR_VOLUME_ID | FAT32_ATTR_DIRECTORY)) == FAT32_ATTR_VOLUME_ID) {
+                memcpy(label, e[i].name, 11);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (buffer) kfree(buffer);
+    if (!found) {
+        memcpy(label, bpb.volumeLabel, 11);
+        if (memcmp(label, "NO NAME    ", 11) == 0) return;
+    }
+    label[11] = '\0';
+    int n = 11;
+    while (n > 0 && (label[n - 1] == ' ' || label[n - 1] == '\0')) n--;
+    size_t k = 0;
+    for (int i = 0; i < n && k + 1 < size; ++i) {
+        const uint8_t c = static_cast<uint8_t>(label[i]);
+        if (c >= 0x20 && c < 0x7F) out[k++] = static_cast<char>(c);   // an OEM code page beyond ASCII: dropped
+    }
+    out[k] = '\0';
+}
+
 VNode* FAT32FS::getRoot() {
     return rootNode;
 }
@@ -139,6 +199,8 @@ bool FAT32FS::readSectors(uint64_t sector, uint32_t count, void* buffer) {
 }
 
 bool FAT32FS::writeSectors(uint64_t sector, uint32_t count, const void* buffer) {
+    // Every write of the driver ends here: a read-only mount never writes.
+    if (readOnly) return false;
     return device->write(sector * bpb.bytesPerSector, buffer, (uint64_t)count * bpb.bytesPerSector);
 }
 
@@ -203,7 +265,25 @@ bool FAT32FS::readFATEntry(uint32_t cluster, uint32_t* value) {
 // Sets the entry in the cached sector and writes that sector to each FAT
 // copy (they mirror each other), two commands for two FATs where reading and
 // rewriting each copy took four.
+// The FSInfo sector's free-cluster count goes stale with the first change of
+// the FAT: it is set to "unknown" (0xFFFFFFFF) once, which the FAT spec allows
+// and Windows and fsck.fat recount, rather than kept up to date.
+void FAT32FS::forgetFreeCount() {
+    if (freeCountForgotten || bpb.fsInfo == 0 || bpb.fsInfo == 0xFFFF) return;
+    freeCountForgotten = true;
+    uint8_t* sector = (uint8_t*)kmalloc(bpb.bytesPerSector);
+    if (!sector) return;
+    auto rd32 = [](const uint8_t* q) { return (uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24); };
+    if (readSector(bpb.fsInfo, sector) && rd32(sector) == 0x41615252u && rd32(sector + 484) == 0x61417272u &&
+        rd32(sector + 488) != 0xFFFFFFFFu) {
+        sector[488] = sector[489] = sector[490] = sector[491] = 0xFF;
+        writeSector(bpb.fsInfo, sector);
+    }
+    kfree(sector);
+}
+
 bool FAT32FS::writeFATEntry(uint32_t cluster, uint32_t value) {
+    forgetFreeCount();
     uint32_t fatOffset = cluster * 4;
     uint32_t fatSector = fatStart + (fatOffset / bpb.bytesPerSector);
     uint32_t entryOffset = fatOffset % bpb.bytesPerSector;
@@ -387,6 +467,73 @@ FAT32Node* FAT32FS::createNodeFromEntry(FAT32DirEntry* entry, const char* longNa
     return node;
 }
 
+// A long name from its LFN entries. They come last part first (the one with
+// bit 0x40 holds the end) and each carries 13 UTF-16 units at its order's
+// slot; the short entry after them ends the name, which counts only when its
+// checksum matches (else the entries belonged to a name since replaced).
+// The units become UTF-8 (surrogate pairs too): Windows writes any Unicode.
+struct LfnName {
+    static constexpr int kMaxParts = 20;   // 260 units, more than 255
+    uint16_t units[kMaxParts * 13];
+    int length = -1;                       // -1: no name being collected
+    int expect = 0;                        // the order of the next entry
+    uint8_t checksum = 0;
+
+    void reset() { length = -1; expect = 0; }
+
+    void add(const uint8_t* raw) {
+        const int order = raw[0] & 0x1F;
+        if (order < 1 || order > kMaxParts) { reset(); return; }
+        if (raw[0] & 0x40) {
+            length = order * 13;
+            checksum = raw[13];
+        } else if (length < 0 || order != expect || raw[13] != checksum) {
+            reset();
+            return;
+        }
+        expect = order - 1;
+        static const uint8_t kOffsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+        for (int k = 0; k < 13; ++k) {
+            const uint16_t u = static_cast<uint16_t>(raw[kOffsets[k]] | (raw[kOffsets[k] + 1] << 8));
+            const int at = (order - 1) * 13 + k;
+            units[at] = u;
+            if (u == 0 && (raw[0] & 0x40) && at < length) {
+                length = at;
+            }
+        }
+    }
+
+    // The name for the short entry `raw`, or "" when there is none.
+    void finish(const uint8_t* raw, char* out, size_t size) {
+        out[0] = '\0';
+        if (length <= 0 || expect != 0) { reset(); return; }
+        uint8_t sum = 0;
+        for (int i = 0; i < 11; ++i) sum = static_cast<uint8_t>(((sum & 1) << 7) + (sum >> 1) + raw[i]);
+        if (sum != checksum) { reset(); return; }
+        size_t n = 0;
+        for (int i = 0; i < length; ++i) {
+            uint32_t cp = units[i];
+            if (cp == 0 || cp == 0xFFFF) break;
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < length && units[i + 1] >= 0xDC00 && units[i + 1] < 0xE000) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+                ++i;
+            } else if (cp >= 0xD800 && cp < 0xE000) {
+                cp = 0xFFFD;   // a lone surrogate
+            }
+            uint8_t b[4];
+            size_t k = 0;
+            if (cp < 0x80) { b[k++] = static_cast<uint8_t>(cp); }
+            else if (cp < 0x800) { b[k++] = static_cast<uint8_t>(0xC0 | (cp >> 6)); b[k++] = static_cast<uint8_t>(0x80 | (cp & 0x3F)); }
+            else if (cp < 0x10000) { b[k++] = static_cast<uint8_t>(0xE0 | (cp >> 12)); b[k++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)); b[k++] = static_cast<uint8_t>(0x80 | (cp & 0x3F)); }
+            else { b[k++] = static_cast<uint8_t>(0xF0 | (cp >> 18)); b[k++] = static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F)); b[k++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)); b[k++] = static_cast<uint8_t>(0x80 | (cp & 0x3F)); }
+            if (n + k + 1 > size) break;
+            for (size_t j = 0; j < k; ++j) out[n++] = static_cast<char>(b[j]);
+        }
+        out[n] = '\0';
+        reset();
+    }
+};
+
 // FAT names are case-insensitive (ASCII): "/GLA.TXT" and "/gla.txt" are one file.
 static bool fatNameEquals(const char* a, const char* b) {
     for (;; ++a, ++b) {
@@ -401,9 +548,10 @@ static bool fatNameEquals(const char* a, const char* b) {
 bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* entry, uint32_t* entryCluster, uint32_t* entryOffset) {
     uint32_t cluster = dirCluster;
     char longName[256] = {0};
-    int lfnIndex = 0;
+    LfnName lfn;
+    uint32_t clustersLeft = clusterCount() + 1;   // a looping chain ends too
     
-    while (cluster >= 2 && cluster < FAT32_EOC) {
+    while (cluster >= 2 && cluster < FAT32_EOC && clustersLeft-- > 0) {
         void* buffer = kmalloc(clusterSize);
         if (!buffer) return false;
         
@@ -421,38 +569,22 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
                 return false;
             }
             
-            if (entries[i].name[0] == 0xE5) {
-                longName[0] = '\0';
-                lfnIndex = 0;
+            if (static_cast<uint8_t>(entries[i].name[0]) == 0xE5) {
+                lfn.reset();
                 continue;
             }
-            
+
             if (entries[i].attr == FAT32_ATTR_LONG_NAME) {
-                FAT32LFNEntry* lfn = (FAT32LFNEntry*)&entries[i];
-                int order = lfn->order & 0x1F;
-                int offset = (order - 1) * 13;
-                
-                for (int j = 0; j < 5; j++) {
-                    if (lfn->name1[j] == 0 || lfn->name1[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name1[j];
-                }
-                for (int j = 0; j < 6; j++) {
-                    if (lfn->name2[j] == 0 || lfn->name2[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name2[j];
-                }
-                for (int j = 0; j < 2; j++) {
-                    if (lfn->name3[j] == 0 || lfn->name3[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name3[j];
-                }
-                longName[offset] = '\0';
+                lfn.add(reinterpret_cast<const uint8_t*>(&entries[i]));
                 continue;
             }
-            
+
             if (entries[i].attr & FAT32_ATTR_VOLUME_ID) {
-                longName[0] = '\0';
+                lfn.reset();
                 continue;
             }
-            
+            lfn.finish(reinterpret_cast<const uint8_t*>(&entries[i]), longName, sizeof(longName));
+
             bool match = false;
             if (longName[0]) {
                 match = fatNameEquals(name, longName);
@@ -497,152 +629,354 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
     return false;
 }
 
+// Punctuation short names allow.
+static bool isShortSymbol(char c) {
+    const char* allowed = "!#$%&'()-@^_`{}~";
+    for (const char* p = allowed; *p; ++p) {
+        if (*p == c) return true;
+    }
+    return false;
+}
+
+// The 8.3 form of `name` when it is one already: a base of 1-8 and an
+// extension of 0-3 of the characters short names allow, one dot at most,
+// each part in one case. Lower case is kept as Windows keeps it, in ntRes
+// (0x08 the base, 0x10 the extension), so "kernel.efi" needs no long name.
+static bool exactShortName(const char* name, char shortName[11], uint8_t* ntRes) {
+    for (int i = 0; i < 11; ++i) shortName[i] = ' ';
+    *ntRes = 0;
+    if (!name[0] || name[0] == '.') return false;
+    const char* dot = nullptr;
+    size_t length = 0;
+    for (const char* p = name; *p; ++p, ++length) {
+        if (*p == '.') {
+            if (dot) return false;
+            dot = p;
+        }
+    }
+    const size_t baseLength = dot ? static_cast<size_t>(dot - name) : length;
+    const size_t extLength = dot ? length - baseLength - 1 : 0;
+    if (baseLength < 1 || baseLength > 8 || extLength > 3 || (dot && extLength == 0)) return false;
+    auto part = [&](const char* s, size_t n, int at, uint8_t lowerBit) -> bool {
+        bool lower = false, upper = false;
+        for (size_t i = 0; i < n; ++i) {
+            char c = s[i];
+            if (c >= 'a' && c <= 'z') {
+                lower = true;
+                c = static_cast<char>(c - 32);
+            } else if (c >= 'A' && c <= 'Z') {
+                upper = true;
+            } else if (!((c >= '0' && c <= '9') || isShortSymbol(c))) {
+                return false;
+            }
+            shortName[at + i] = c;
+        }
+        if (lower && upper) return false;
+        if (lower) *ntRes |= lowerBit;
+        return true;
+    };
+    return part(name, baseLength, 0, 0x08) && (!dot || part(dot + 1, extLength, 8, 0x10));
+}
+
+// A short name's character from a long name's: upper case, or '_' for what
+// short names cannot hold.
+static char shortChar(unsigned char c) {
+    if (c >= 'a' && c <= 'z') return static_cast<char>(c - 32);
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c < 0x80 && c && isShortSymbol(c))) {
+        return static_cast<char>(c);
+    }
+    return '_';
+}
+
+// A long name as UTF-16 units (UTF-8 in; four-byte sequences become pairs).
+// Returns the count, or -1 when it is longer than 255 units.
+static int utf16Units(const char* name, uint16_t* out, int capacity) {
+    int n = 0;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(name);
+    while (*p) {
+        uint32_t cp = *p++;
+        int more = 0;
+        if (cp >= 0xF0) { cp &= 0x07; more = 3; }
+        else if (cp >= 0xE0) { cp &= 0x0F; more = 2; }
+        else if (cp >= 0xC0) { cp &= 0x1F; more = 1; }
+        else if (cp >= 0x80) { cp = 0xFFFD; }
+        for (; more > 0 && (*p & 0xC0) == 0x80; --more) cp = (cp << 6) | (*p++ & 0x3F);
+        if (more > 0) cp = 0xFFFD;
+        if (cp >= 0x10000) {
+            if (n + 2 > capacity) return -1;
+            cp -= 0x10000;
+            out[n++] = static_cast<uint16_t>(0xD800 + (cp >> 10));
+            out[n++] = static_cast<uint16_t>(0xDC00 + (cp & 0x3FF));
+        } else {
+            if (n + 1 > capacity) return -1;
+            out[n++] = static_cast<uint16_t>(cp);
+        }
+    }
+    return n;
+}
+
+// The FAT date and time of now (local time is UTC here).
+static void fatNow(uint16_t* date, uint16_t* time) {
+    uint64_t seconds = time_get_unix_ns() / 1000000000ULL;
+    if (seconds < 315532800ULL) seconds = 315532800ULL;   // FAT starts in 1980
+    uint64_t days = seconds / 86400;
+    const uint32_t rest = static_cast<uint32_t>(seconds % 86400);
+    // Civil from days (Howard Hinnant's algorithm).
+    days += 719468;
+    const uint64_t era = days / 146097;
+    const uint32_t doe = static_cast<uint32_t>(days - era * 146097);
+    const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const uint32_t mp = (5 * doy + 2) / 153;
+    const uint32_t day = doy - (153 * mp + 2) / 5 + 1;
+    const uint32_t month = mp < 10 ? mp + 3 : mp - 9;
+    const uint32_t year = static_cast<uint32_t>(yoe + era * 400) + (month <= 2 ? 1 : 0);
+    *date = static_cast<uint16_t>(((year - 1980) << 9) | (month << 5) | day);
+    *time = static_cast<uint16_t>(((rest / 3600) << 11) | (((rest / 60) % 60) << 5) | ((rest % 60) / 2));
+}
+
+bool FAT32FS::shortNameTaken(uint32_t dirCluster, const char* shortName) {
+    uint32_t cluster = dirCluster;
+    uint32_t clustersLeft = clusterCount() + 1;
+    uint8_t* buffer = static_cast<uint8_t*>(kmalloc(clusterSize));
+    if (!buffer) return true;
+    bool taken = false;
+    bool done = false;
+    while (!done && cluster >= 2 && cluster < FAT32_EOC && clustersLeft-- > 0) {
+        if (!readCluster(cluster, buffer)) {
+            taken = true;
+            break;
+        }
+        FAT32DirEntry* entries = reinterpret_cast<FAT32DirEntry*>(buffer);
+        const uint32_t count = clusterSize / sizeof(FAT32DirEntry);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
+            if (first == 0x00) {
+                done = true;
+                break;
+            }
+            if (first == 0xE5 || entries[i].attr == FAT32_ATTR_LONG_NAME) continue;
+            if (memcmp(entries[i].name, shortName, 11) == 0) {
+                taken = true;
+                done = true;
+                break;
+            }
+        }
+        cluster = getNextCluster(cluster);
+    }
+    kfree(buffer);
+    return taken;
+}
+
+// A new directory entry for `name`: the short entry alone when the name is
+// 8.3, else long-name entries before it (13 UTF-16 units each, the last part
+// first, flagged 0x40) and a unique short alias (BASIS~N.EXT), as Windows
+// writes them. The entries are consecutive within one cluster of the
+// directory; a new cluster is added when none has room.
 bool FAT32FS::createEntry(uint32_t dirCluster, const char* name, uint8_t attr, uint32_t cluster, FAT32DirEntry* entry) {
     char shortName[11];
-    shortNameFromLong(name, shortName);
-    
+    uint8_t ntRes = 0;
+    uint16_t units[260];
+    int unitCount = 0;
+    int lfnCount = 0;
+    if (!exactShortName(name, shortName, &ntRes)) {
+        unitCount = utf16Units(name, units, 255);
+        if (unitCount <= 0) return false;
+        lfnCount = (unitCount + 12) / 13;
+        // The basis: the name's characters before its last dot (spaces and
+        // dots dropped) and up to three after it.
+        const char* lastDot = nullptr;
+        for (const char* p = name + 1; *p; ++p) {
+            if (*p == '.') lastDot = p;
+        }
+        char base[8];
+        int baseLength = 0;
+        for (const char* p = name; *p && p != lastDot && baseLength < 8; ++p) {
+            if (*p == ' ' || *p == '.') continue;
+            if ((*p & 0xC0) == 0x80) continue;   // UTF-8 continuation: one '_' per character
+            base[baseLength++] = shortChar(static_cast<unsigned char>(*p));
+        }
+        if (baseLength == 0) base[baseLength++] = '_';
+        for (int i = 0; i < 11; ++i) shortName[i] = ' ';
+        int extLength = 0;
+        for (const char* p = lastDot ? lastDot + 1 : ""; *p && extLength < 3; ++p) {
+            if (*p == ' ' || (*p & 0xC0) == 0x80) continue;
+            shortName[8 + extLength++] = shortChar(static_cast<unsigned char>(*p));
+        }
+        bool found = false;
+        for (uint32_t n = 1; n < 1000000 && !found; ++n) {
+            char tail[8];
+            int tailLength = 0;
+            char digits[7];
+            int d = 0;
+            for (uint32_t v = n; v; v /= 10) digits[d++] = static_cast<char>('0' + v % 10);
+            tail[tailLength++] = '~';
+            while (d > 0) tail[tailLength++] = digits[--d];
+            const int keep = baseLength < 8 - tailLength ? baseLength : 8 - tailLength;
+            for (int i = 0; i < 8; ++i) shortName[i] = ' ';
+            for (int i = 0; i < keep; ++i) shortName[i] = base[i];
+            for (int i = 0; i < tailLength; ++i) shortName[keep + i] = tail[i];
+            found = !shortNameTaken(dirCluster, shortName);
+        }
+        if (!found) return false;
+    }
+    if (static_cast<uint8_t>(shortName[0]) == 0xE5) shortName[0] = 0x05;
+
+    FAT32DirEntry shortEntry = {};
+    memcpy(shortEntry.name, shortName, 11);
+    shortEntry.attr = attr;
+    shortEntry.ntRes = ntRes;
+    uint16_t date = 0, time = 0;
+    fatNow(&date, &time);
+    shortEntry.crtDate = date;
+    shortEntry.crtTime = time;
+    shortEntry.lstAccDate = date;
+    shortEntry.wrtDate = date;
+    shortEntry.wrtTime = time;
+    shortEntry.fstClusHI = (cluster >> 16) & 0xFFFF;
+    shortEntry.fstClusLO = cluster & 0xFFFF;
+    shortEntry.fileSize = 0;
+    const uint8_t checksum = lfnChecksum(shortName);
+    const uint32_t total = static_cast<uint32_t>(lfnCount) + 1;
+    const uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
+    if (total > entriesPerCluster) return false;
+
+    auto fill = [&](FAT32DirEntry* slots) {
+        for (int k = 0; k < lfnCount; ++k) {
+            // Slot k holds part (lfnCount - k): the last part comes first.
+            const int order = lfnCount - k;
+            uint8_t* raw = reinterpret_cast<uint8_t*>(&slots[k]);
+            memset(raw, 0, 32);
+            raw[0] = static_cast<uint8_t>(order | (order == lfnCount ? 0x40 : 0));
+            raw[11] = FAT32_ATTR_LONG_NAME;
+            raw[13] = checksum;
+            static const uint8_t kOffsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+            for (int u = 0; u < 13; ++u) {
+                const int at = (order - 1) * 13 + u;
+                const uint16_t value = at < unitCount ? units[at] : (at == unitCount ? 0x0000 : 0xFFFF);
+                raw[kOffsets[u]] = static_cast<uint8_t>(value);
+                raw[kOffsets[u] + 1] = static_cast<uint8_t>(value >> 8);
+            }
+        }
+        slots[lfnCount] = shortEntry;
+        if (entry) *entry = shortEntry;
+    };
+
+    uint8_t* buffer = static_cast<uint8_t*>(kmalloc(clusterSize));
+    if (!buffer) return false;
     uint32_t currentCluster = dirCluster;
     uint32_t lastCluster = dirCluster;
-    
-    while (currentCluster >= 2 && currentCluster < FAT32_EOC) {
-        void* buffer = kmalloc(clusterSize);
-        if (!buffer) return false;
-        
+    uint32_t clustersLeft = clusterCount() + 1;
+    while (currentCluster >= 2 && currentCluster < FAT32_EOC && clustersLeft-- > 0) {
         if (!readCluster(currentCluster, buffer)) {
             kfree(buffer);
             return false;
         }
-        
-        FAT32DirEntry* entries = (FAT32DirEntry*)buffer;
-        uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
-        
-        for (uint32_t i = 0; i < entriesPerCluster; i++) {
-            if (entries[i].name[0] == 0x00 || entries[i].name[0] == 0xE5) {
-                for (int j = 0; j < 11; j++) {
-                    entries[i].name[j] = shortName[j];
-                }
-                entries[i].attr = attr;
-                entries[i].ntRes = 0;
-                entries[i].crtTimeTenth = 0;
-                entries[i].crtTime = 0;
-                entries[i].crtDate = 0;
-                entries[i].lstAccDate = 0;
-                entries[i].fstClusHI = (cluster >> 16) & 0xFFFF;
-                entries[i].wrtTime = 0;
-                entries[i].wrtDate = 0;
-                entries[i].fstClusLO = cluster & 0xFFFF;
-                entries[i].fileSize = 0;
-                
-                if (entry) {
-                    for (int j = 0; j < 32; j++) {
-                        ((uint8_t*)entry)[j] = ((uint8_t*)&entries[i])[j];
-                    }
-                }
-                
-                bool result = writeCluster(currentCluster, buffer);
+        FAT32DirEntry* entries = reinterpret_cast<FAT32DirEntry*>(buffer);
+        uint32_t run = 0;
+        for (uint32_t i = 0; i < entriesPerCluster; ++i) {
+            const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
+            run = (first == 0x00 || first == 0xE5) ? run + 1 : 0;
+            if (run == total) {
+                fill(&entries[i + 1 - total]);
+                const bool result = writeCluster(currentCluster, buffer);
                 kfree(buffer);
                 return result;
             }
         }
-        
-        kfree(buffer);
         lastCluster = currentCluster;
         currentCluster = getNextCluster(currentCluster);
     }
-    
-    uint32_t newCluster = allocateCluster();
-    if (newCluster == 0) return false;
-    
-    setNextCluster(lastCluster, newCluster);
-    
-    void* buffer = kmalloc(clusterSize);
-    if (!buffer) return false;
-    
-    for (uint32_t i = 0; i < clusterSize; i++) {
-        ((uint8_t*)buffer)[i] = 0;
+
+    const uint32_t newCluster = allocateCluster();
+    if (newCluster == 0) {
+        kfree(buffer);
+        return false;
     }
-    
-    FAT32DirEntry* entries = (FAT32DirEntry*)buffer;
-    for (int j = 0; j < 11; j++) {
-        entries[0].name[j] = shortName[j];
-    }
-    entries[0].attr = attr;
-    entries[0].ntRes = 0;
-    entries[0].crtTimeTenth = 0;
-    entries[0].crtTime = 0;
-    entries[0].crtDate = 0;
-    entries[0].lstAccDate = 0;
-    entries[0].fstClusHI = (cluster >> 16) & 0xFFFF;
-    entries[0].wrtTime = 0;
-    entries[0].wrtDate = 0;
-    entries[0].fstClusLO = cluster & 0xFFFF;
-    entries[0].fileSize = 0;
-    
-    if (entry) {
-        for (int j = 0; j < 32; j++) {
-            ((uint8_t*)entry)[j] = ((uint8_t*)&entries[0])[j];
-        }
-    }
-    
-    bool result = writeCluster(newCluster, buffer);
+    memset(buffer, 0, clusterSize);
+    fill(reinterpret_cast<FAT32DirEntry*>(buffer));
+    // The cluster's entries first, then the chain that makes it part of the
+    // directory: a reader never sees a cluster of old bytes as entries.
+    bool result = writeCluster(newCluster, buffer) && setNextCluster(lastCluster, newCluster);
     kfree(buffer);
     return result;
 }
 
+// Removes `name`'s entry and the long-name entries before it (also when they
+// started in the directory's previous cluster).
 bool FAT32FS::deleteEntry(uint32_t dirCluster, const char* name) {
     uint32_t cluster = dirCluster;
-    
-    while (cluster >= 2 && cluster < FAT32_EOC) {
-        void* buffer = kmalloc(clusterSize);
-        if (!buffer) return false;
-        
-        if (!readCluster(cluster, buffer)) {
-            kfree(buffer);
-            return false;
-        }
-        
-        FAT32DirEntry* entries = (FAT32DirEntry*)buffer;
-        uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
-        
-        for (uint32_t i = 0; i < entriesPerCluster; i++) {
-            if (entries[i].name[0] == 0x00) {
+    uint32_t previousCluster = 0;
+    uint32_t clustersLeft = clusterCount() + 1;
+    LfnName lfn;
+    char longName[256];
+    // Where the long-name entries being collected began.
+    uint32_t runCluster = 0;
+    uint32_t runIndex = 0;
+    uint8_t* buffer = static_cast<uint8_t*>(kmalloc(clusterSize));
+    if (!buffer) return false;
+    const uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
+    while (cluster >= 2 && cluster < FAT32_EOC && clustersLeft-- > 0) {
+        if (!readCluster(cluster, buffer)) break;
+        FAT32DirEntry* entries = reinterpret_cast<FAT32DirEntry*>(buffer);
+        for (uint32_t i = 0; i < entriesPerCluster; ++i) {
+            const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
+            if (first == 0x00) {
                 kfree(buffer);
                 return false;
             }
-            
-            if (entries[i].name[0] == 0xE5 || entries[i].attr == FAT32_ATTR_LONG_NAME) {
+            if (first == 0xE5) {
+                lfn.reset();
                 continue;
             }
-            
-            char shortName[256];
-            int nameLen = 0;
-            for (int j = 0; j < 8 && entries[i].name[j] != ' '; j++) {
-                char c = entries[i].name[j];
-                if (c >= 'A' && c <= 'Z') c += 32;
-                shortName[nameLen++] = c;
-            }
-            if (entries[i].name[8] != ' ') {
-                shortName[nameLen++] = '.';
-                for (int j = 8; j < 11 && entries[i].name[j] != ' '; j++) {
-                    char c = entries[i].name[j];
-                    if (c >= 'A' && c <= 'Z') c += 32;
-                    shortName[nameLen++] = c;
+            if (entries[i].attr == FAT32_ATTR_LONG_NAME) {
+                if (first & 0x40) {
+                    runCluster = cluster;
+                    runIndex = i;
                 }
+                lfn.add(reinterpret_cast<const uint8_t*>(&entries[i]));
+                continue;
             }
-            shortName[nameLen] = '\0';
-            
-            if (fatNameEquals(name, shortName)) {
-                entries[i].name[0] = 0xE5;
-                bool result = writeCluster(cluster, buffer);
-                kfree(buffer);
-                return result;
+            if (entries[i].attr & FAT32_ATTR_VOLUME_ID) {
+                lfn.reset();
+                continue;
             }
+            const bool hadLong = lfn.length > 0 && lfn.expect == 0;
+            lfn.finish(reinterpret_cast<const uint8_t*>(&entries[i]), longName, sizeof(longName));
+            bool match = longName[0] && fatNameEquals(name, longName);
+            if (!match) {
+                char shortName[13];
+                int n = 0;
+                for (int j = 0; j < 8 && entries[i].name[j] != ' '; j++) shortName[n++] = entries[i].name[j];
+                if (entries[i].name[8] != ' ') {
+                    shortName[n++] = '.';
+                    for (int j = 8; j < 11 && entries[i].name[j] != ' '; j++) shortName[n++] = entries[i].name[j];
+                }
+                shortName[n] = '\0';
+                match = fatNameEquals(name, shortName);
+            }
+            if (!match) continue;
+            const bool withLong = hadLong && longName[0];
+            entries[i].name[0] = static_cast<char>(0xE5);
+            if (withLong) {
+                const uint32_t from = runCluster == cluster ? runIndex : 0;
+                for (uint32_t k = from; k < i; ++k) entries[k].name[0] = static_cast<char>(0xE5);
+            }
+            bool result = writeCluster(cluster, buffer);
+            if (result && withLong && runCluster != cluster && runCluster == previousCluster) {
+                result = readCluster(runCluster, buffer);
+                for (uint32_t k = runIndex; result && k < entriesPerCluster; ++k) {
+                    entries[k].name[0] = static_cast<char>(0xE5);
+                }
+                result = result && writeCluster(runCluster, buffer);
+            }
+            kfree(buffer);
+            return result;
         }
-        
-        kfree(buffer);
+        previousCluster = cluster;
         cluster = getNextCluster(cluster);
     }
-    
+    kfree(buffer);
     return false;
 }
 
@@ -877,8 +1211,10 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
     uint32_t cluster = fatNode->cluster;
     uint64_t entryCount = 0;
     char longName[256] = {0};
-    
-    while (cluster >= 2 && cluster < FAT32_EOC && entryCount < count) {
+    LfnName lfn;
+    uint32_t clustersLeft = fs->clusterCount() + 1;   // a looping chain ends too
+
+    while (cluster >= 2 && cluster < FAT32_EOC && entryCount < count && clustersLeft-- > 0) {
         void* buffer = kmalloc(fs->clusterSize);
         if (!buffer) break;
         
@@ -897,36 +1233,21 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
                 return 0;
             }
             
-            if (dirEntries[i].name[0] == 0xE5) {
-                longName[0] = '\0';
+            if (static_cast<uint8_t>(dirEntries[i].name[0]) == 0xE5) {
+                lfn.reset();
                 continue;
             }
-            
+
             if (dirEntries[i].attr == FAT32_ATTR_LONG_NAME) {
-                FAT32LFNEntry* lfn = (FAT32LFNEntry*)&dirEntries[i];
-                int order = lfn->order & 0x1F;
-                int offset = (order - 1) * 13;
-                
-                for (int j = 0; j < 5; j++) {
-                    if (lfn->name1[j] == 0 || lfn->name1[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name1[j];
-                }
-                for (int j = 0; j < 6; j++) {
-                    if (lfn->name2[j] == 0 || lfn->name2[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name2[j];
-                }
-                for (int j = 0; j < 2; j++) {
-                    if (lfn->name3[j] == 0 || lfn->name3[j] == 0xFFFF) break;
-                    longName[offset++] = (char)lfn->name3[j];
-                }
-                longName[offset] = '\0';
+                lfn.add(reinterpret_cast<const uint8_t*>(&dirEntries[i]));
                 continue;
             }
-            
+
             if (dirEntries[i].attr & FAT32_ATTR_VOLUME_ID) {
-                longName[0] = '\0';
+                lfn.reset();
                 continue;
             }
+            lfn.finish(reinterpret_cast<const uint8_t*>(&dirEntries[i]), longName, sizeof(longName));
             
             if (longName[0]) {
                 int j = 0;
@@ -1150,13 +1471,9 @@ int FAT32FS::nodeRename(VNode* oldParent, const char* oldName, VNode* newParent,
     const uint32_t srcSize = srcEntry.fileSize;
 
     // Same path (same parent, identical name): nothing to do.
-    if (oldParentNode->cluster == newParentNode->cluster) {
-        char a[11], b[11];
-        fs->shortNameFromLong(oldName, a);
-        fs->shortNameFromLong(newName, b);
-        bool same = true;
-        for (int i = 0; i < 11; i++) { if (a[i] != b[i]) { same = false; break; } }
-        if (same) return 0;
+    // (The whole names: "iboot.efi.new" and "iboot.efi" squeeze to one 8.3 form.)
+    if (oldParentNode->cluster == newParentNode->cluster && fatNameEquals(oldName, newName)) {
+        return 0;
     }
 
     // Handle an existing destination (POSIX rename replaces it).

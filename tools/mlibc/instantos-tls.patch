@@ -1,0 +1,16 @@
+--- a/options/rtld/generic/linker.cpp
++++ b/options/rtld/generic/linker.cpp
+@@ -1471,6 +1471,13 @@
+ void *accessDtv(SharedObject *object) {
+ 	Tcb *tcb_ptr = mlibc::get_current_tcb();
+ 
++	// Already there: a thread's DTV is its own, so no lock (this runs on every
++	// __tls_get_addr). The lock on every access was contended in programs with
++	// many threads, and a signal handler that touched TLS while the code it
++	// interrupted held the lock deadlocked ("FutexLock deadlock detected").
++	if(object->tlsIndex < tcb_ptr->dtvSize && tcb_ptr->dtvPointers[object->tlsIndex])
++		return (void *)((char *)tcb_ptr->dtvPointers[object->tlsIndex] + TLS_DTV_OFFSET);
++
+ 	{
+ 		frg::unique_lock lock{*runtimeTlsMapLock};
+ 

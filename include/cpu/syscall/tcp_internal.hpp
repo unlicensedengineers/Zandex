@@ -63,6 +63,7 @@ struct IcmpErrorInfo {
     uint32_t tcpSeq;               // host order, the quoted sequence number
     int error;                     // errno to report
     bool hard;                     // port/protocol unreachable and the like
+    uint16_t mtu;                  // "fragmentation needed": the link's MTU, else 0
 };
 
 // Implemented in socket.cpp: a connecting TCP socket fails with info.error, an
@@ -70,9 +71,18 @@ struct IcmpErrorInfo {
 // UDP socket reports a hard error on its next call (Linux semantics).
 void socketProcessIcmpError(const IcmpErrorInfo& info);
 
+// Implemented in socket.cpp: what a wait on this socket (a SocketObject) is
+// for, as Process::addWaitChannel takes it; nullptr: any event.
+const void* socketWaitChannel(void* object, int16_t events);
+
 // Implemented in net.cpp: the interface address in network order, 0 while the
 // interface is unconfigured (no DHCP lease yet).
 uint32_t netLocalAddressNetworkOrder();
+
+// Implemented in net.cpp: the MTU of the way to an address as far as it is known
+// without having talked to it: the Ethernet's, or that of the link behind the
+// gateway (1492 for PPPoE) for what is beyond it.
+uint32_t netLinkMtu(uint32_t ipNetworkOrder);
 
 // Implemented in socket.cpp: periodic timer tick (every 10ms from the kernel's
 // network pump, netTimerTick) that drives retransmission of unacknowledged

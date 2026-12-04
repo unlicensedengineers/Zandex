@@ -1,3 +1,4 @@
+#include <cpu/stats.hpp>
 #include <stdint.h>
 #include <fs/ahci/ahci.hpp>
 #include <memory/heap.hpp>
@@ -547,11 +548,21 @@ void AHCIPort::recoverFromError() {
 }
 
 bool AHCIPort::read(uint64_t sector, uint32_t count, void* buffer) {
-    return executeCommand(ATA_CMD_READ_DMA_EX, sector, count, buffer, false);
+    const bool ok = executeCommand(ATA_CMD_READ_DMA_EX, sector, count, buffer, false);
+    if (ok) {
+        Stats::add(Stats::diskReadBytes, static_cast<uint64_t>(count) * 512);
+        Stats::add(Stats::diskReads, 1);
+    }
+    return ok;
 }
 
 bool AHCIPort::write(uint64_t sector, uint32_t count, const void* buffer) {
-    return executeCommand(ATA_CMD_WRITE_DMA_EX, sector, count, (void*)buffer, true);
+    const bool ok = executeCommand(ATA_CMD_WRITE_DMA_EX, sector, count, (void*)buffer, true);
+    if (ok) {
+        Stats::add(Stats::diskWriteBytes, static_cast<uint64_t>(count) * 512);
+        Stats::add(Stats::diskWrites, 1);
+    }
+    return ok;
 }
 
 bool AHCIPort::identify(uint16_t* buffer) {

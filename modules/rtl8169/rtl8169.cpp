@@ -313,6 +313,8 @@ private:
     int macVersion;   // Linux RTL_GIGA_MAC_VER_*, 0 = unknown
 
     RTL8169Desc* rxRing;   // the CPU's view (direct map)
+    uint32_t rxOverflows;        // gNic is zeroed, not constructed (modules run no constructors)
+    uint32_t rxOverflowNextLog;  // 0 until the first overflow
     uint64_t rxRingPhys;
     uint8_t* rxBuffers;
     uint64_t rxBuffersPhys;
@@ -667,6 +669,26 @@ bool RTL8169::claimInterrupt() {
         return false;
     }
     irqAck(status);
+    // The receive ring ran full (the kernel drained it too late) or the chip's
+    // FIFO did: frames were lost. Logged at the 1st, 10th, 100th, ... time, so
+    // a PC log shows whether stalled connections had lost packets under them.
+    if (status & (INT_RX_OVERFLOW | INT_RX_FIFO_OVER)) {
+        ++rxOverflows;
+        if (rxOverflowNextLog == 0) rxOverflowNextLog = 1;
+        if (rxOverflows >= rxOverflowNextLog) {
+            rxOverflowNextLog *= 10;
+            char text[64] = "[net] rtl8169: receive overflow x";
+            size_t n = 33;
+            char digits[12];
+            int k = 0;
+            uint32_t v = rxOverflows;
+            do { digits[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 12);
+            while (k) text[n++] = digits[--k];
+            text[n++] = '\n';
+            text[n] = 0;
+            log(text);
+        }
+    }
     return true;
 }
 

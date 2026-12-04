@@ -15,6 +15,7 @@ struct SyscallTrace {
     uint64_t arg3;
     uint64_t arg4;
     uint64_t arg5;
+    uint64_t startMs;   // uptime when the syscall began
 };
 
 void initializeKernelSymbols();

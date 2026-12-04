@@ -486,7 +486,7 @@ static void test_icmp(void){
 
     // The fake host pings us, sends UDP and a SYN to closed port 9.
     i64 p=SC3(N_SOCKET,AF_INET,SOCK_DGRAM,0), q=SC3(N_SOCKET,AF_INET,SOCK_DGRAM,0);
-    static char status[64]; i64 n=0;
+    static char status[160]; i64 n=0;
     if(p>0&&q>0){
         struct sockaddr_in pa=addr4(kFake,7777), qa=addr4(kFake,7778);
         SC3(N_CONNECT,p,&pa,sizeof pa); SC3(N_CONNECT,q,&qa,sizeof qa);
@@ -753,6 +753,38 @@ static void test_tcp_impaired(void){
 
     c=link_control("impair off",reply,sizeof reply);
     check(c>0,"link back to normal");
+}
+
+// A Linux sender probes a closed window with an empty segment at SND.UNA - 1
+// and sends again only when an ACK says the window opened. When our window
+// update is lost on the way, the answer to a probe is all it gets: the fake
+// host's sender (host_server.py PersistSender) loses the updates, so without
+// that answer the stream stalls until the sender gives up (an HTTP/2
+// connection to Cloudflare did, failing all its streams at once).
+static void test_zero_window(void){
+    section("TCP: a closed window and lost window updates");
+    static char st[200];
+    static u8 buf[16384];
+    const u64 total=600000;
+    i64 fd; i64 r=tcp_connect(kFake,7793,3000,&fd);
+    check(r==0,"connect to the fake host's sender");
+    u64 got=0; int bad=0; i64 t0=now_ms();
+    if(r==0){
+        msleep(1000);   // nothing read: the receive queue fills and the window closes
+        while(got<total){
+            i64 n=recv_wait(fd,buf,sizeof buf,8000);
+            if(n<=0) break;
+            for(i64 i=0;i<n&&!bad;i++) if(buf[i]!=pat(got+(u64)i)) bad=1;
+            got+=(u64)n;
+        }
+    }
+    checkv(got==total&&!bad,"600 KB arrive through a window closed for a second (bytes)",(i64)got);
+    print_rate("closed-window stream incl. the second",got,now_ms()-t0);
+    if(fd>0) t_close(fd);
+    fake_status(st,sizeof st);
+    checkv(field(st,"zw_lost")>0,"... the sender lost our window updates (zw_lost)",field(st,"zw_lost"));
+    checkv(field(st,"zw_probes")>0,"... probed the window (zw_probes)",field(st,"zw_probes"));
+    checkv(field(st,"zw_resumed")==1,"... and went on once we answered a probe (zw_resumed)",field(st,"zw_resumed"));
 }
 #endif
 
@@ -1068,11 +1100,11 @@ static void test_kernel_log(void){
     tool("lsmod -v; echo rc=$?",0,NEED("rc=0"),"lsmod runs");
     struct NetConfig nc; get_config(&nc,0,0);
     if(sstreq(nc.device,"pcnet")){
-        tool("lsmod",0,NEED("pcnet","/lib/drivers/pcnet.idrv"),"lsmod lists the PCnet module");
-        tool("modload /lib/drivers/pcnet.idrv; echo rc=$?",0,NEED("already loaded","rc=1"),
+        tool("lsmod",0,NEED("pcnet","/System/Drivers/pcnet.idrv"),"lsmod lists the PCnet module");
+        tool("modload /System/Drivers/pcnet.idrv; echo rc=$?",0,NEED("already loaded","rc=1"),
              "modload of a loaded module says so");
     } else {
-        tool("modload /lib/drivers/pcnet.idrv; echo rc=$?",0,NEED("no device","rc=1"),
+        tool("modload /System/Drivers/pcnet.idrv; echo rc=$?",0,NEED("no device","rc=1"),
              "modload of pcnet without a PCnet card says so");
     }
 #endif
@@ -1129,6 +1161,7 @@ void _start(void){
         test_tcp_options();
 #if NET_LINK
         test_tcp_impaired();
+        test_zero_window();
 #endif
 #if NET_INTERNET
         test_internet();

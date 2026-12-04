@@ -1,3 +1,4 @@
+#include <cpu/stats.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <drivers/net/net_device.hpp>
 #include <cpu/syscall/tcp_internal.hpp>
@@ -8,6 +9,16 @@
 #include <cpu/idt/interrupt.hpp>
 #include <common/krandom.hpp>
 
+
+// Every frame out goes through here: the Task Manager's counters (cpu/stats.hpp).
+static bool sendFrame(NetDevice& net, const void* data, size_t length) {
+    const bool sent = net.sendPacket(data, length);
+    if (sent) {
+        Stats::add(Stats::netTxBytes, length);
+        Stats::add(Stats::netTxPackets, 1);
+    }
+    return sent;
+}
 
 namespace {
 constexpr uint16_t kEtherTypeIpv4 = 0x0800;
@@ -281,7 +292,7 @@ bool sendArpRequest(NetDevice& net, uint32_t targetIp) {
     memcpy(arp->senderMac, localMac, 6);
     arp->senderIp = toNetwork32(gIface.address);
     arp->targetIp = toNetwork32(targetIp);
-    return net.sendPacket(frame, sizeof(frame));
+    return sendFrame(net, frame, sizeof(frame));
 }
 
 bool sendArpReply(NetDevice& net, const ArpPacket& request) {
@@ -303,7 +314,7 @@ bool sendArpReply(NetDevice& net, const ArpPacket& request) {
     arp->senderIp = toNetwork32(gIface.address);
     memcpy(arp->targetMac, request.senderMac, 6);
     arp->targetIp = request.senderIp;
-    return net.sendPacket(frame, sizeof(frame));
+    return sendFrame(net, frame, sizeof(frame));
 }
 
 ArpResolution* findResolution(uint32_t ip) {
@@ -348,7 +359,7 @@ void learnArp(NetDevice& net, uint32_t ip, const uint8_t* mac) {
             return;
         }
         memcpy(oldest->data, mac, 6);  // EthernetHeader::dst
-        net.sendPacket(oldest->data, oldest->length);
+        sendFrame(net, oldest->data, oldest->length);
         oldest->used = false;
     }
 }
@@ -358,12 +369,12 @@ void learnArp(NetDevice& net, uint32_t ip, const uint8_t* mac) {
 bool sendToNextHop(NetDevice& net, uint32_t nextHop, uint8_t* frame, size_t length) {
     if (isBroadcastIpv4(nextHop)) {
         memcpy(frame, kBroadcastMac, 6);
-        return net.sendPacket(frame, length);
+        return sendFrame(net, frame, length);
     }
     uint8_t mac[6] {};
     if (lookupArp(nextHop, mac)) {
         memcpy(frame, mac, 6);
-        return net.sendPacket(frame, length);
+        return sendFrame(net, frame, length);
     }
 
     if (!gArpPending) {
@@ -460,6 +471,7 @@ bool sendIcmpEcho(NetDevice& net, uint32_t destIp, uint16_t id, uint16_t seq) {
 }
 
 constexpr size_t kMaxUdpPayload = 65535 - sizeof(Ipv4Header) - sizeof(UdpHeader);
+constexpr uint16_t kIpDontFragment = 0x4000;
 constexpr uint16_t kIpMoreFragments = 0x2000;
 constexpr uint16_t kIpFragmentOffsetMask = 0x1FFF;
 
@@ -617,6 +629,10 @@ bool sendTcpFrame(
     ip->versionIhl = 0x45;
     ip->totalLength = toNetwork16(sizeof(Ipv4Header) + tcpLength);
     ip->identification = toNetwork16(gIpv4Identification++);
+    // Segments are never fragmented on the way (many servers drop fragments); a
+    // router they do not fit through says so and the MSS comes down (path MTU
+    // discovery, socketProcessIcmpError).
+    ip->flagsFragment = toNetwork16(kIpDontFragment);
     ip->ttl = 64;
     ip->protocol = kIpProtocolTcp;
     ip->srcIp = toNetwork32(gIface.address);
@@ -1142,6 +1158,89 @@ void sendIcmpError(NetDevice& net, const uint8_t* packet, size_t ihl, size_t tot
     sendToNextHop(net, nextHopIp(dest), frame, sizeof(EthernetHeader) + sizeof(Ipv4Header) + icmpLength);
 }
 
+constexpr uint8_t kIcmpCodeFragmentationNeeded = 4;
+
+// The MTU of the link behind the gateway, which the gateway tells when a packet
+// that may not be fragmented does not fit. Asked once per lease with a full-size
+// datagram whose TTL ends one hop behind the gateway, so nobody else gets it; the
+// address is one that is nobody's (TEST-NET-1). Knowing it before the first
+// connection lets the SYN announce a fitting MSS: a server whose full segments
+// vanish on the way to us takes seconds to notice.
+constexpr uint32_t kEthernetMtu = 1500;
+constexpr uint32_t kMtuProbeTarget = 0xC0000201U;   // 192.0.2.1
+constexpr uint16_t kMtuProbePort = 33434;           // traceroute's
+struct MtuProbe {
+    uint32_t mtu = kEthernetMtu;
+    uint32_t address = 0;      // the configuration it is about
+    uint32_t gateway = 0;
+    uint16_t port = 0;         // of the datagram in flight
+    uint16_t id = 0;
+    uint8_t triesLeft = 0;
+    uint64_t nextMs = 0;
+};
+MtuProbe gMtuProbe;
+
+void mtuProbeTick(NetDevice& net, uint64_t now) {
+    if (gIface.address == 0 || gIface.gateway == 0) {
+        gMtuProbe.triesLeft = 0;
+        return;
+    }
+    if (gMtuProbe.address != gIface.address || gMtuProbe.gateway != gIface.gateway) {
+        gMtuProbe = MtuProbe {};
+        gMtuProbe.address = gIface.address;
+        gMtuProbe.gateway = gIface.gateway;
+        gMtuProbe.triesLeft = 3;
+    }
+    if (gMtuProbe.triesLeft == 0 || now < gMtuProbe.nextMs) {
+        return;
+    }
+    gMtuProbe.triesLeft--;
+    gMtuProbe.nextMs = now + 700;
+    uint16_t port = 0;
+    kernel_fill_entropy(&port, sizeof(port));
+    gMtuProbe.port = toNetwork16(static_cast<uint16_t>(port | 0xC000));
+    gMtuProbe.id = toNetwork16(gIpv4Identification++);
+
+    uint8_t frame[sizeof(EthernetHeader) + kEthernetMtu] {};
+    auto* eth = reinterpret_cast<EthernetHeader*>(frame);
+    auto* ip = reinterpret_cast<Ipv4Header*>(frame + sizeof(EthernetHeader));
+    auto* udp = reinterpret_cast<UdpHeader*>(frame + sizeof(EthernetHeader) + sizeof(Ipv4Header));
+    net.getMacAddress(eth->src);
+    eth->etherType = toNetwork16(kEtherTypeIpv4);
+    ip->versionIhl = 0x45;
+    ip->totalLength = toNetwork16(static_cast<uint16_t>(kEthernetMtu));
+    ip->identification = gMtuProbe.id;
+    ip->flagsFragment = toNetwork16(kIpDontFragment);
+    ip->ttl = 2;
+    ip->protocol = kIpProtocolUdp;
+    ip->srcIp = toNetwork32(gIface.address);
+    ip->dstIp = toNetwork32(kMtuProbeTarget);
+    ip->headerChecksum = toNetwork16(internetChecksum(ip, sizeof(Ipv4Header)));
+    udp->srcPort = gMtuProbe.port;
+    udp->dstPort = toNetwork16(kMtuProbePort);
+    udp->length = toNetwork16(static_cast<uint16_t>(kEthernetMtu - sizeof(Ipv4Header)));
+    sendToNextHop(net, gIface.gateway, frame, sizeof(frame));
+}
+
+// An ICMP error from `from` about a datagram of ours with that id and port: true
+// if it answers the probe.
+bool mtuProbeAnswered(uint32_t from, uint16_t id, uint16_t port, uint16_t mtu) {
+    if (gMtuProbe.port == 0 || id != gMtuProbe.id || port != gMtuProbe.port) {
+        return false;
+    }
+    gMtuProbe.triesLeft = 0;
+    gMtuProbe.port = 0;
+    if (from == gIface.gateway && mtu >= 552 && mtu < kEthernetMtu) {
+        gMtuProbe.mtu = mtu;
+        char number[24];
+        writeDecimal(number, mtu);
+        Cereal::get().write("[net] the link behind the gateway takes packets of ");
+        Cereal::get().write(number);
+        Cereal::get().write(" bytes\n");
+    }
+    return true;
+}
+
 // Errno for a destination-unreachable code, the way Linux maps them. `hard`
 // errors end a connection attempt; soft ones are only reported if it fails.
 int icmpUnreachableErrno(uint8_t code, bool* hard) {
@@ -1242,6 +1341,26 @@ void handleIcmp(NetDevice& net, const uint8_t* packet, size_t ihl, size_t totalL
         info.hard = false;
     } else {
         info.error = icmpUnreachableErrno(icmp->code, &info.hard);
+        if (icmp->code == kIcmpCodeFragmentationNeeded) {
+            // The next link's MTU (RFC 1191); an old router leaves it 0, then it
+            // is the next smaller of the usual ones.
+            info.mtu = fromNetwork16(icmp->seq);
+            if (info.mtu == 0) {
+                static constexpr uint16_t kPlateaus[] = { 1492, 1400, 1280, 1006, 576 };
+                const uint16_t sent = fromNetwork16(inner->totalLength);
+                info.mtu = 576;
+                for (uint16_t plateau : kPlateaus) {
+                    if (plateau < sent) {
+                        info.mtu = plateau;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (inner->protocol == kIpProtocolUdp &&
+        mtuProbeAnswered(fromNetwork32(ip->srcIp), inner->identification, info.localPort, info.mtu)) {
+        return;
     }
     socketProcessIcmpError(info);
 }
@@ -1493,6 +1612,8 @@ uint64_t pumpPackets(NetDevice& net) {
             break;
         }
         processed++;
+        Stats::add(Stats::netRxBytes, static_cast<uint64_t>(length));
+        Stats::add(Stats::netRxPackets, 1);
         if (static_cast<size_t>(length) < sizeof(EthernetHeader)) {
             continue;
         }
@@ -1616,7 +1737,7 @@ uint64_t Syscall::sys_net_send(uint64_t data, uint64_t len) {
         return syscall_error(SysErrNoEntry);
     }
     NetDevice& net = *netDev;
-    return net.sendPacket(packet, static_cast<size_t>(len)) ? len : syscall_error(SysErrAgain);
+    return sendFrame(net, packet, static_cast<size_t>(len)) ? len : syscall_error(SysErrAgain);
 }
 
 uint64_t Syscall::sys_net_recv(uint64_t buffer, uint64_t maxlen) {
@@ -1636,6 +1757,8 @@ uint64_t Syscall::sys_net_recv(uint64_t buffer, uint64_t maxlen) {
     if (received < 0) {
         return syscall_error(SysErrAgain);
     }
+    Stats::add(Stats::netRxBytes, static_cast<uint64_t>(received));
+    Stats::add(Stats::netRxPackets, 1);
     return copyToUser(buffer, packet, static_cast<size_t>(received))
         ? static_cast<uint64_t>(received)
         : syscall_error(SysErrInvalid);
@@ -1747,6 +1870,7 @@ void netTimerTick() {
         linkTick(*netDev, now);
         arpTick(*netDev, now);
         dhcpTick(*netDev, now);
+        mtuProbeTick(*netDev, now);
         socketTcpTick();
     }
 }
@@ -1778,6 +1902,11 @@ void netEnableTimerPump() {
     }
 }
 
+uint32_t netLinkMtu(uint32_t ipNetworkOrder) {
+    const uint32_t ip = fromNetwork32(ipNetworkOrder);
+    return gIface.gateway != 0 && nextHopIp(ip) == gIface.gateway ? gMtuProbe.mtu : kEthernetMtu;
+}
+
 uint32_t netLocalAddressNetworkOrder() {
     return toNetwork32(gIface.address);
 }
@@ -1790,7 +1919,7 @@ uint64_t Syscall::sys_net_get_config(uint64_t configPtr, uint64_t knownGeneratio
         if (!current) {
             return syscall_error(SysErrInvalid);
         }
-        const uint64_t deadline = timeoutMs == UINT64_MAX ? 0 : time_get_uptime_ms() + timeoutMs;
+        const uint64_t deadline = timeoutMs == UINT64_MAX ? 0 : time_deadline_after_ms(timeoutMs);
         while (knownGeneration == gIfaceGeneration) {
             if (current->hasDeliverableSignal()) {
                 return syscall_error(SysErrInterrupted);

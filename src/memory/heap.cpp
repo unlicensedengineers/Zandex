@@ -1,5 +1,7 @@
 #include <debug/diag.hpp>
 #include <memory/heap.hpp>
+#include <cpu/cereal/cereal.hpp>
+extern "C" char __ImageBase;
 #include <memory/pmm.hpp>
 #include <common/spinlock.hpp>
 #include <graphics/console.hpp>
@@ -30,6 +32,7 @@ struct alignas(16) BlockHeader {
     bool is_free;
     size_t user_size;
     uintptr_t caller;   // who allocated it (heap_dump_callers)
+    uintptr_t freer[2]; // who last freed this block, and its caller (kept across allocations)
 };
 
 struct alignas(16) BlockFooter {
@@ -300,30 +303,80 @@ void* kmalloc(size_t size) {
     return kmalloc_from(size, 16, CALLER);
 }
 
+namespace {
+// A free that is refused: logged with who made it, and the memory left alone.
+// Going on would hand the same memory out twice (two objects on top of each
+// other, which is how a pipe buffer once landed on a queued Process).
+void reportBadFree(const char* what, void* ptr, uintptr_t caller0, uintptr_t caller1) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(&__ImageBase);
+    auto hex = [](uint64_t v) {
+        char b[19] = "0x";
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t d = static_cast<uint32_t>(v >> (60 - 4 * i)) & 0xF;
+            b[2 + i] = static_cast<char>(d < 10 ? '0' + d : 'a' + d - 10);
+        }
+        b[18] = 0;
+        Cereal::get().write(b);
+    };
+    auto image = [base](uintptr_t at) { return at >= base ? at - base + 0x140000000ULL : at; };
+    Cereal::get().write("[heap] ");
+    Cereal::get().write(what);
+    Cereal::get().write(": ");
+    hex(reinterpret_cast<uintptr_t>(ptr));
+    Cereal::get().write(" freed from ");
+    hex(image(caller0));
+    Cereal::get().write(" called from ");
+    hex(image(caller1));
+    Cereal::get().write("\n");
+}
+}  // namespace
+
+static void finishFree(void* ptr, BlockHeader* hdr, uintptr_t arena_base, size_t arena_size, uint64_t heapFlags);
+
 void kfree(void* ptr) {
     if (!ptr) return;
 
     BlockHeader* hdr = *((BlockHeader**)((uintptr_t)ptr - sizeof(BlockHeader*)));
 
-    if (hdr->magic != HEADER_MAGIC || hdr->is_free) {
-        kernel_panic("heap free header corruption");
-    }
+    const uintptr_t caller0 = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const uintptr_t caller1 = reinterpret_cast<uintptr_t>(__builtin_return_address(1));
 
+    // The header pointer before the block may be anything once the memory was
+    // freed and handed out again: look before following it.
     uintptr_t hdr_val = (uintptr_t)hdr;
     HeapArena* arena = find_arena(hdr_val);
-    if (!arena) {
-        kernel_panic("heap free pointer out of range");
+    if (!arena || hdr_val >= reinterpret_cast<uintptr_t>(ptr) || (hdr_val & 0xF)) {
+        reportBadFree("free of memory that is no heap block (freed twice?)", ptr, caller0, caller1);
+        return;
     }
     const uintptr_t arena_base = arena->base;
     const size_t arena_size = arena->size;
 
+    const uint64_t heapFlags = heap_lock.lock();
+
+    // Checked under the lock (two CPUs freeing one block both passed it
+    // before). is_free is set at once and stays set when the block is merged
+    // into the free block below it, so a second free is caught even after the
+    // merge; it used to slip through and put memory that was already free on a
+    // free list again, so two later allocations overlapped.
+    if (hdr->magic != HEADER_MAGIC || hdr->is_free) {
+        heap_lock.unlock(heapFlags);
+        reportBadFree("block freed twice", ptr, caller0, caller1);
+        return;
+    }
     size_t block_size = 1ULL << hdr->order;
     BlockFooter* ftr = (BlockFooter*)((uintptr_t)hdr + block_size - sizeof(BlockFooter));
     if (ftr->magic != FOOTER_MAGIC) {
+        heap_lock.unlock(heapFlags);
         kernel_panic("heap footer corruption");
     }
+    hdr->is_free = true;
+    hdr->freer[0] = caller0;
+    hdr->freer[1] = caller1;
+    finishFree(ptr, hdr, arena_base, arena_size, heapFlags);
+}
 
-    const uint64_t heapFlags = heap_lock.lock();
+static void finishFree(void* ptr, BlockHeader* hdr, uintptr_t arena_base, size_t arena_size, uint64_t heapFlags) {
     
     stats.total_allocated -= hdr->user_size;
     poisonRange(ptr, hdr->user_size, FREE_POISON);
@@ -473,6 +526,37 @@ CallerTally g_tally[kTallySlots];
 }
 
 extern "C" char __ImageBase;
+
+bool heap_describe(uintptr_t address, uintptr_t* start, size_t* size, bool* isFree, uintptr_t* caller,
+                   uintptr_t* freer0, uintptr_t* freer1) {
+    // Without the lock: this runs from crash reports, which may hold it.
+    for (int a = 0; a < g_arenaCount; ++a) {
+        uintptr_t cur = g_arenas[a].base;
+        const uintptr_t end = cur + g_arenas[a].size;
+        if (address < cur || address >= end) {
+            continue;
+        }
+        while (cur + sizeof(BlockHeader) <= end) {
+            const BlockHeader* hdr = reinterpret_cast<const BlockHeader*>(cur);
+            if (hdr->magic != HEADER_MAGIC || hdr->order < MIN_ORDER || hdr->order > MAX_ORDER) {
+                return false;
+            }
+            const uintptr_t next = cur + (1ULL << hdr->order);
+            if (address < next) {
+                const uint64_t base = reinterpret_cast<uint64_t>(&__ImageBase);
+                *start = cur;
+                *size = 1ULL << hdr->order;
+                *isFree = hdr->is_free;
+                *caller = hdr->is_free ? 0 : hdr->caller - base + 0x140000000ULL;
+                if (freer0) *freer0 = hdr->freer[0] >= base ? hdr->freer[0] - base + 0x140000000ULL : hdr->freer[0];
+                if (freer1) *freer1 = hdr->freer[1] >= base ? hdr->freer[1] - base + 0x140000000ULL : hdr->freer[1];
+                return true;
+            }
+            cur = next;
+        }
+    }
+    return false;
+}
 
 void heap_dump_callers(int top) {
     for (int i = 0; i < kTallySlots; ++i) g_tally[i] = {0, 0, 0};

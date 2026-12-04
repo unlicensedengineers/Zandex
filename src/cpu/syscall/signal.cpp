@@ -9,6 +9,8 @@
 // (every general register, the mask, the vector state as XSAVE stores it) on
 // its stack, the restorer as its return address; sigreturn puts all of it
 // back and the syscall returns by iretq, so rcx and r11 survive too.
+#include <graphics/console.hpp>
+#include <memory/mm_lock.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/idt/interrupt.hpp>
@@ -92,7 +94,7 @@ bool restartable(uint64_t number) {
     using enum SyscallNumber;
     case Read: case Write: case Wait: case ThreadJoin:
     case Accept: case Connect: case Send: case Recv: case SendTo: case RecvFrom:
-    case SocketSendMsg: case SocketRecvMsg: case QueueReceive: case Ioctl:
+    case SocketSendMsg: case SocketRecvMsg: case QueueReceive: case Ioctl: case Fcntl:
         return true;
     default:
         return false;   // sleeps, poll, futexes, sigsuspend...: EINTR, as on Linux
@@ -129,14 +131,16 @@ bool userWritable(Process* process, uint64_t address, uint64_t size) {
             asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
             PageTable* kernelSpace = VMM::GetKernelAddressSpace();
             if (kernelSpace) VMM::SetAddressSpace(kernelSpace);
-            const bool made = process->handleDemandFault(page);
+            const bool made = process->handleDemandFault(page, true);
             asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
             if (!made) return false;
             entry = VMM::LeafEntryIn(space, page);
         }
         if (!(entry & Present) || !(entry & UserSuper)) return false;
         if (!(entry & ReadWrite)) {
-            if (!(entry & kCowPage) || !VMM::HandleCowFault(space, page)) return false;
+            if (!(entry & kCowPage)) return false;
+            MmLockGuard mm(process->mmLock());
+            if (!VMM::HandleCowFault(space, page)) return false;
         }
     }
     return true;
@@ -182,6 +186,24 @@ void Process::sendSignal(int sig, const SignalInfo* info) {
 }
 
 void Process::dieOfSignal(int sig) {
+    // Logged, since nothing else says why a program went (a crash is logged
+    // where the exception is taken): Ladybird's RequestServer vanished on the
+    // PC without a line. The sender is si_pid for signals a program sent.
+    {
+        auto& con = Console::get();
+        con.drawText("[signal] pid ");
+        con.drawNumber(getGroupPID());
+        con.drawText(" (");
+        con.drawText(name);
+        con.drawText(") killed by signal ");
+        con.drawNumber(sig);
+        const SignalInfo& si = signalHandler.info[sig];
+        if (si.code <= 0 && si.pid > 0) {   // SI_USER (0), SI_TKILL (-6), SI_QUEUE (-1)
+            con.drawText(" from pid ");
+            con.drawNumber(si.pid);
+        }
+        con.drawText("\n");
+    }
     // A fatal signal kills the whole process, not just this thread.
     if (isThread()) {
         Scheduler::get().exitThreadGroup(this, 128 + sig, sig);
@@ -596,6 +618,20 @@ uint64_t Syscall::sys_kill(uint64_t pid, uint64_t sig) {
     if (sig != 0) {
         const SignalInfo info{SI_USER, current ? static_cast<int32_t>(current->getGroupPID()) : 0,
                               current ? current->getUID() : 0, 0, 0};
+        if (sig == SIGKILL && target != current) {
+            // SIGKILL ends a program without running dieOfSignal's log line.
+            auto& con = Console::get();
+            con.drawText("[signal] pid ");
+            con.drawNumber(current ? current->getGroupPID() : 0);
+            con.drawText(" sends SIGKILL to pid ");
+            con.drawNumber(target->getGroupPID());
+            con.drawText(" (");
+            con.drawText(target->getName());
+            con.drawText(")\n");
+            // A helper the browser gave up on (no answer in 30 s): say what
+            // each of its threads was in.
+            Scheduler::get().logThreadsOf(target, "is being killed; its threads were");
+        }
         receiverFor(target, static_cast<int>(sig))->sendSignal(static_cast<int>(sig), &info);
     }
     return 0;

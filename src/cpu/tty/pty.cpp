@@ -308,16 +308,21 @@ int64_t PtyDevice::slaveRead(char* data, uint64_t size) {
         // Pop bytes from inputRing up to and including the next '\n', bounded
         // by size. A segment with no newline (EOF) yields what's there.
         uint64_t copied = 0;
+        bool lineEnded = false;
         while (copied < size && inputRing.size > 0) {
             char c = inputRing.buffer[inputRing.tail];
             inputRing.tail = (inputRing.tail + 1) % kPtyBufferSize;
             inputRing.size--;
             data[copied++] = c;
             if (c == '\n') {
+                lineEnded = true;
                 break;
             }
         }
-        if (canonicalSegments > 0) {
+        // The segment is used up only once its newline is read (or it had
+        // none: EOF): a read smaller than the line (su reads a byte at a
+        // time) leaves the rest readable.
+        if (canonicalSegments > 0 && (lineEnded || inputRing.size == 0)) {
             canonicalSegments--;
         }
         wakeTtyWaiters();

@@ -1,3 +1,5 @@
+#include <boot/splash.hpp>
+#include <memory/mm_lock.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/process/scheduler.hpp>
@@ -125,7 +127,10 @@ bool mapFramebufferIntoCurrentProcess(iFramebuffer* fb, uint64_t* userBase) {
         flags |= WriteCombine;
     }
 
-    VMM::MapRangeInto(current->getPageTable(), USER_FB_BASE, fbPhys, pages, flags);
+    {
+        MmLockGuard mm(current->mmLock());
+        VMM::MapRangeInto(current->getPageTable(), USER_FB_BASE, fbPhys, pages, flags);
+    }
     *userBase = USER_FB_BASE;
     // The screen is the compositor's now: kernel messages go to the log only
     // (dmesg, /kernel.log), not over the desktop. Panics turn it back on.
@@ -393,6 +398,10 @@ uint64_t Syscall::sys_fb_map() {
     if (!mapFramebufferIntoCurrentProcess(fb, &userBase)) {
         return (uint64_t)-1;
     }
+    // The compositor has the screen: the boot screen is done (it fades in
+    // over what is there, the full bar).
+    BootSplash::progress(1000);
+    BootSplash::finish();
 
     return userBase;
 }
@@ -449,6 +458,7 @@ uint64_t emulatedDisplay(iFramebuffer* fb, Process* current, DisplayCommand comm
                     s_emulated.pageCount = pages;
                 }
                 const uint64_t base = USER_SCANOUT_BASE + i * USER_SCANOUT_STRIDE;
+                MmLockGuard mm(current->mmLock());
                 for (uint64_t page = 0; page < s_emulated.pageCount; ++page) {
                     VMM::MapPageInto(current->getPageTable(), base + page * PAGE_SIZE, s_emulated.frames[i][page],
                                      Present | ReadWrite | UserSuper | NoExecute | kSharedFrame);

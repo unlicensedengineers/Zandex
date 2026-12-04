@@ -1,0 +1,202 @@
+diff --git a/options/glibc/generic/execinfo.cpp b/options/glibc/generic/execinfo.cpp
+index cc301b5a..04ececd5 100644
+--- a/options/glibc/generic/execinfo.cpp
++++ b/options/glibc/generic/execinfo.cpp
+@@ -2,6 +2,8 @@
+ #include <execinfo.h>
+ #include <inttypes.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <unistd.h>
+ #include <unwind.h>
+ 
+@@ -57,6 +59,8 @@ int backtrace(void **buffer, int size) {
+ 
+ 	if (!libgccHandle) {
+ 		libgccHandle = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_LOCAL);
++		if (!libgccHandle.value()) // LLVM's has the same functions.
++			libgccHandle = dlopen("libunwind.so.1", RTLD_LAZY | RTLD_LOCAL);
+ 		if (libgccHandle && libgccHandle.value()) {
+ 			unwindBacktrace = reinterpret_cast<UnwindBacktrace>(dlsym(libgccHandle.value(), "_Unwind_Backtrace"));
+ 			unwindGetIP = reinterpret_cast<UnwindGetIP>(dlsym(libgccHandle.value(), "_Unwind_GetIP"));
+@@ -66,23 +70,58 @@ int backtrace(void **buffer, int size) {
+ 				unwindBacktrace = nullptr;
+ 				unwindGetIP = nullptr;
+ 			}
+-		} else {
+-			auto error = dlerror();
+-			mlibc::infoLogger() << "Failed to load libgcc_s.so.1: " << (error ? error : "") << frg::endlog;
+ 		}
+ 	}
+ 
+-	if (!unwindBacktrace || !unwindGetIP)
++	if (!unwindBacktrace || !unwindGetIP) {
++#if defined(__x86_64__)
++		// No unwinder: the frame pointers, as far as the code keeps them.
++		int count = 0;
++		auto frame = reinterpret_cast<uintptr_t *>(__builtin_frame_address(0));
++		while (count < size && frame && !(reinterpret_cast<uintptr_t>(frame) & 7)) {
++			if (!frame[1])
++				break;
++			buffer[count++] = reinterpret_cast<void *>(frame[1] - 1);
++			auto next = reinterpret_cast<uintptr_t *>(frame[0]);
++			if (next <= frame || next - frame > 1 << 20)
++				break;
++			frame = next;
++		}
++		return count;
++#else
+ 		return 0;
++#endif
++	}
+ 
+ 	UnwindState state{buffer, size};
+ 	unwindBacktrace(trace, &state);
+ 	return state.current_frame;
+ }
+ 
+-char **backtrace_symbols(void *const *, int) {
+-	__ensure(!"Not implemented");
+-	__builtin_unreachable();
++// One block, as glibc's: the pointers, then the strings.
++char **backtrace_symbols(void *const *buffer, int size) {
++	if (size <= 0)
++		return nullptr;
++	constexpr size_t line = 512;
++	auto result = static_cast<char **>(malloc(size * (sizeof(char *) + line)));
++	if (!result)
++		return nullptr;
++	auto text = reinterpret_cast<char *>(result + size);
++	for (int i = 0; i < size; i++, text += line) {
++		result[i] = text;
++		auto address = reinterpret_cast<uintptr_t>(buffer[i]);
++		Dl_info info;
++		if (!dladdr(buffer[i], &info) || !info.dli_fname)
++			snprintf(text, line, "[%p]", buffer[i]);
++		else if (info.dli_sname)
++			snprintf(text, line, "%s(%s+0x%" PRIxPTR ") [0x%" PRIxPTR "]", info.dli_fname, info.dli_sname,
++				address - reinterpret_cast<uintptr_t>(info.dli_saddr),
++				address - reinterpret_cast<uintptr_t>(info.dli_fbase));
++		else
++			snprintf(text, line, "%s [0x%" PRIxPTR "]", info.dli_fname,
++				address - reinterpret_cast<uintptr_t>(info.dli_fbase));
++	}
++	return result;
+ }
+ 
+ void backtrace_symbols_fd(void *const *buffer, int size, int fd) {
+diff --git a/options/posix/generic/posix_locale.cpp b/options/posix/generic/posix_locale.cpp
+index 7f27b73a..0efd446b 100644
+--- a/options/posix/generic/posix_locale.cpp
++++ b/options/posix/generic/posix_locale.cpp
+@@ -3,9 +3,51 @@
+ #include <frg/allocation.hpp>
+ #include <mlibc/debug.hpp>
+ #include <mlibc/locale.hpp>
++#include <stdlib.h>
++
++namespace {
++
++// What "" means for a category: LC_ALL, then LC_<category>, then LANG, else "C".
++const char *environmentLocale(int category) {
++	const char *variable = nullptr;
++	switch (category) {
++		case LC_CTYPE: variable = "LC_CTYPE"; break;
++		case LC_NUMERIC: variable = "LC_NUMERIC"; break;
++		case LC_TIME: variable = "LC_TIME"; break;
++		case LC_COLLATE: variable = "LC_COLLATE"; break;
++		case LC_MONETARY: variable = "LC_MONETARY"; break;
++		case LC_MESSAGES: variable = "LC_MESSAGES"; break;
++		default: break;
++	}
++	for (const char *from : {"LC_ALL", variable, "LANG"}) {
++		const char *value = from ? getenv(from) : nullptr;
++		if (value && *value)
++			return value;
++	}
++	return "C";
++}
++
++} // namespace
+ 
+ locale_t newlocale(int category, const char *name, locale_t base) {
+ 	mlibc::localeinfo *loc = static_cast<mlibc::localeinfo *>(base);
++	if (name && !*name) {
++		if ((category & LC_ALL_MASK) != category) {
++			errno = EINVAL;
++			return nullptr;
++		}
++		for (int mask = category; mask;) {
++			int bit = mask & -mask;
++			mask &= ~bit;
++			int e = mlibc::loadLocale(bit, environmentLocale(__builtin_ctz(bit)), &loc);
++			// A locale that is not installed is the C one, as in musl.
++			if (e && (e = mlibc::loadLocale(bit, "C", &loc))) {
++				errno = e;
++				return nullptr;
++			}
++		}
++		return loc;
++	}
+ 	if (int e = mlibc::loadLocale(category, name, &loc); e) {
+ 		errno = e;
+ 		return nullptr;
+diff --git a/options/posix/generic/spawn.cpp b/options/posix/generic/spawn.cpp
+index b3ff6048..6d3d4fd2 100644
+--- a/options/posix/generic/spawn.cpp
++++ b/options/posix/generic/spawn.cpp
+@@ -97,7 +97,6 @@ static int child(void *args_vp) {
+ 	}
+ 
+ 	if(attr->__flags & POSIX_SPAWN_SETPGROUP) {
+-		mlibc::infoLogger() << "mlibc: posix_spawn: ignoring SETPGROUP" << frg::endlog;
+ 		//if((ret = setpgid(0, attr->__pgrp)))
+ 		//	goto fail;
+ 	}
+diff --git a/options/posix/generic/unistd.cpp b/options/posix/generic/unistd.cpp
+index f094605f..c31a6343 100644
+--- a/options/posix/generic/unistd.cpp
++++ b/options/posix/generic/unistd.cpp
+@@ -991,8 +991,6 @@ long sysconf(int number) {
+ 			// On linux, it is defined to 25 in most cases, so define it to be 25
+ 			return 25;
+ 		case _SC_CLK_TCK:
+-			// TODO: This should be obsolete?
+-			mlibc::infoLogger() << "\e[31mmlibc: sysconf(_SC_CLK_TCK) is obsolete and returns arbitrary value 1000000\e[39m" << frg::endlog;
+ 			return 1000000;
+ 		case _SC_NPROCESSORS_CONF:
+ 			// TODO: actually return a proper value for _SC_NPROCESSORS_CONF
+diff --git a/options/posix/include/nl_types.h b/options/posix/include/nl_types.h
+index 88786295..182b6bf5 100644
+--- a/options/posix/include/nl_types.h
++++ b/options/posix/include/nl_types.h
+@@ -1,6 +1,28 @@
+ #ifndef NL_TYPES_H
+ #define NL_TYPES_H
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
+ 
++/* Message catalogues. InstantOS has none: catopen() fails with ENOENT and
++ * catgets() returns the default string. */
++typedef void *nl_catd;
++typedef int nl_item;
++
++#define NL_SETD 1
++#define NL_CAT_LOCALE 1
++
++#ifndef __MLIBC_ABI_ONLY
++
++nl_catd catopen(const char *__name, int __flag);
++char *catgets(nl_catd __catalog, int __set, int __number, const char *__string);
++int catclose(nl_catd __catalog);
++
++#endif /* !__MLIBC_ABI_ONLY */
++
++#ifdef __cplusplus
++}
++#endif
+ 
+ #endif /* NL_TYPES_H */

@@ -340,6 +340,50 @@ static void test_initrd_ro(void){
     static struct DirEntry de[64]; memset(de,0,sizeof de); i64 n=SC3(N_READDIR,"/bin",de,64); checkv(n>=1,"readdir /bin",n);
 }
 
+// plans/layout.md: /System (from the initrd), /Users and /XTDrives at the
+// top, and the old names of what moved still working (kernel aliases).
+static int dir_has(const char* dir, const char* name){
+    static struct DirEntry de[64]; memset(de,0,sizeof de); i64 n=SC3(N_READDIR,dir,de,64);
+    for(i64 i=0;i<n&&i<64;i++) if(sstreq(de[i].name,name)) return 1;
+    return 0;
+}
+static void test_layout(void){
+    section("file system layout (/System, /XTDrives, old names)");
+    struct Stat st; memset(&st,0,sizeof st);
+    checkv(SC2(N_STAT,"/System/Drivers",&st)==0&&(st.mode&S_IFMT)==S_IFDIR,"/System/Drivers is a directory",0);
+    memset(&st,0,sizeof st);
+    i64 r=SC2(N_STAT,"/System/Assets/fonts/JetBrainsMono-Regular.ttf",&st);
+    checkv(r==0&&st.size>10000,"the font is in /System/Assets/fonts",r==0?(i64)st.size:r);
+    // Its old name reads the same bytes.
+    u8 a[64], b[64]; memset(a,0,64); memset(b,1,64);
+    i64 h=t_open("/bin/JetBrainsMono-Regular.ttf",O_RDONLY,0); i64 ra=h>0?t_read(h,a,64):-1; if(h>0)t_close(h);
+    h=t_open("/System/Assets/fonts/JetBrainsMono-Regular.ttf",O_RDONLY,0); i64 rb=h>0?t_read(h,b,64):-1; if(h>0)t_close(h);
+    check(ra==64&&rb==64&&smemcmp(a,b,64)==0,"/bin/JetBrainsMono-Regular.ttf (old name) reads the same");
+    check(!dir_has("/bin","JetBrainsMono-Regular.ttf"),"an old name is not listed in /bin");
+    memset(&st,0,sizeof st);
+    checkv(SC2(N_STAT,"/lib/drivers/pcnet.idrv",&st)==0&&st.size>0,"/lib/drivers/pcnet.idrv (old name) is there",0);
+    memset(&st,0,sizeof st);
+    checkv(SC2(N_STAT,"/XTDrives",&st)==0&&(st.mode&S_IFMT)==S_IFDIR,"/XTDrives is a directory",0);
+    memset(&st,0,sizeof st);
+    checkv(SC2(N_STAT,"/mnt",&st)==0&&(st.mode&S_IFMT)==S_IFDIR,"/mnt (old name of /XTDrives) is a directory",0);
+    memset(&st,0,sizeof st);
+    checkv(SC2(N_STAT,"/Users",&st)==0&&(st.mode&S_IFMT)==S_IFDIR,"/Users is a directory",0);
+    check(dir_has("/","System")&&dir_has("/","XTDrives")&&dir_has("/","Users"),"/ lists System, XTDrives and Users");
+    check(!dir_has("/","mnt"),"/ does not list mnt (an old name)");
+    check(dir_has("/System","Drivers")&&dir_has("/System","Assets"),"/System lists Assets and Drivers");
+    neg(t_open("/System/ost_new",O_WRONLY|O_CREAT,0644),"create in /System -> fail (read-only initrd)");
+    // The home folders: a real folder on a root disk we may write (made at
+    // boot, cpu/user/user.cpp), the empty read-only listing on the live image.
+    if (SC2(N_MKDIR,"/Users/ost_user",0755)==0) {
+        ok(SC1(N_RMDIR,"/Users/ost_user"),"mkdir and rmdir in /Users (a writable root)");
+    } else {
+        check(1,"mkdir in /Users refused (the live image's read-only listing)");
+    }
+    char pw[512]; memset(pw,0,sizeof pw);
+    i64 ph=t_open("/etc/passwd",O_RDONLY,0); i64 pr=(ph>0)?t_read(ph,pw,511):-1; if(ph>0)t_close(ph);
+    check(pr>0&&contains(pw,pr,"root:x:0:0:"),"/etc/passwd comes from the accounts (root:x:0:0:)");
+}
+
 static void test_etc_seeded(void){
     section("seeded /etc + / root");
     char b[256]; memset(b,0,sizeof b);
@@ -1697,7 +1741,7 @@ static void test_modules(void){
     static struct ModInfo m[16];
     i64 n0=SC2(N_MODULELIST,m,16);
     checkv(n0>=0,"ModuleList answers (modules)",n0);
-    // A disk's /drivers is read at boot before the initrd's /lib/drivers: if
+    // A disk's /drivers is read at boot before /System/Drivers: if
     // this disk carries idrvtest there, it is already in (run-os-testsuite.sh
     // with IDRV_ON_DISK=1); otherwise it is loaded here at run time.
     const int atBoot=n0>0?mod_find(m,n0,"idrvtest"):-1;
@@ -1706,7 +1750,7 @@ static void test_modules(void){
     err(SC1(N_MODULELOAD,"/bin/login"),E_INVAL,"load a program, not a module -> EINVAL");
     err(SC1(N_MODULELOAD,"lib/idrv-test/idrvtest.idrv"),E_INVAL,"load by a relative path -> EINVAL");
     if(n0>=0&&mod_find(m,n0,"pcnet")<0)   // this VM has no PCnet
-        err(SC1(N_MODULELOAD,"/lib/drivers/pcnet.idrv"),E_NODEV,"load pcnet without a PCnet card -> ENODEV");
+        err(SC1(N_MODULELOAD,"/System/Drivers/pcnet.idrv"),E_NODEV,"load pcnet without a PCnet card -> ENODEV");
 
     // A damaged copy fails its checksum, before anything of it runs.
     i64 c=copy_file("/lib/idrv-test/idrvtest.idrv","/idrvtest-bad.idrv",200);
@@ -2823,6 +2867,8 @@ static void test_many_handles(void){
     ok(SC2(N_GETRLIMIT,RLIM_NOFILE,&r),"getrlimit(RLIMIT_NOFILE)");
     check(r.cur==1024&&r.max==65536,"RLIMIT_NOFILE starts at 1024, 65536");
     struct { u64 cur,max; } st={0,0}; SC2(N_GETRLIMIT,3,&st);
+    check(st.cur==8ULL<<20&&st.max==~0ULL,"RLIMIT_STACK is the main thread's stack");
+    SC2(N_GETRLIMIT,9,&st);
     check(st.cur==~0ULL&&st.max==~0ULL,"other resources read as unlimited");
     struct { u64 cur,max; } bad={2000,1000};
     err(SC2(N_SETRLIMIT,RLIM_NOFILE,&bad),E_INVAL,"setrlimit with cur > max: EINVAL");
@@ -2897,6 +2943,7 @@ void _start(void){
     test_metadata();
     test_devices();
     test_initrd_ro();
+    test_layout();       // plans/layout.md: /System, /XTDrives, /Users, the old names
     test_etc_seeded();
     test_statfs();
     test_pipes();

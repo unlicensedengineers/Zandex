@@ -30,6 +30,10 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
 #ifdef INSTALL_UPDATE
         sw("[installtest] live system: updating disk0p3\n");
         const char* av[] = {"/bin/instant-install", "--update", "--yes", "disk0p3", 0};
+#elif defined(INSTALL_ANYWHERE)
+        // Another system's partition, the boot files and entry (run-anywhere-test.sh).
+        sw("[installtest] live system: installing onto another system's disk0p3\n");
+        const char* av[] = {"/bin/instant-install", "--yes", "--erase-other", "--boot-first", "--progress", "disk0p3", 0};
 #else
         sw("[installtest] live system: installing onto disk0p3\n");
         const char* av[] = {"/bin/instant-install", "--yes", "disk0p3", 0};
@@ -50,7 +54,15 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     sw("[installtest] booted the installed system\n");
     report(exists("/bin/instant-install"), "/bin is the partition's (programs there)");
     report(exists("/lib/ld-instantos.so"), "/lib is the partition's");
-    report(exists("/lib/drivers"), "the driver modules are there");
+    report(exists("/System/Drivers"), "the driver modules are there (/System/Drivers)");
+    report(exists("/System/Assets/fonts/StackSansText-Regular.ttf") && exists("/System/Assets/icons/folder.svg"),
+           "the assets are in /System/Assets");
+    report(exists("/Apps/Terminal/app.json") && exists("/Apps/Terminal/terminal.app") && exists("/Apps/Files/files.app"),
+           "the app bundles are in /Apps");
+    report(exists("/Users"), "/Users exists");
+    if (exists("/Apps/Ladybird/stuff")) {
+        report(exists("/opt/ladybird/bin/ladybird"), "/opt/ladybird, Ladybird's old place, still reaches it (an alias)");
+    }
     report(exists("/test/logs"), "/test/logs exists");
     report(exists("/bin/mke2fs") && exists("/bin/e2fsck"), "mke2fs and e2fsck installed");
     report(exists("/bin/cat") && exists("/bin/tar") && exists("/bin/gzip"), "coreutils, tar and gzip installed");
@@ -88,5 +100,20 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     const char* av[] = {"/bin/graphics-compositor", 0};
     i64 pid = SC3(N_SPAWN, "/bin/graphics-compositor", av, ev);
     sw(pid > 0 ? "[installtest] INSTALLED_BOOT_OK\n" : "[installtest] FAIL: no compositor\n");
+    // The desktop apps from their bundles (and their old names), Ladybird
+    // last: the compositor logs each window ("title=...").
+    msleep(4000);
+    static const char* apps[] = {"/Apps/Terminal/terminal.app", "/Apps/Files/files.app", "/bin/cube",
+                                 "/Apps/Ladybird/ladybird.app"};
+    for (unsigned i = 0; i < sizeof(apps) / sizeof(apps[0]); i++) {
+        if (!exists(apps[i])) continue;
+        const char* aav[] = {apps[i], 0};
+        const char* aev[] = {"HOME=/", "PATH=/bin", 0};
+        i64 apid = SC3(N_SPAWN, apps[i], aav, aev);
+        sw(apid > 0 ? "[installtest] started " : "[installtest] FAIL: could not start ");
+        sw(apps[i]);
+        sw("\n");
+        msleep(1500);
+    }
     for (;;) msleep(1000);
 }

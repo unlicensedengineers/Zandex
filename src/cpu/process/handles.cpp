@@ -1,4 +1,5 @@
 #include <cpu/process/handles.hpp>
+#include <fs/file_locks.hpp>
 #include <memory/heap.hpp>
 #include <common/string.hpp>
 
@@ -363,7 +364,7 @@ bool HandleTable::decodeHandle(uint64_t handle, HandleType* type, int* slot) {
     uint64_t rawType = handle >> TypeShift;
     uint64_t rawSlot = handle & SlotMask;
     if (rawType == static_cast<uint64_t>(HandleType::None) ||
-        rawType > static_cast<uint64_t>(HandleType::Socket) ||
+        rawType > static_cast<uint64_t>(HandleType::Audio) ||   // the last type
         rawSlot >= MaxHandles) {
         return false;
     }
@@ -408,6 +409,9 @@ void HandleTable::clearEntry(int slot) {
 
 void HandleTable::releaseEntry(HandleEntry& entry) {
     if (entry.release && entry.object) {
+        if (entry.type == HandleType::File) {
+            FileLocks::handleClosed(this, reinterpret_cast<FileDescriptor*>(entry.object));
+        }
         entry.release(entry.object);
     }
 }

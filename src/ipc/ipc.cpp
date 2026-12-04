@@ -1,3 +1,4 @@
+#include <memory/mm_lock.hpp>
 #include <ipc/ipc.hpp>
 
 #include <common/string.hpp>
@@ -142,7 +143,10 @@ uint64_t SharedMemoryObject::mapInto(Process* process) {
     }
 
     uint64_t address = process->reserveMmapRegion(alignedSize);
-    VMM::MapRangeInto(process->getPageTable(), address, physBase, alignedSize / PAGE_SIZE, kSharedMapFlags);
+    {
+        MmLockGuard mm(process->mmLock());
+        VMM::MapRangeInto(process->getPageTable(), address, physBase, alignedSize / PAGE_SIZE, kSharedMapFlags);
+    }
 
     mappings[mappingCount].pid = process->getPID();
     mappings[mappingCount].address = address;
@@ -160,7 +164,10 @@ bool SharedMemoryObject::unmapFrom(Process* process) {
         return false;
     }
 
-    VMM::UnmapRangeFrom(process->getPageTable(), mappings[slot].address, alignedSize / PAGE_SIZE);
+    {
+        MmLockGuard mm(process->mmLock());
+        VMM::UnmapRangeFrom(process->getPageTable(), mappings[slot].address, alignedSize / PAGE_SIZE);
+    }
     mappings[slot] = mappings[mappingCount - 1];
     mappings[mappingCount - 1].pid = 0;
     mappings[mappingCount - 1].address = 0;
@@ -422,6 +429,42 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
             state |= WindowStateClosed;
             state &= ~WindowStateFocused;
             state &= ~WindowStateMinimized;
+            break;
+        case WindowControlAction::RequestFullscreen:
+            if ((state & WindowStateClosed) == 0) {
+                state |= WindowStateWantsFullscreen;
+            }
+            break;
+        case WindowControlAction::RequestWindowed:
+            state &= ~WindowStateWantsFullscreen;
+            break;
+        case WindowControlAction::Fullscreen:
+            if (state & WindowStateClosed) {
+                break;
+            }
+            if ((state & WindowStateFullscreen) == 0) {
+                fullscreenRestoreX = x;
+                fullscreenRestoreY = y;
+                fullscreenRestoreWidth = width;
+                fullscreenRestoreHeight = height;
+            }
+            state &= ~WindowStateMinimized;
+            state |= WindowStateFullscreen;
+            x = maxX;
+            y = maxY;
+            width = maxWidth > 1 ? maxWidth : 1;
+            height = maxHeight > 1 ? maxHeight : 1;
+            break;
+        case WindowControlAction::ExitFullscreen:
+            if (state & WindowStateFullscreen) {
+                state &= ~(WindowStateFullscreen | WindowStateWantsFullscreen);
+                x = fullscreenRestoreX;
+                y = fullscreenRestoreY;
+                width = fullscreenRestoreWidth > 1 ? fullscreenRestoreWidth : 1;
+                height = fullscreenRestoreHeight > 1 ? fullscreenRestoreHeight : 1;
+            }
+            break;
+        default:
             break;
     }
 }
@@ -938,6 +981,11 @@ bool IPCManager::controlWindow(uint64_t id, WindowControlAction action, int32_t 
     window->control(action, maxX, maxY, maxWidth, maxHeight);
     if (action == WindowControlAction::Close) {
         window->enqueueWindowEvent(WindowEventAction::CloseRequested);
+    } else if (action == WindowControlAction::Fullscreen || action == WindowControlAction::ExitFullscreen) {
+        window->enqueueWindowEvent(WindowEventAction::Resized);
+        if (action == WindowControlAction::Fullscreen) {
+            focusWindow(id);   // raised over the rest, with the keys
+        }
     } else if (action == WindowControlAction::Minimize || action == WindowControlAction::Restore || action == WindowControlAction::Maximize) {
         window->enqueueWindowEvent(WindowEventAction::Resized);
         if (action == WindowControlAction::Minimize && focusedWindowID == id) {
@@ -1006,6 +1054,13 @@ bool IPCManager::postEventToWindow(uint64_t windowId, const Event& event) {
 bool IPCManager::postKeyEventToFocusedWindow(const Event& event) {
     if (event.type != EventType::Key) {
         return false;
+    }
+    if (keyboardGrabPID != 0) {
+        Process* holder = Scheduler::get().getProcessByPID(keyboardGrabPID);
+        if (holder && holder->getState() != ProcessState::Terminated) {
+            return false;   // the compositor has the keys (it gets them as a service event)
+        }
+        keyboardGrabPID = 0;
     }
 
     return postEventToFocusedWindow(event);

@@ -102,7 +102,7 @@ meson setup $SETUP_MODE "$OBJ" "$SRC" --cross-file "$CROSS" \
   -Dshared-glapi=enabled -Dglvnd=disabled -Dllvm=disabled -Dintel-clc=system -Dintel-rt=disabled \
   -Dshader-cache=disabled -Dxmlconfig=disabled -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled \
   -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dbuild-tests=false \
-  -Dvideo-codecs= -Dgallium-va=disabled -Dgallium-vdpau=disabled -Dgallium-xa=disabled \
+  -Dvideo-codecs=h264dec,h265dec -Dgallium-va=disabled -Dgallium-vdpau=disabled -Dgallium-xa=disabled \
   -Dgallium-nine=false -Dgallium-opencl=disabled -Dgallium-rusticl=false -Dosmesa=false \
   -Dandroid-libbacktrace=disabled -Dvulkan-layers= -Dtools= -Dmicrosoft-clc=disabled -Dallow-kcmp=disabled
 ninja -C "$OBJ"

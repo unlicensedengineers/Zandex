@@ -1,0 +1,92 @@
+diff --git a/options/internal/generic/essential.cpp b/options/internal/generic/essential.cpp
+index bbf5d7a8..617b4238 100644
+--- a/options/internal/generic/essential.cpp
++++ b/options/internal/generic/essential.cpp
+@@ -19,9 +19,20 @@ namespace {
+ 	}
+ 
+ #if defined(__LP64__) && !defined(__riscv)
++	// From this size on the CPU's string instructions win: with ERMS (every Intel
++	// since Ivy Bridge, AMD since Zen 3) rep movsb/stosb move whole cache lines.
++	constexpr size_t rep_threshold = 256;
++
+ 	void *forward_copy(void *__restrict dest, const void *__restrict src, size_t n) {
+ 		auto curDest = reinterpret_cast<unsigned char *>(dest);
+ 		auto curSrc = reinterpret_cast<const unsigned char *>(src);
++#if defined(__x86_64__)
++		if(n >= rep_threshold) {
++			// Forward, so also right for an overlap with dest below src (memmove).
++			asm volatile("rep movsb" : "+D"(curDest), "+S"(curSrc), "+c"(n) : : "memory");
++			return dest;
++		}
++#endif
+ 
+ 		while(n >= 8 * 8) {
+ 			auto w1 = alias_load<uint64_t>(curSrc);
+@@ -108,6 +119,13 @@ void *memset(void *dest, int val, size_t n) {
+ 	auto curDest = reinterpret_cast<unsigned char *>(dest);
+ 	unsigned char byte = val;
+ 
++#if defined(__x86_64__)
++	if(n >= rep_threshold) {
++		asm volatile("rep stosb" : "+D"(curDest), "+c"(n) : "a"(byte) : "memory");
++		return dest;
++	}
++#endif
++
+ 	// Get rid of misalignment.
+ 	while(n && (uintptr_t(curDest) & 7)) {
+ 		*curDest++ = byte;
+@@ -197,19 +215,43 @@ void *memmove(void *dest, const void *src, size_t size) {
+ 	if(udest < usrc || usrc + size <= udest) {
+ 		return forward_copy(dest, src, size);
+ 	} else if(udest > usrc) {
+-		char *dest_bytes = (char *)dest;
+-		char *src_bytes = (char *)src;
+-
+-		for(size_t i = 0; i < size; i++)
+-			dest_bytes[size - i - 1] = src_bytes[size - i - 1];
++		// Backwards, a word at a time from the end: each word is read before
++		// anything at or below it is written.
++		auto dest_end = reinterpret_cast<unsigned char *>(dest) + size;
++		auto src_end = reinterpret_cast<const unsigned char *>(src) + size;
++		while(size >= 8) {
++			uint64_t w;
++			__builtin_memcpy(&w, src_end - 8, 8);
++			__builtin_memcpy(dest_end - 8, &w, 8);
++			src_end -= 8;
++			dest_end -= 8;
++			size -= 8;
++		}
++		while(size--)
++			*--dest_end = *--src_end;
+ 	}
+ 
+ 	return dest;
+ }
+ 
+ size_t strlen(const char *s) {
+-	size_t len = 0;
+-	for(size_t i = 0; s[i]; i++)
+-		len++;
+-	return len;
++	const char *p = s;
++	// Up to a word boundary, then a word at a time (an aligned word never
++	// crosses into the next page, so reading past the end is harmless).
++	while(reinterpret_cast<uintptr_t>(p) & 7) {
++		if(!*p)
++			return p - s;
++		p++;
++	}
++	const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
++	while(true) {
++		uint64_t w;
++		__builtin_memcpy(&w, p, 8);
++		if((w - ones) & ~w & highs)
++			break;
++		p += 8;
++	}
++	while(*p)
++		p++;
++	return p - s;
+ }

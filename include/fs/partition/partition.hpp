@@ -34,6 +34,25 @@ private:
     uint64_t lengthByte;
 };
 
+// A device that only reads: what another system's partition is mounted on
+// (fs/partition/other_mounts.hpp). The VFS and the drivers refuse writes to
+// a read-only mount already; this is the last of the three locks, so a
+// write that slipped past both still never reaches the disk. flush() sends
+// no command either.
+class ReadOnlyBlockDevice : public BlockDevice {
+public:
+    explicit ReadOnlyBlockDevice(BlockDevice* base) : base(base) {}
+    bool read(uint64_t offset, void* buffer, uint64_t size) override {
+        return base && base->read(offset, buffer, size);
+    }
+    bool write(uint64_t, const void*, uint64_t) override { return false; }
+    uint64_t getSize() override { return base ? base->getSize() : 0; }
+    bool flush() override { return true; }
+
+private:
+    BlockDevice* base;
+};
+
 // Parse the MBR at sector 0 of `device` and locate the first usable FAT
 // partition. On success returns true and fills *startByte / *lengthByte with
 // the partition's byte offset and length. Returns false if there is no valid

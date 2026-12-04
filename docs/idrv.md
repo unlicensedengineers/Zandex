@@ -1,7 +1,7 @@
 # Loadable drivers (.idrv)
 
 InstantOS drivers can live outside the kernel image as `.idrv` modules. The
-kernel loads them at boot from `/lib/drivers` (the initrd), for the PCI devices
+kernel loads them at boot from `/System/Drivers` (the initrd's, or an installed system's own), for the PCI devices
 they say they handle. A module talks to the kernel only through a versioned
 table of functions, so the kernel can change its own classes without breaking
 modules. Every PCI network driver is a module: `virtio-net`, `e1000` (Intel
@@ -23,7 +23,7 @@ runs no constructors: keep globals plain (constant-initialized or zero).
 | `modules/<name>/` | A driver's sources. |
 | `tools/mkidrv` | Host tool: PE32+ DLL to `.idrv`; `mkidrv --info x.idrv` prints a module. |
 | `src/drivers/modules/module_loader.cpp` | Checks, places, relocates and starts modules; implements the API. |
-| `CMakeLists.txt` `add_idrv_module(name sources...)` | Builds `build/drivers/<name>.idrv` and puts it in the initrd as `lib/drivers/<name>.idrv`. `idrv_modules` builds them all. |
+| `CMakeLists.txt` `add_idrv_module(name sources...)` | Builds `build/drivers/<name>.idrv` and puts it in the initrd as `System/Drivers/<name>.idrv`. `idrv_modules` builds them all. |
 
 ## Building a module
 
@@ -66,8 +66,8 @@ everything after the header. `textRva`/`textSize` mark the code.
 
 ## Loading
 
-`ModuleLoader::loadBootModules("/lib/drivers")` runs in `main.cpp` once `/lib`
-is mounted, before the userland services start (and so before anything asks
+`ModuleLoader::loadBootModules("/System/Drivers")` runs in `main.cpp` once
+`/lib` and `/System` are mounted, before the userland services start (and so before anything asks
 for a NIC). For each `*.idrv` file it:
 
 1. checks the magic, format and API versions, the sizes and the CRC;
@@ -83,8 +83,8 @@ for a NIC). For each `*.idrv` file it:
 A module that has run is never freed (it may have left callbacks with the
 kernel); unloading needs `exit` and the kernel undoing what it registered.
 
-The boot scan reads the root disk's `/drivers` first, then the initrd's
-`/lib/drivers`. Only one module of a name is loaded (`IDRV_EEXIST` for the
+The boot scan reads the root disk's `/drivers` first, then `/System/Drivers`
+(`/lib/drivers` is its old name, an alias for now: plans/layout.md). Only one module of a name is loaded (`IDRV_EEXIST` for the
 next), so a module dropped into `/drivers` replaces the built-in one: a driver
 update without a new initrd. On the PC that is `F:\drivers` from Windows (the
 FAT32 driver reads long names, and the extension may be in any case). A PCI
@@ -137,5 +137,34 @@ built against another version. Version 1 has:
   (the kernel's CSPRNG, for a made-up MAC address). A module checks for later
   members with `IDRV_API_HAS(api, member)`, since `size` says how much of the
   table the running kernel has.
+- added with audio (audio plan step 2), at the end: `audioRegister(ops, context)`
+  adds an audio output device (`IdrvAudioOps`: `name`, `open(config, &ring)`,
+  `start`, `stop`, `close`, `position`, `periodsDone`; every op but the reserved
+  fields is required, else `IDRV_EINVAL`; up to 4 devices, else `IDRV_ENOMEM`)
+  and logs `[audio] device <name> registered`. The kernel writes the PCM into the
+  ring `open` returns and reads the hardware's position. The driver registers its
+  interrupt with the same context, and `handle` returns `IDRV_IRQ_AUDIO_PERIOD`
+  once a period is done: the kernel then wakes whoever waits on that context
+  (`Scheduler::wakeChannel(context)`), the writer of the root-only `AudioTest`
+  syscall (181) for now. `modules/hda` is the first such driver.
+- audio step 4 grows `IdrvAudioOps` itself, at its end: its first reserved
+  field is now `size` (the driver's `sizeof(IdrvAudioOps)`; 0 means the step-2
+  table) and the kernel checks `IDRV_AUDIO_HAS(ops, member)` before calling
+  `volumeRange(range, &step, &muted)` (an `IdrvAudioVolumeRange`: steps, their
+  size in 1/100 dB, the 0 dB step, a mute), `setVolume(step, mute)` (kept across
+  opens) and `jacks()` (`IDRV_AUDIO_JACK_HEADPHONE`/`_LINE_OUT` bits). A jack
+  change is reported by `handle` returning `IDRV_IRQ_AUDIO_JACK`, which counts
+  it and wakes the same waiters. Userland reaches all of it through the `Audio`
+  syscall (182).
+- audio step 6 adds `describe(text, size)` (a name for people: "Speakers
+  (Realtek ALC221)") and `preferredFormat(config)` (the rate and channels the
+  device plays natively; streams open with it unless asked otherwise). The
+  registry (`include/drivers/audio/audio.hpp`) holds up to 8 devices, each in a
+  slot of its own: `Audio::unregisterDevice(context)` marks a slot gone (an
+  unplugged USB device; its stream's calls then fail with `-ENODEV`) and a
+  device that registers again with the same context gets its slot back
+  (`[audio] device N (name: label) registered` / `is gone` / `is back`). The
+  USB Audio Class 1 driver is built into the kernel (`src/drivers/usb/xhci.cpp`,
+  isochronous OUT) and registers through the same ops.
 
 Callbacks run under the big kernel lock, with interrupts off, as kernel drivers do.

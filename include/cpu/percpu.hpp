@@ -40,6 +40,16 @@ struct PerCPUData {
     // rflags (rsp is userRSP).
     uint64_t iretRip = 0;                       // 112
     uint64_t iretRflags = 0;                    // 120
+    // Something was queued while this CPU held the big kernel lock: when it
+    // lets go, an idle CPU is woken for what is still queued then
+    // (Scheduler::flushKicks). Often nothing is: a waker that blocks right
+    // after (IPC) switches to what it woke itself.
+    uint32_t kickPending = 0;                   // 128
+    // CPU time (cpu/stats.hpp): the TSC when this CPU last charged its time,
+    // and the cycles it spent on processes and idle since boot.
+    uint64_t statTsc = 0;
+    uint64_t statBusyCycles = 0;
+    uint64_t statIdleCycles = 0;
 };
 
 static_assert(__builtin_offsetof(PerCPUData, kernelStack) == 0, "syscallEntry reads gs:[0]");

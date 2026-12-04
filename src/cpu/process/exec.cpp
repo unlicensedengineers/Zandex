@@ -1,3 +1,4 @@
+#include <time/time_page.hpp>
 #include <cpu/process/exec.hpp>
 #include <common/elf.hpp>
 #include <memory/pmm.hpp>
@@ -49,7 +50,9 @@ void assignUserProcessPriority(Process* proc, const char* path) {
         return;
     }
 
-    if (strcmp(path, "/bin/graphics-compositor") == 0) {
+    // The desktop and the sound: never waiting behind a compiler. Their
+    // threads inherit it (sys_thread_create).
+    if (strcmp(path, "/bin/graphics-compositor") == 0 || strcmp(path, "/bin/audio-manager") == 0) {
         proc->setPriority(ProcessPriority::High);
     }
 }
@@ -421,7 +424,7 @@ bool setupInitialStack(Process* proc, const char* execPath, const InitialStackIn
     // reserve (Process ctor); copyIntoProcess needs those pages present.
     const uint64_t lowest = alignDown(stack - needed - kMinStackLeft, PAGE_SIZE);
     for (uint64_t va = lowest; va < proc->getUserStackBase(); va += PAGE_SIZE) {
-        if (!proc->handleDemandFault(va)) {
+        if (!proc->handleDemandFault(va, true)) {
             Console::get().drawText("[PROC] exec refused: no stack for argv + envp\n");
             return false;
         }
@@ -476,6 +479,7 @@ bool setupInitialStack(Process* proc, const char* execPath, const InitialStackIn
         { Elf::AuxGid, proc->getGID() },
         { Elf::AuxEgid, proc->getGID() },
         { Elf::AuxExecFn, execFnAddress },
+        { TimePage::kAuxTimePage, TimePage::mapInto(pageTable) ? TimePage::kUserAddress : 0 },
         { Elf::AuxNull, 0 },
     };
 

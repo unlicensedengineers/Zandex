@@ -96,6 +96,13 @@ public:
     VNode* getRoot() override;
     void releaseNode(VNode* node) override;   // lookups hand out a fresh VNode + FAT32Node
     bool isBlockBacked() const override { return true; }
+
+    // A FAT32 boot sector with sane geometry at offset 0 of `device` (the
+    // other partitions are probed with this before anything mounts them).
+    static bool probe(BlockDevice* device);
+    // The volume label: the root directory's volume-ID entry, as Windows
+    // keeps it, else the boot sector's; "" for none ("NO NAME").
+    void copyLabel(char* out, size_t size);
     
     static int nodeOpen(VNode* node, int flags);
     static int nodeClose(VNode* node);
@@ -151,6 +158,8 @@ private:
     FatCacheSlot fatCache[kFatCacheSlots]{};
     uint32_t fatCacheClock = 0;
     uint32_t nextFreeHint = 2;
+    bool freeCountForgotten = false;
+    void forgetFreeCount();
 
     uint8_t* fatSectorFor(uint32_t sector);
     uint32_t clusterCount() const;
@@ -166,6 +175,7 @@ private:
     bool findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* entry, uint32_t* entryCluster, uint32_t* entryOffset);
     bool createEntry(uint32_t dirCluster, const char* name, uint8_t attr, uint32_t cluster, FAT32DirEntry* entry);
     bool deleteEntry(uint32_t dirCluster, const char* name);
+    bool shortNameTaken(uint32_t dirCluster, const char* shortName);
     void shortNameFromLong(const char* longName, char* shortName);
     uint8_t lfnChecksum(const char* shortName);
 };

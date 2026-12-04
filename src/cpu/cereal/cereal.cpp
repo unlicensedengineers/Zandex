@@ -104,6 +104,16 @@ void Cereal::write(const char* str) {
     unlock(flags);
 }
 
+void Cereal::write(const char* data, size_t count) {
+    if (!data) return;
+    uint64_t flags = lock();
+    for (size_t i = 0; i < count; ++i) {
+        record(data[i]);
+        if (initialized) putRaw(data[i]);
+    }
+    unlock(flags);
+}
+
 size_t Cereal::copyLog(char* out, size_t capacity) {
     uint64_t flags = lock();
     const uint64_t held = logWritten < kLogSize ? logWritten : kLogSize;

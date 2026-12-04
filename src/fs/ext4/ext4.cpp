@@ -140,35 +140,73 @@ namespace { constexpr uint64_t kCacheInvalid = ~0ull; }
 
 void Ext4FS::allocBlockCache() {
     if (cacheData || blockSize == 0) return;
-    // ~2 MiB working set (direct-mapped). Enough for bitmaps, group descs, inode
-    // tables and large directory scans to stay resident during a build.
-    uint32_t slots = (2u * 1024u * 1024u) / blockSize;
-    if (slots < 64) slots = 64;
-    cacheData = static_cast<uint8_t*>(kmalloc(static_cast<uint64_t>(slots) * blockSize));
+    // Up to 64 MiB of metadata (directories, inode tables, extent and bitmap
+    // blocks), set associative: a lookup that finds what it needs in memory
+    // costs microseconds, one that goes to a hard disk a seek. The 2 MiB
+    // direct-mapped cache this replaces had blocks evict each other, so every
+    // open read the disk again (2 ms each under KVM, a seek each on the PC).
+    uint32_t slots = (64u * 1024u * 1024u) / blockSize;
+    slots -= slots % kCacheWays;
+    if (slots < 8 * kCacheWays) slots = 8 * kCacheWays;
+    cacheData = static_cast<uint8_t**>(kmalloc(static_cast<uint64_t>(slots) * sizeof(uint8_t*)));
     cacheTag = static_cast<uint64_t*>(kmalloc(static_cast<uint64_t>(slots) * sizeof(uint64_t)));
-    if (!cacheData || !cacheTag) { freeBlockCache(); return; }   // run uncached
-    for (uint32_t i = 0; i < slots; ++i) cacheTag[i] = kCacheInvalid;
+    cacheUsed = static_cast<uint32_t*>(kmalloc(static_cast<uint64_t>(slots) * sizeof(uint32_t)));
+    if (!cacheData || !cacheTag || !cacheUsed) { freeBlockCache(); return; }   // run uncached
+    for (uint32_t i = 0; i < slots; ++i) {
+        cacheData[i] = nullptr;
+        cacheTag[i] = kCacheInvalid;
+        cacheUsed[i] = 0;
+    }
     cacheSlots = slots;
 }
 
 void Ext4FS::freeBlockCache() {
-    if (cacheData) kfree(cacheData);
+    if (cacheData) {
+        for (uint32_t i = 0; i < cacheSlots; ++i) {
+            if (cacheData[i]) kfree(cacheData[i]);
+        }
+        kfree(cacheData);
+    }
     if (cacheTag) kfree(cacheTag);
-    cacheData = nullptr; cacheTag = nullptr; cacheSlots = 0;
+    if (cacheUsed) kfree(cacheUsed);
+    cacheData = nullptr; cacheTag = nullptr; cacheUsed = nullptr; cacheSlots = 0;
+}
+
+uint8_t* Ext4FS::cachedBlock(uint64_t block) {
+    if (!cacheSlots) return nullptr;
+    const uint32_t set = static_cast<uint32_t>((block * 0x9E3779B97F4A7C15ULL >> 32) % (cacheSlots / kCacheWays));
+    for (uint32_t i = set * kCacheWays; i < (set + 1) * kCacheWays; ++i) {
+        if (cacheTag[i] == block) {
+            cacheUsed[i] = ++cacheClock;
+            return cacheData[i];
+        }
+    }
+    return nullptr;
 }
 
 // Return a pointer to `block`'s cached data, loading it from the device on miss.
 // nullptr if caching is disabled or the device read failed.
 uint8_t* Ext4FS::cacheSlotFor(uint64_t block) {
     if (!cacheSlots || !device) return nullptr;
-    const uint32_t idx = static_cast<uint32_t>(block % cacheSlots);
-    uint8_t* data = cacheData + static_cast<uint64_t>(idx) * blockSize;
-    if (cacheTag[idx] == block) return data;                 // hit
+    if (uint8_t* hit = cachedBlock(block)) return hit;
+    // The way used longest ago (an empty one first).
+    const uint32_t set = static_cast<uint32_t>((block * 0x9E3779B97F4A7C15ULL >> 32) % (cacheSlots / kCacheWays));
+    uint32_t victim = set * kCacheWays;
+    for (uint32_t i = set * kCacheWays; i < (set + 1) * kCacheWays; ++i) {
+        if (cacheTag[i] == kCacheInvalid) { victim = i; break; }
+        if (cacheUsed[i] < cacheUsed[victim]) victim = i;
+    }
+    if (!cacheData[victim]) {
+        cacheData[victim] = static_cast<uint8_t*>(kmalloc(blockSize));
+        if (!cacheData[victim]) return nullptr;
+    }
+    uint8_t* data = cacheData[victim];
     if (!device->read(block * static_cast<uint64_t>(blockSize), data, blockSize)) {
-        cacheTag[idx] = kCacheInvalid;
+        cacheTag[victim] = kCacheInvalid;
         return nullptr;
     }
-    cacheTag[idx] = block;                                    // evict + fill
+    cacheTag[victim] = block;                                 // evict + fill
+    cacheUsed[victim] = ++cacheClock;
     return data;
 }
 
@@ -546,7 +584,12 @@ int Ext4FS::mount(const char* path) {
     // metadata_csum volumes are writable (we maintain crc32c on every metadata
     // structure). Legacy uninit_bg (crc16 group-descriptor checksums) without
     // metadata_csum is not supported for writing, so it stays read-only.
-    writable = hasMetadataCsum || !hasGdtCsum;
+    writable = (hasMetadataCsum || !hasGdtCsum) && !readOnly;
+    // A read-only mount does not replay the journal (that writes): what the
+    // journal holds beyond the last checkpoint is not seen, so the files may
+    // be older than the other system left them, but never inconsistent with
+    // what is on the disk.
+    needsRecovery_ = (sb.s_feature_incompat & kIncompatRecover) != 0;
     // Seed for all metadata_csum checksums. (The optional csum_seed incompat
     // feature, which stores an explicit seed, is outside kIncompatSupported and
     // is rejected below, so deriving from the UUID here is always correct.)
@@ -598,7 +641,9 @@ int Ext4FS::mount(const char* path) {
         runBuf = static_cast<uint8_t*>(kmalloc(kRunBytes));   // null: writes go one block at a time
     }
     mounted = true;
-    if (g_mountedCount < kMaxMounted) {
+    // StorageSync and reboot commit the volumes listed here; a read-only one
+    // has nothing to commit.
+    if (!readOnly && g_mountedCount < kMaxMounted) {
         g_mounted[g_mountedCount++] = this;
     }
     return 0;
@@ -660,15 +705,18 @@ int64_t Ext4FS::nodeRead(VNode* node, void* buffer, uint64_t size, uint64_t offs
         if (toRead > size - done) {
             toRead = size - done;
         }
-        if (phys != 0 && toRead == bs && size - done >= 2 * bs) {
+        const bool held = fs->jActive && fs->jTxnFind(phys) != nullptr;
+        if (phys != 0 && !held && toRead == bs && size - done >= 2 * bs) {
             // Whole blocks at consecutive addresses are read in one go,
-            // straight from the device: file data is never held in the
-            // transaction, and the block cache is write-through, so the disk
-            // is current. Keeping bulk data out of the cache also leaves it to
-            // the metadata it is for.
+            // straight from the device: the block cache is write-through, so
+            // the disk is current, except for blocks the running transaction
+            // holds (part-block writes, nodeWrite), which end the run and are
+            // read from it. Keeping bulk data out of the cache also leaves it
+            // to the metadata it is for.
             uint64_t run = 1;
             while (run < kMaxRunBlocks && size - done >= (run + 1) * bs &&
-                   fs->resolveBlock(n, logical + run) == phys + run) {
+                   fs->resolveBlock(n, logical + run) == phys + run &&
+                   !(fs->jActive && fs->jTxnFind(phys + run))) {
                 ++run;
             }
             if (run > 1) {
@@ -947,7 +995,9 @@ uint32_t nowTime() {
 }
 
 bool Ext4FS::devWriteBytes(uint64_t byteOffset, const void* buffer, uint64_t size) {
-    if (!device) return false;
+    // Every write of the driver ends here: a read-only mount (another
+    // system's partition) never reaches the disk, whatever asked for it.
+    if (!device || readOnly) return false;
     if (!device->write(byteOffset, buffer, size)) return false;
     // Write-through: refresh any cached blocks covering this range so the cache
     // never serves stale data.
@@ -960,9 +1010,8 @@ bool Ext4FS::devWriteBytes(uint64_t byteOffset, const void* buffer, uint64_t siz
             const uint32_t boff = static_cast<uint32_t>(pos % blockSize);
             uint32_t chunk = blockSize - boff;
             if (chunk > size - done) chunk = static_cast<uint32_t>(size - done);
-            const uint32_t idx = static_cast<uint32_t>(block % cacheSlots);
-            if (cacheTag[idx] == block) {
-                memcpy(cacheData + static_cast<uint64_t>(idx) * blockSize + boff, src + done, chunk);
+            if (uint8_t* cached = cachedBlock(block)) {
+                memcpy(cached + boff, src + done, chunk);
             }
             done += chunk;
         }
@@ -1914,7 +1963,14 @@ int64_t Ext4FS::nodeWrite(VNode* node, const void* buffer, uint64_t size, uint64
         }
         uint64_t toWrite = bs - inBlock;
         if (toWrite > size - done) toWrite = size - done;
-        if (toWrite == bs) {
+        uint8_t* inTxn = (toWrite == bs && fs->jActive) ? fs->jTxnFind(phys) : nullptr;
+        if (inTxn) {
+            // A block the transaction holds (an earlier part-block write): the
+            // new data goes there too, or the checkpoint would write the older
+            // copy over it.
+            if (!flushRun()) { failed = true; break; }
+            memcpy(inTxn, src + done, bs);
+        } else if (toWrite == bs) {
             if (runBlocks != 0 && phys == runPhys + runBlocks && runBlocks < kMaxRunBlocks) {
                 ++runBlocks;
             } else {
@@ -1926,7 +1982,17 @@ int64_t Ext4FS::nodeWrite(VNode* node, const void* buffer, uint64_t size, uint64
         } else {
             if (!flushRun()) { failed = true; break; }
             bool ok;
-            if (fresh) {
+            // Part of a block: into the running transaction, which commits it
+            // with the metadata (about once a second, in a few runs). Direct,
+            // a small write was a read and a write of its sector each time,
+            // seeks on a hard disk: SQLite's write-ahead log (a 24-byte frame
+            // header, then a page across two blocks) cost Ladybird's
+            // RequestServer most of its time on the PC.
+            uint8_t* journaled = fs->jActive ? fs->jTxnBlock(phys, !fresh) : nullptr;
+            if (journaled) {
+                memcpy(journaled + inBlock, src + done, toWrite);
+                ok = true;
+            } else if (fresh) {
                 // The rest of a new block must read as zeros, whatever the
                 // disk held there before.
                 if (!partial) partial = static_cast<uint8_t*>(kmalloc(bs));
@@ -2029,6 +2095,9 @@ int Ext4FS::nodeFsync(VNode* node) {
     // File data is already on the device; commit the running transaction's
     // metadata, then push the device's write cache to stable storage.
     const int committed = fs->sync(false);
+    if (fs->readOnly) {
+        return 0;   // nothing written, so nothing to flush
+    }
     return (fs->device->flush() && committed == 0) ? 0 : -1;
 }
 
@@ -2079,7 +2148,12 @@ int Ext4FS::nodeTruncate(VNode* node, uint64_t newSize) {
         // later extension (truncate up, a write past the end) would show them.
         const uint32_t tail = static_cast<uint32_t>(newSize % fs->blockSize);
         const uint64_t last = tail ? fs->resolveBlock(n, newSize / fs->blockSize) : 0;
-        if (last) {
+        uint8_t* held = last && fs->jActive ? fs->jTxnFind(last) : nullptr;
+        if (held) {
+            // The transaction holds that block (a part-block write): zero its
+            // copy, which the checkpoint writes over the disk's.
+            memset(held + tail, 0, fs->blockSize - tail);
+        } else if (last) {
             uint8_t* z = static_cast<uint8_t*>(kmalloc(fs->blockSize - tail));
             if (z) {
                 memset(z, 0, fs->blockSize - tail);

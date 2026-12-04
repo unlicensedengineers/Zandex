@@ -41,7 +41,7 @@ ENTRIES=(
   lib/mlibc/ld-instantos.so:"$BUILD_DIR/mlibc-root/lib/ld-instantos.so"
   lib/mlibc/libc.so:"$BUILD_DIR/mlibc-root/lib/libc.so"
 )
-[ -f "$TTF" ] && ENTRIES+=("bin/JetBrainsMono-Regular.ttf:$TTF")
+[ -f "$TTF" ] && ENTRIES+=("System/Assets/fonts/JetBrainsMono-Regular.ttf:$TTF")
 
 "$BUILD_DIR/mkInitrd_build/mkInitrd" "$INITRD" "${ENTRIES[@]}"
 

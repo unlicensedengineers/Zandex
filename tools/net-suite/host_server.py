@@ -37,10 +37,15 @@ against, so a body can be verified byte by byte without a copy on either side.
                UDP to most ports   ICMP port unreachable
                TCP SYN             ICMP host unreachable; to port 7792 a RST,
                                    after noting the SYN's MSS and window scale
+               TCP 7793            sends ZW_BYTES of pattern(i) as Linux
+                                   would, probing a zero window, and loses
+                                   the guest's first window updates
+                                   (PersistSender)
                UDP 7777            pings the guest, probes guest port 9 by UDP
                                    and TCP
                UDP 7778            replies "echo=E unreach=U rst=R syn_mss=M
-                                   syn_ws=W dropped=D"
+                                   syn_ws=W dropped=D zw_probes=P zw_lost=L
+                                   zw_resumed=0|1"
                UDP 7779            "impair loss=P dup=P reorder=P delay=MS" (per
                                    cent, ms one way) or "impair off"; "ok"
                UDP 53              DNS for DNS_ZONE
@@ -281,7 +286,8 @@ def udp_echo(port):
 
 FAKE_IP = bytes([10, 0, 2, 77])
 FAKE_MAC = bytes([0x52, 0x54, 0x00, 0x12, 0x34, 0x77])
-PROBE_PORT, STATUS_PORT, IMPAIR_PORT, SYN_PORT = 7777, 7778, 7779, 7792
+PROBE_PORT, STATUS_PORT, IMPAIR_PORT, SYN_PORT, ZW_PORT = 7777, 7778, 7779, 7792, 7793
+ZW_BYTES = 600000
 PROBE_TCP_SPORT, PROBE_UDP_SPORT, GUEST_CLOSED_PORT = 7790, 7791, 9
 
 
@@ -300,10 +306,92 @@ def ipv4(src, dst, proto, payload):
     return hdr + payload
 
 
-def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags):
-    hdr = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, flags, 8192, 0, 0)
-    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(hdr))
-    return hdr[:16] + struct.pack("!H", csum(pseudo + hdr)) + hdr[18:]
+def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, window=8192, options=b"", data=b""):
+    hdr = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, (5 + len(options) // 4) << 4, flags, window, 0, 0)
+    hdr += options
+    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(hdr) + len(data))
+    return hdr[:16] + struct.pack("!H", csum(pseudo + hdr + data)) + hdr[18:] + data
+
+
+class PersistSender:
+    """The fake host's TCP port ZW_PORT: sends ZW_BYTES of pattern() as Linux
+    does to a receiver whose window closes, and loses the guest's window
+    updates the first time. Linux probes a zero window with an empty segment
+    at SND.UNA - 1 (tcp_xmit_probe_skb), every RTO, doubling; only an ACK in
+    reply to such a probe opens the window again here, as when the receiver's
+    update was lost on the way. A receiver that ignores probes stalls for good."""
+
+    PROBE_FIRST, PROBE_MAX = 0.2, 1.6
+
+    def __init__(self, fake, mac, guest_ip, guest_port, seq):
+        self.fake, self.mac, self.ip, self.port = fake, mac, guest_ip, guest_port
+        self.iss = 0x10000000
+        self.una = self.nxt = self.iss + 1
+        self.end = self.iss + 1 + ZW_BYTES
+        self.rcv = (seq + 1) & 0xFFFFFFFF
+        self.wnd = 0
+        self.established = False
+        self.closed = False        # the guest's window has been zero
+        self.lossy = True          # the first zero-window episode loses the guest's updates
+        self.probed_at = None      # when the last probe went out
+        self.lock = threading.Lock()
+        self.send(self.iss, 0x12, options=struct.pack("!BBH", 2, 4, 1460))   # SYN-ACK, MSS, no scaling
+        threading.Thread(target=self.persist, daemon=True).start()
+
+    def send(self, seq, flags, data=b"", options=b""):
+        segment = tcp_segment(FAKE_IP, self.ip, ZW_PORT, self.port, seq & 0xFFFFFFFF, self.rcv, flags, 65535,
+                              options, data)
+        self.fake.send_ip(self.mac, self.ip, 6, segment)
+
+    def output(self):
+        while self.nxt < self.end and self.nxt < self.una + self.wnd:
+            n = min(1460, self.end - self.nxt, self.una + self.wnd - self.nxt)
+            self.send(self.nxt, 0x18, pattern(self.nxt - self.iss - 1, n))
+            self.nxt += n
+
+    def segment(self, l4):
+        flags = l4[13]
+        if flags & 0x04:
+            return
+        ack = struct.unpack("!I", l4[8:12])[0]
+        window = struct.unpack("!H", l4[14:16])[0]
+        with self.lock:
+            if flags & 0x01:              # the guest is done: end it here
+                self.una = self.end
+                self.send(self.nxt, 0x04)
+                return
+            if not self.established:
+                self.established = ack == self.iss + 1
+            # Unwrap the 32-bit ACK near SND.UNA.
+            ack = self.una + ((ack - self.una + 0x80000000) % 0x100000000 - 0x80000000)
+            if ack > self.una:
+                self.una = min(ack, self.nxt)
+            if window == 0 and self.una < self.end:
+                self.closed = True
+            elif self.closed and self.lossy:
+                answer = self.probed_at is not None and time.monotonic() - self.probed_at < 0.05
+                if not answer:
+                    self.fake.zw_lost += 1      # an update that "got lost"
+                    return
+                self.lossy = False
+                self.fake.zw_resumed = 1
+            self.wnd = window
+            self.output()
+
+    def persist(self):
+        interval = self.PROBE_FIRST
+        while True:
+            time.sleep(interval)
+            with self.lock:
+                if self.una >= self.end:
+                    return
+                if self.established and self.wnd == 0 and self.una == self.nxt:
+                    self.send(self.una - 1, 0x10)     # Linux's zero-window probe
+                    self.probed_at = time.monotonic()
+                    self.fake.zw_probes += 1
+                    interval = min(interval * 2, self.PROBE_MAX)
+                else:
+                    interval = self.PROBE_FIRST
 
 
 def dns_name(labels):
@@ -377,6 +465,8 @@ class FakeHost:
         self.link = link
         self.echo = self.unreach = self.rst = 0
         self.syn_mss = self.syn_ws = -1
+        self.zw = None
+        self.zw_probes = self.zw_lost = self.zw_resumed = 0
 
     def send(self, dst_mac, ethertype, payload):
         frame = dst_mac + FAKE_MAC + struct.pack("!H", ethertype) + payload
@@ -439,6 +529,12 @@ class FakeHost:
             if flags & 0x04:
                 if dport == PROBE_TCP_SPORT and sport == GUEST_CLOSED_PORT:
                     self.rst = 1
+            elif dport == ZW_PORT:
+                if flags & 0x02:
+                    self.zw_probes = self.zw_lost = self.zw_resumed = 0
+                    self.zw = PersistSender(self, src_mac, guest_ip, sport, seq)
+                elif self.zw and self.zw.port == sport:
+                    self.zw.segment(l4)
             elif flags & 0x02 and dport == SYN_PORT:
                 self.note_syn_options(l4)
                 rst = tcp_segment(FAKE_IP, guest_ip, dport, sport, 0, seq + 1, 0x14)
@@ -456,8 +552,9 @@ class FakeHost:
                 syn = tcp_segment(FAKE_IP, guest_ip, PROBE_TCP_SPORT, GUEST_CLOSED_PORT, 1000, 0, 0x02)
                 self.send_ip(src_mac, guest_ip, 6, syn)
             elif dport == STATUS_PORT:
-                status = b"echo=%d unreach=%d rst=%d syn_mss=%d syn_ws=%d dropped=%d" % (
-                    self.echo, self.unreach, self.rst, self.syn_mss, self.syn_ws, self.link.dropped)
+                status = b"echo=%d unreach=%d rst=%d syn_mss=%d syn_ws=%d dropped=%d zw_probes=%d zw_lost=%d zw_resumed=%d" % (
+                    self.echo, self.unreach, self.rst, self.syn_mss, self.syn_ws, self.link.dropped,
+                    self.zw_probes, self.zw_lost, self.zw_resumed)
                 self.udp(src_mac, guest_ip, STATUS_PORT, sport, status)
             elif dport == 53:
                 answer = dns_answer(data)

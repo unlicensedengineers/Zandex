@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 class VNode;
+struct MappedObject;
 
 // Mappings the kernel makes in the current process on its own behalf (not an
 // mmap the process asked for): a buffer surface's dma-buf in the compositor.
@@ -11,5 +12,9 @@ class VNode;
 // Maps the first `length` bytes (rounded up to pages) of a dma-buf, shared,
 // read+write, write-back. The address, or 0.
 uint64_t mapDmaBufIntoCurrent(VNode* dmaBuf, uint64_t length);
+// Maps `pages` physically contiguous frames from `firstPhys`, shared,
+// read+write, write-back, held by `object` (an audio device's ring). The
+// address, or 0.
+uint64_t mapFramesIntoCurrent(MappedObject* object, uint64_t firstPhys, uint64_t pages);
 // Takes such a mapping (or any range) out of the current process.
 void unmapRangeOfCurrent(uint64_t address, uint64_t length);

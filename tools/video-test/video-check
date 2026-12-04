@@ -1,0 +1,57 @@
+#!/bin/bash
+# video-check: the hardware video decode check (plans/video-decode.md). Each
+# clip of /lib/video-test is decoded twice by /bin/ffmpeg, once on the
+# CPU and once by the HD 530's video engine through Vulkan Video (Mesa's anv),
+# and every frame's MD5 must match. The GPU decode keeps its frames in Vulkan
+# images and downloads them (hwdownload), so a decoder that fell back to the
+# CPU fails instead of passing unnoticed. Both are converted to NV12 (exact).
+#
+#   video-check [CLIP...]     exit 0 when every clip matched
+#
+# Output goes to the terminal and /video-check.log (the disk's root, so it
+# can be read from Windows when / is the InstantOS partition).
+LOG=/video-check.log
+CLIPS=("$@")
+[ ${#CLIPS[@]} -eq 0 ] && CLIPS=(/lib/video-test/h264.mp4 /lib/video-test/h265.mp4)
+TMP=/tmp/video-check
+mkdir -p "$TMP"
+: > "$LOG" 2>/dev/null || LOG=/tmp/video-check.log
+say() { echo "$*"; echo "$*" >> "$LOG"; }
+
+say "video-check: $(date)"
+vk-probe > "$TMP/vk-probe.txt" 2>&1
+grep "video" "$TMP/vk-probe.txt" | while read -r line; do say "$line"; done
+
+fail=0
+for clip in "${CLIPS[@]}"; do
+  name=$(basename "$clip")
+  cpu_start=$(date +%s%N)
+  ffmpeg -hide_banner -loglevel error -i "$clip" -pix_fmt nv12 -f framemd5 "$TMP/$name.cpu" 2> "$TMP/$name.cpu.err"
+  cpu_rc=$?
+  cpu_ms=$(( ($(date +%s%N) - cpu_start) / 1000000 ))
+  gpu_start=$(date +%s%N)
+  ffmpeg -hide_banner -loglevel error -hwaccel vulkan -hwaccel_output_format vulkan -i "$clip" \
+    -vf hwdownload,format=nv12 -f framemd5 "$TMP/$name.gpu" 2> "$TMP/$name.gpu.err"
+  gpu_rc=$?
+  gpu_ms=$(( ($(date +%s%N) - gpu_start) / 1000000 ))
+  frames=$(grep -vc '^#' "$TMP/$name.cpu" 2>/dev/null)
+  if [ $cpu_rc -ne 0 ]; then
+    say "FAIL $name: the CPU decode failed (rc $cpu_rc): $(head -c 400 "$TMP/$name.cpu.err")"
+    fail=1
+  elif [ $gpu_rc -ne 0 ]; then
+    say "FAIL $name: the GPU decode failed (rc $gpu_rc): $(head -c 600 "$TMP/$name.gpu.err")"
+    fail=1
+  else
+    differ=$(diff <(grep -v '^#' "$TMP/$name.cpu" | awk -F, '{print $1, $NF}') \
+                  <(grep -v '^#' "$TMP/$name.gpu" | awk -F, '{print $1, $NF}') | grep -c '^>')
+    if [ "$differ" -eq 0 ]; then
+      say "ok   $name: $frames frames identical; CPU ${cpu_ms} ms, GPU ${gpu_ms} ms"
+    else
+      say "FAIL $name: $differ of $frames frames differ; CPU ${cpu_ms} ms, GPU ${gpu_ms} ms"
+      fail=1
+    fi
+  fi
+done
+say "kernel: $(dmesg | grep -E '\[(i915|drm)\].*video' | tail -5 | tr '\n' ' ')"
+[ $fail -eq 0 ] && say "video-check: all clips decoded identically on the GPU" || say "video-check: FAILED"
+exit $fail

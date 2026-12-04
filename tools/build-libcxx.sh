@@ -72,9 +72,61 @@ static void __libcpp_platform_wake_by_address(__cxx_atomic_contention_t const vo
 }
 """)
 PY
+# With __linux__ defined (LIBCXX_FULL's wrappers) these must still take InstantOS's
+# way: no linux/futex.h, no copy_file_range/sendfile.
+python3 - "$SRC/libcxx" <<'PY'
+import sys
+for path, count in ((sys.argv[1] + "/src/atomic.cpp", 2), (sys.argv[1] + "/src/filesystem/operations.cpp", 2)):
+    s = open(path).read()
+    if "!defined(__INSTANTOS__)" in s:
+        continue
+    for old in ("#ifdef __linux__", "#if defined(__linux__)", "#  if defined(__linux__)"):
+        new = old.replace("#ifdef __linux__", "#if defined(__linux__) && !defined(__INSTANTOS__)")
+        if old != "#ifdef __linux__":
+            new = old + " && !defined(__INSTANTOS__)"
+        s = s.replace(old + chr(10), new + chr(10))
+    open(path, "w").write(s)
+PY
 # (mlibc has no __cxa_thread_atexit_impl, which the compile-only check cannot see:
 # libc++abi runs the destructors of thread_local objects itself.)
 FLAGS="-nostdlibinc -isystem $MLIBC_ROOT/include -D_GNU_SOURCE -fPIC -fno-stack-protector"
+
+# LIBCXX_FULL=1 (the Ladybird port): localization, wide characters and filesystem,
+# shared as well as static, built with the port's compiler wrappers so that the
+# C++ programs and libraries of one system share one libc++.
+if [ "${LIBCXX_FULL:-0}" = 1 ]; then
+  OBJ="$WORK/build-full"
+  CCW="$ROOT/tools/ladybird-port"
+  ln -sf instantos-cc "$CCW/instantos-c++"
+  export INSTANTOS_BUILDING_LIBCXX=1
+  BUILTINS="$(ls /usr/lib/llvm-20/lib/clang/20/lib/linux/libclang_rt.builtins-x86_64.a)"
+  rm -rf "$OBJ"
+  NOGCC="-DLIBCXX_HAS_GCC_LIB=OFF -DLIBCXX_HAS_GCC_S_LIB=OFF -DLIBCXXABI_HAS_GCC_LIB=OFF -DLIBCXXABI_HAS_GCC_S_LIB=OFF -DLIBUNWIND_HAS_GCC_LIB=OFF -DLIBUNWIND_HAS_GCC_S_LIB=OFF -DLIBCXX_HAS_ATOMIC_LIB=OFF -DLIBCXXABI_HAS_ATOMIC_LIB=OFF"
+  cmake -G Ninja -S "$SRC/runtimes" -B "$OBJ" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Linux \
+    -DCMAKE_C_COMPILER="$CCW/instantos-cc" -DCMAKE_CXX_COMPILER="$CCW/instantos-c++" -DCMAKE_ASM_COMPILER="$CCW/instantos-cc" \
+    -DCMAKE_C_COMPILER_TARGET=x86_64-unknown-linux-musl -DCMAKE_CXX_COMPILER_TARGET=x86_64-unknown-linux-musl \
+    -DCMAKE_ASM_COMPILER_TARGET=x86_64-unknown-linux-musl \
+    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$MLIBC_ROOT" \
+    -DCMAKE_SHARED_LINKER_FLAGS="$BUILTINS" \
+    -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
+    -DLIBCXX_ENABLE_SHARED=ON -DLIBCXXABI_ENABLE_SHARED=ON -DLIBUNWIND_ENABLE_SHARED=ON \
+    -DLIBCXX_ENABLE_STATIC=ON -DLIBCXXABI_ENABLE_STATIC=ON -DLIBUNWIND_ENABLE_STATIC=ON \
+    -DLIBCXX_HERMETIC_STATIC_LIBRARY=ON -DLIBCXXABI_HERMETIC_STATIC_LIBRARY=ON \
+    -DLIBCXX_CXX_ABI=libcxxabi -DLIBCXXABI_USE_LLVM_UNWINDER=ON -DLIBCXXABI_ENABLE_STATIC_UNWINDER=OFF \
+    -DLIBCXX_HAS_PTHREAD_API=ON -DLIBCXXABI_HAS_PTHREAD_API=ON -DLIBUNWIND_ENABLE_THREADS=ON \
+    -DLIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL=OFF -DLIBCXX_EXTRA_SITE_DEFINES=_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE \
+    -DLIBCXX_ENABLE_LOCALIZATION=ON -DLIBCXX_ENABLE_WIDE_CHARACTERS=ON -DLIBCXX_ENABLE_FILESYSTEM=ON \
+    -DLIBCXX_ENABLE_RANDOM_DEVICE=ON -DLIBCXX_ENABLE_TIME_ZONE_DATABASE=OFF -DLIBCXX_ENABLE_MONOTONIC_CLOCK=ON \
+    -DLIBCXX_USE_COMPILER_RT=OFF -DLIBCXXABI_USE_COMPILER_RT=OFF -DLIBUNWIND_USE_COMPILER_RT=OFF $NOGCC \
+    -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF \
+    -DLIBUNWIND_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_DOCS=OFF -DLIBUNWIND_INCLUDE_DOCS=OFF
+  ninja -C "$OBJ"
+  ninja -C "$OBJ" install
+  printf 'libc++ %s (full) installed into %s\n' "$LLVM_VERSION" "$MLIBC_ROOT"
+  exit 0
+fi
+
 rm -rf "$OBJ"
 cmake -G Ninja -S "$SRC/runtimes" -B "$OBJ" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -111,5 +163,5 @@ clang++ --target=x86_64-unknown-elf -std=c++17 -O2 -fPIE -fno-stack-protector -n
   -c "$ROOT/tools/cxx-smoke/cxx_smoke.cpp" -o "$SMOKE/cxx_smoke.o"
 clang++ --target=x86_64-unknown-elf -pie -nostdlib -fuse-ld=lld -L"$MLIBC_ROOT/lib" \
   -Wl,--dynamic-linker,/lib/mlibc/ld-instantos.so -Wl,-rpath,/lib/mlibc "$MLIBC_ROOT/lib/crt1.o" \
-  "$SMOKE/cxx_smoke.o" -lc++ -lc++abi -lunwind -lc -o "$SMOKE/cxx-smoke"
+  "$SMOKE/cxx_smoke.o" -l:libc++.a -l:libc++abi.a -l:libunwind.a -lc -o "$SMOKE/cxx-smoke"
 printf 'cxx-smoke in %s (rerun cmake to bundle it)\n' "$SMOKE"

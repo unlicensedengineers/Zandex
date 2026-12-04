@@ -41,6 +41,7 @@ void GDT::initialize(uint64_t doubleFaultStackTop){
     tss.ist1 = doubleFaultStackTop
         ? doubleFaultStackTop
         : reinterpret_cast<uint64_t>(doubleFaultStack + sizeof(doubleFaultStack));
+    tss.ist2 = reinterpret_cast<uint64_t>(nmiStack + sizeof(nmiStack));
     
     uint64_t tssBase = (uint64_t)&tss;
     uint32_t tssLimit = sizeof(TSS) - 1;

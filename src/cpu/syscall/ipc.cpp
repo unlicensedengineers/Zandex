@@ -187,6 +187,35 @@ uint64_t Syscall::sys_shared_alloc(uint64_t size) {
     return handleValue;
 }
 
+// Puts a handle to the caller's shared memory into another process's table
+// and returns its value there (audio-manager gives each client its stream's
+// ring this way; the receiver learns the value from a reply). Giving is
+// always safe: the receiver only gets what the giver could map.
+uint64_t Syscall::sys_shared_grant(uint64_t handle, uint64_t pid) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) {
+        return syscall_error(SysErrInvalid);
+    }
+    auto* object = reinterpret_cast<SharedMemoryObject*>(
+        current->getHandleObject(handle, HandleType::SharedMemory, HandleRightMap)
+    );
+    if (!object) {
+        return syscall_error(SysErrBadFile);
+    }
+    Process* target = pid <= UINT32_MAX ? Scheduler::get().getProcessByPID(static_cast<uint32_t>(pid)) : nullptr;
+    if (!target || target->getState() == ProcessState::Terminated) {
+        return syscall_error(SysErrNoProcess);
+    }
+    object->retain();
+    const uint64_t granted = target->allocateHandle(HandleType::SharedMemory, kSharedHandleRights, object,
+                                                    retainSharedMemoryHandle, releaseSharedMemoryHandle);
+    if (granted == static_cast<uint64_t>(-1)) {
+        object->release();
+        return syscall_error(SysErrNoMemory);
+    }
+    return granted;
+}
+
 uint64_t Syscall::sys_shared_map(uint64_t handle) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) {
@@ -306,7 +335,7 @@ uint64_t Syscall::sys_surface_wait_idle(uint64_t surfaceHandle, uint64_t timeout
     if (!object) {
         return syscall_error(SysErrBadFile);
     }
-    const uint64_t deadline = time_get_uptime_ms() + timeoutMs;
+    const uint64_t deadline = time_deadline_after_ms(timeoutMs);
     object->retain();
     uint64_t result = 0;
     while (object->inUse()) {
@@ -614,8 +643,31 @@ uint64_t Syscall::sys_window_resize(uint64_t windowId, uint64_t width, uint64_t 
 uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_t maxXY, uint64_t maxWidth,
                                      uint64_t maxHeight) {
     Process* current = Scheduler::get().getCurrentProcess();
+    if (current && (action == static_cast<uint64_t>(WindowControlAction::RequestFullscreen) ||
+                    action == static_cast<uint64_t>(WindowControlAction::RequestWindowed))) {
+        // A program asks for (or leaves) fullscreen on a window of its own; the
+        // compositor sees the request in the window's state and carries it out.
+        // `windowId` is then the program's handle to its window (the compositor
+        // may name any window by its id).
+        auto* window = reinterpret_cast<WindowObject*>(
+            current->getHandleObject(windowId, HandleType::Window, HandleRightWrite));
+        if (!window && isCompositorProcess(current)) {
+            window = IPCManager::get().lookupWindow(windowId);
+        }
+        if (!window) {
+            return static_cast<uint64_t>(-1);
+        }
+        return IPCManager::get().controlWindow(window->getID(), static_cast<WindowControlAction>(action), 0, 0, 0, 0)
+            ? 0 : static_cast<uint64_t>(-1);
+    }
     if (!isCompositorProcess(current)) {
         return static_cast<uint64_t>(-1);
+    }
+    if (action == static_cast<uint64_t>(WindowControlAction::GrabKeyboard) ||
+        action == static_cast<uint64_t>(WindowControlAction::ReleaseKeyboard)) {
+        IPCManager::get().setKeyboardGrab(action == static_cast<uint64_t>(WindowControlAction::GrabKeyboard)
+                                              ? current->getGroupPID() : 0);
+        return 0;
     }
 
     int32_t x = static_cast<int32_t>(static_cast<uint32_t>(maxXY));
@@ -637,7 +689,8 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
 }
 
 // The compositor hands pointer input to the window under the pointer, in
-// that window's coordinates (the kernel only knows the screen position).
+// that window's coordinates (the kernel only knows the screen position),
+// keys it types on the user's behalf, and ThemeChanged to every window.
 uint64_t Syscall::sys_window_post_event(uint64_t windowId, uint64_t eventPtr) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!isCompositorProcess(current)) {
@@ -645,7 +698,8 @@ uint64_t Syscall::sys_window_post_event(uint64_t windowId, uint64_t eventPtr) {
     }
     Event event = {};
     if (!copyFromUser(&event, eventPtr, sizeof(event)) ||
-        (event.type != EventType::Pointer && event.type != EventType::Key)) {
+        (event.type != EventType::Pointer && event.type != EventType::Key &&
+         !(event.type == EventType::Window && event.window.action == WindowEventAction::ThemeChanged))) {
         return static_cast<uint64_t>(-1);
     }
     return IPCManager::get().postEventToWindow(windowId, event) ? 0 : static_cast<uint64_t>(-1);

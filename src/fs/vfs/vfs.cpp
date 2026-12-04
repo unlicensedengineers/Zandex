@@ -1,4 +1,5 @@
 #include <fs/vfs/vfs.hpp>
+#include <fs/file_locks.hpp>
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
 #include <fs/storage/storage_lock.hpp>
@@ -29,6 +30,14 @@ struct NodeRef {
 };
 constexpr int kErrCrossDevice = 18;  // EXDEV
 constexpr int kErrNoSys = 38;        // ENOSYS
+constexpr int kErrReadOnly = 30;     // EROFS
+
+// Every write path checks the file system it would change: a read-only mount
+// (another system's partition) must never see a write, whatever the driver
+// would do with it.
+bool onReadOnlyFs(VNode* node) {
+    return node && node->getFS() && node->getFS()->isReadOnly();
+}
 
 bool pathIsRoot(const char* path) {
     return path && path[0] == '/' && path[1] == '\0';
@@ -100,9 +109,13 @@ VNode::~VNode() {
 }
 
 FileSystem::FileSystem(const char* name) {
-    for (int i = 0; i < 64 && name[i]; i++) {
+    // NUL-terminated: a file system made with new (the other partitions'
+    // mounts) does not start out zeroed as the static ones do.
+    int i = 0;
+    for (; i < 63 && name[i]; i++) {
         this->name[i] = name[i];
     }
+    this->name[i] = '\0';
 }
 
 FileSystem::~FileSystem() {
@@ -135,6 +148,39 @@ FileDescriptor::~FileDescriptor() {
 }
 
 namespace {
+// Adds to a listing of directory `dir` the next component of every mount
+// point below it that the listing does not have yet (as directories).
+void addMountNames(VFS* vfs, const char* dir, DirEntry* entries, uint64_t count, uint64_t* used) {
+    const uint64_t dirLen = pathLength(dir);
+    vfs->forEachMount([&](const char* path, const char*) {
+        uint64_t start = 0;
+        if (dirLen == 1) {
+            start = 1;   // "/"
+        } else {
+            for (uint64_t i = 0; i < dirLen; ++i) {
+                if (path[i] != dir[i]) return;
+            }
+            if (path[dirLen] != '/') return;
+            start = dirLen + 1;
+        }
+        const char* name = path + start;
+        int length = 0;
+        while (name[length] && name[length] != '/') length++;
+        if (length <= 0 || length > 255) return;
+        for (uint64_t i = 0; i < *used; ++i) {
+            int j = 0;
+            while (j < length && entries[i].name[j] == name[j]) j++;
+            if (j == length && entries[i].name[j] == '\0') return;   // listed already
+        }
+        if (*used >= count) return;
+        DirEntry& entry = entries[(*used)++];
+        for (int j = 0; j < length; ++j) entry.name[j] = name[j];
+        entry.name[length] = '\0';
+        entry.inode = 0x7fff0000u + *used;
+        entry.type = FileType::Directory;
+    });
+}
+
 // What "/" is when no filesystem is mounted there (the ISO without a disk):
 // a read-only directory listing the first component of each mount point, so
 // /bin, /dev, /tmp ... show up under it. Paths below a mount never get here
@@ -210,6 +256,63 @@ MountRootFS& mountRoot() {
     return fs;
 }
 
+// /mnt: a read-only directory of its own listing the mounts below it, so it
+// exists without writing a directory to the root partition (an installed
+// ext4 root, which has none) and nothing can be created beside the mounts.
+class MountDirFS : public FileSystem {
+public:
+    MountDirFS() : FileSystem("mntdir"), root(this, 1, FileType::Directory) {
+        ops.stat = dirStat;
+        ops.readdir = dirReaddir;
+        ops.lookup = dirLookup;
+        ops.statfs = dirStatfs;
+        root.ops = &ops;
+        path[0] = '\0';
+    }
+    int mount(const char* at) override {
+        copyPath(path, at);
+        return 0;
+    }
+    int unmount() override { return -1; }
+    VNode* getRoot() override { return &root; }
+
+private:
+    static MountDirFS* of(VNode* node) { return static_cast<MountDirFS*>(node->getFS()); }
+    static int dirStat(VNode*, FileStats* stats) {
+        *stats = {};
+        stats->type = FileType::Directory;
+        stats->mode = 0040555;
+        stats->inode = 1;
+        stats->links = 2;
+        stats->dev = 0x6d6e74;
+        return 0;
+    }
+    static int dirStatfs(VNode*, FsStats* stats) {
+        *stats = {};
+        stats->blockSize = 4096;
+        stats->nameMax = 255;
+        return 0;
+    }
+    static VNode* dirLookup(VNode*, const char*) { return nullptr; }   // the mounts match first
+    static int dirReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_t* read) {
+        uint64_t used = 0;
+        const char* dots[2] = {".", ".."};
+        for (int i = 0; i < 2 && used < count; ++i) {
+            DirEntry& e = entries[used++];
+            copyPath(e.name, dots[i]);
+            e.inode = 1;
+            e.type = FileType::Directory;
+        }
+        addMountNames(&VFS::get(), of(node)->path, entries, count, &used);
+        *read = used;
+        return 0;
+    }
+
+    VNodeOps ops = {};
+    VNode root;
+    char path[256];
+};
+
 // Mounts fs; a block-backed one is mounted under the storage lock and gets its
 // VNode ops wrapped so that every later operation takes the lock too.
 int mountFileSystem(FileSystem* fs, const char* path) {
@@ -225,9 +328,84 @@ int mountFileSystem(FileSystem* fs, const char* path) {
 }
 } // namespace
 
-int VFS::mount(FileSystem* fs, const char* path) {
+FileSystem* VFS::mountDirectory() {
+    static MountDirFS fs;
+    fs.setReadOnly(true);
+    return &fs;
+}
+
+FileSystem* VFS::newMountDirectory() {
+    MountDirFS* fs = new MountDirFS;
+    if (fs) fs->setReadOnly(true);
+    return fs;
+}
+
+bool VFS::addAlias(const char* from, const char* to) {
+    if (aliasCount >= kMaxAliases || !from || !to || from[0] != '/' || to[0] != '/' || pathIsRoot(from)) {
+        return false;
+    }
+    Alias& alias = aliases[aliasCount];
+    const uint64_t fromLength = pathLength(from);
+    if (fromLength >= sizeof(alias.from) || pathLength(to) >= sizeof(alias.to)) {
+        return false;
+    }
+    copyPath(alias.from, from);
+    copyPath(alias.to, to);
+    alias.fromLength = static_cast<int>(fromLength);
+    aliasCount++;
+    return true;
+}
+
+const char* VFS::dealias(const char* path, char* buffer) const {
+    if (!path || path[0] != '/' || aliasCount == 0) return path;
+    for (int a = 0; a < aliasCount; ++a) {
+        const Alias& alias = aliases[a];
+        const int n = alias.fromLength;
+        int i = 0;
+        while (i < n && path[i] == alias.from[i]) i++;
+        if (i != n || (path[n] != '\0' && path[n] != '/')) continue;
+        uint64_t length = 0;
+        for (const char* c = alias.to; *c; ++c) buffer[length++] = *c;
+        for (const char* c = path + n; *c; ++c) {
+            if (length >= 255) return path;   // too long: the old name as it is
+            buffer[length++] = *c;
+        }
+        buffer[length] = '\0';
+        return buffer;
+    }
+    return path;
+}
+
+bool VFS::isReadOnly(FileDescriptor* fd) {
+    return fd && onReadOnlyFs(fd->getNode());
+}
+
+bool VFS::isReadOnly(const char* path, bool entryInParent) {
+    if (!initialized || !path || path[0] != '/') return false;
+    if (!entryInParent) {
+        VNode* node = resolvePath(path, nullptr);
+        if (node) {
+            const bool ro = onReadOnlyFs(node);
+            releaseNode(node);
+            return ro;
+        }
+    }
+    if (pathIsRoot(path)) return rootFS && rootFS->isReadOnly();
+    char parent[256];
+    char name[256];
+    splitPath(path, parent, name);
+    VNode* parentNode = resolvePath(parent, nullptr);
+    const bool ro = onReadOnlyFs(parentNode);
+    releaseNode(parentNode);
+    return ro;
+}
+
+int VFS::mount(FileSystem* fs, const char* path, bool readOnly, const char* source) {
     if (!initialized || !fs) return -1;
-    
+    if (readOnly) {
+        fs->setReadOnly(true);   // before mount(): the driver must not write while mounting
+    }
+
     if (path[0] == '/' && path[1] == '\0') {
         int result = mountFileSystem(fs, path);
         if (result == 0) {
@@ -245,6 +423,12 @@ int VFS::mount(FileSystem* fs, const char* path) {
         i++;
     }
     mp->path[i] = '\0';
+    i = 0;
+    while (source && source[i] && i < static_cast<int>(sizeof(mp->source)) - 1) {
+        mp->source[i] = source[i];
+        i++;
+    }
+    mp->source[i] = '\0';
     int result = mountFileSystem(fs, path);
     if (result != 0) {
         kfree(mp);
@@ -256,6 +440,54 @@ int VFS::mount(FileSystem* fs, const char* path) {
     mountPoints = mp;
 
     return 0;
+}
+
+int VFS::attach(FileSystem* fs, const char* path, const char* source) {
+    if (!initialized || !fs || !path || path[0] != '/' || pathIsRoot(path)) return -1;
+    MountPoint* mp = (MountPoint*)kmalloc(sizeof(MountPoint));
+    if (!mp) return -1;
+    if (!copyPath(mp->path, path)) {
+        kfree(mp);
+        return -1;
+    }
+    int i = 0;
+    while (source && source[i] && i < static_cast<int>(sizeof(mp->source)) - 1) {
+        mp->source[i] = source[i];
+        i++;
+    }
+    mp->source[i] = '\0';
+    if (fs->isBlockBacked() && fs->getRoot()) {
+        StorageLock::Section section;
+        StorageLock::wrapOps(fs->getRoot()->ops);
+    }
+    mp->fs = fs;
+    mp->next = mountPoints;
+    mountPoints = mp;
+    return 0;
+}
+
+int VFS::detach(const char* path) {
+    if (!path || pathIsRoot(path)) return -1;
+    for (MountPoint** link = &mountPoints; *link; link = &(*link)->next) {
+        MountPoint* mp = *link;
+        int i = 0;
+        while (mp->path[i] && mp->path[i] == path[i]) i++;
+        if (mp->path[i] == '\0' && path[i] == '\0') {
+            *link = mp->next;
+            kfree(mp);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+bool VFS::isMountPoint(const char* path) {
+    for (MountPoint* mp = mountPoints; mp; mp = mp->next) {
+        int i = 0;
+        while (mp->path[i] && mp->path[i] == path[i]) i++;
+        if (mp->path[i] == '\0' && path[i] == '\0') return true;
+    }
+    return false;
 }
 
 int VFS::unmount(const char* path) {
@@ -373,6 +605,8 @@ VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal,
         setLastError(kErrNoEntry);
         return nullptr;
     }
+    char dealiased[256];
+    path = dealias(path, dealiased);
     
     char relativePath[256];
     FileSystem* fs = findMount(path, relativePath);
@@ -508,6 +742,7 @@ int VFS::open(const char* path, int flags, FileDescriptor** fd, uint32_t mode) {
 
         VNode* parentNode = resolvePath(parent, nullptr);
         NodeRef parentRef(parentNode);
+        if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
         if (!parentNode || !parentNode->ops || !parentNode->ops->create) return -1;
 
         if (parentNode->ops->create(parentNode, name, mode, &node) != 0 || !node) {
@@ -524,6 +759,12 @@ int VFS::open(const char* path, int flags, FileDescriptor** fd, uint32_t mode) {
     } else if ((flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive)) {
         releaseNode(node);
         return -kErrExists;
+    }
+    if (onReadOnlyFs(node) &&
+        ((flags & kOpenAccessModeMask) != 0 || (flags & kOpenTruncate) != 0)) {
+        releaseNode(node);
+        setLastError(kErrReadOnly);
+        return -kErrReadOnly;
     }
 
     if (node->ops && node->ops->open) {
@@ -561,6 +802,7 @@ int VFS::close(FileDescriptor* fd) {
         return 0;
     }
     
+    FileLocks::descriptorFreed(fd);
     VNode* node = fd->getNode();
     // Read the owner first: a pipe or pty node's close deletes the node.
     FileSystem* owner = node ? node->getFS() : nullptr;
@@ -610,7 +852,8 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size) {
     }
     
     int64_t result = node->ops->read(node, buffer, size, fd->getOffset());
-    if (result < 0) {
+    // (A pipe with nothing to read right now is no failure.)
+    if (result < 0 && node->getType() != FileType::Pipe) {
         Console::get().drawText("[VFS] read op failed fs=");
         Console::get().drawText(node->getFS() ? node->getFS()->getName() : "<null>");
         Console::get().drawText(" type=");
@@ -638,6 +881,7 @@ int64_t VFS::write(FileDescriptor* fd, const void* buffer, uint64_t size) {
     
     VNode* node = fd->getNode();
     if (!node || !node->ops || !node->ops->write) return -1;
+    if (onReadOnlyFs(node)) return -kErrReadOnly;
 
     if ((fd->getFlags() & kOpenAppend) && node->getType() == FileType::Regular) {
         FileStats stats {};
@@ -702,6 +946,7 @@ int VFS::truncate(FileDescriptor* fd, uint64_t size) {
 
     VNode* node = fd->getNode();
     if (!node || node->getType() != FileType::Regular) return -1;
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->truncate) return -1;
 
     return node->ops->truncate(node, size);
@@ -713,6 +958,7 @@ int VFS::truncate(const char* path, uint64_t size) {
     VNode* node = resolvePath(path, nullptr);
     NodeRef nodeRef(node);
     if (!node || node->getType() != FileType::Regular) return -1;
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->truncate) return -1;
 
     return node->ops->truncate(node, size);
@@ -722,6 +968,7 @@ int VFS::chmod(FileDescriptor* fd, uint32_t mode) {
     if (!initialized || !fd) return -1;
 
     VNode* node = fd->getNode();
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chmod) return -1;
 
     return node->ops->chmod(node, mode);
@@ -732,6 +979,7 @@ int VFS::chmod(const char* path, uint32_t mode) {
 
     VNode* node = resolvePath(path, nullptr);
     NodeRef nodeRef(node);
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chmod) return -1;
 
     return node->ops->chmod(node, mode);
@@ -741,6 +989,7 @@ int VFS::utime(FileDescriptor* fd, uint64_t atime, uint64_t mtime) {
     if (!initialized || !fd) return -1;
 
     VNode* node = fd->getNode();
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->utime) return -1;
 
     return node->ops->utime(node, atime, mtime);
@@ -751,6 +1000,7 @@ int VFS::utime(const char* path, uint64_t atime, uint64_t mtime) {
 
     VNode* node = resolvePath(path, nullptr);
     NodeRef nodeRef(node);
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->utime) return -1;
 
     return node->ops->utime(node, atime, mtime);
@@ -789,6 +1039,7 @@ int VFS::chown(const char* path, uint32_t uid, uint32_t gid, bool followSymlink)
     VNode* node = resolvePath(path, nullptr, followSymlink);
     NodeRef nodeRef(node);
     if (!node) { setLastError(kErrNoEntry); return -1; }
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->chown) { setLastError(kErrNoSys); return -1; }
     return node->ops->chown(node, uid, gid);
 }
@@ -796,6 +1047,7 @@ int VFS::chown(const char* path, uint32_t uid, uint32_t gid, bool followSymlink)
 int VFS::chown(FileDescriptor* fd, uint32_t uid, uint32_t gid) {
     if (!initialized || !fd) { setLastError(kErrNoEntry); return -1; }
     VNode* node = fd->getNode();
+    if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chown) { setLastError(kErrNoSys); return -1; }
     return node->ops->chown(node, uid, gid);
 }
@@ -811,6 +1063,7 @@ int VFS::mknod(const char* path, uint32_t mode, uint64_t dev) {
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
     if (!parentNode) { setLastError(kErrNoEntry); return -1; }
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!parentNode->ops || !parentNode->ops->mknod) { setLastError(kErrNoSys); return -1; }
 
     VNode* result = nullptr;
@@ -847,17 +1100,36 @@ int64_t VFS::readlink(const char* path, char* buffer, uint64_t size) {
 }
 
 int VFS::readdir(const char* path, DirEntry* entries, uint64_t count, uint64_t* read) {
-    if (!initialized || !entries || !read) return -1;
+    if (!initialized || !entries || !read || !path) return -1;
+    char dealiased[256];
+    path = dealias(path, dealiased);
     
     VNode* node = resolvePath(path, nullptr);
     NodeRef nodeRef(node);
     if (!node) return -1;
     
     if (node->getType() != FileType::Directory) return -1;
-    
+
     if (!node->ops || !node->ops->readdir) return -1;
-    
-    return node->ops->readdir(node, entries, count, read);
+
+    const int rc = node->ops->readdir(node, entries, count, read);
+    // A mount point needs no directory on the disk below it here, so a
+    // listing gets the mount points right below it that it lacks (/XTDrives,
+    // /tmp, /dev ... on an ext4 root; /Apps/Terminal in a root disk's /Apps),
+    // as their directories show on Linux.
+    if (rc == 0 && pathIsRoot(path)) {
+        if (rootFS && node == rootFS->getRoot()) {
+            addMountNames(this, "/", entries, count, read);
+        }
+    } else if (rc == 0) {
+        char dir[256];
+        if (copyPath(dir, path)) {
+            uint64_t length = pathLength(dir);
+            while (length > 1 && dir[length - 1] == '/') dir[--length] = '\0';
+            addMountNames(this, dir, entries, count, read);
+        }
+    }
+    return rc;
 }
 
 int VFS::create(const char* path, uint32_t mode) {
@@ -870,7 +1142,8 @@ int VFS::create(const char* path, uint32_t mode) {
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
     if (!parentNode) return -1;
-    
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
+
     if (!parentNode->ops || !parentNode->ops->create) return -1;
     
     VNode* newNode = nullptr;
@@ -889,7 +1162,8 @@ int VFS::mkdir(const char* path, uint32_t mode) {
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
     if (!parentNode) return -1;
-    
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
+
     if (!parentNode->ops || !parentNode->ops->mkdir) return -1;
     
     VNode* newNode = nullptr;
@@ -908,7 +1182,8 @@ int VFS::unlink(const char* path) {
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
     if (!parentNode) return -1;
-    
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
+
     if (!parentNode->ops || !parentNode->ops->unlink) return -1;
     
     return parentNode->ops->unlink(parentNode, name);
@@ -924,7 +1199,8 @@ int VFS::rmdir(const char* path) {
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
     if (!parentNode) return -1;
-    
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
+
     if (!parentNode->ops || !parentNode->ops->rmdir) return -1;
     
     return parentNode->ops->rmdir(parentNode, name);
@@ -946,6 +1222,10 @@ int VFS::rename(const char* oldPath, const char* newPath) {
     VNode* newParentNode = resolvePath(newParent, nullptr);
     NodeRef newParentNodeRef(newParentNode);
     if (!oldParentNode || !newParentNode) { setLastError(kErrNoEntry); return -1; }
+    if (onReadOnlyFs(oldParentNode) || onReadOnlyFs(newParentNode)) {
+        setLastError(kErrReadOnly);
+        return -kErrReadOnly;
+    }
     if (oldParentNode->getFS() != newParentNode->getFS()) { setLastError(kErrCrossDevice); return -1; }
     if (!oldParentNode->ops || !oldParentNode->ops->rename) { setLastError(kErrNoSys); return -1; }
 
@@ -972,7 +1252,11 @@ int VFS::link(const char* oldPath, const char* newPath) {
     VNode* newParentNode = resolvePath(newParent, nullptr);
     NodeRef newParentNodeRef(newParentNode);
     if (!oldParentNode || !newParentNode) return -1;
-    if (oldParentNode->getFS() != newParentNode->getFS()) return -1;
+    if (oldParentNode->getFS() != newParentNode->getFS()) { setLastError(kErrCrossDevice); return -1; }
+    if (onReadOnlyFs(newParentNode)) {
+        setLastError(kErrReadOnly);
+        return -kErrReadOnly;
+    }
     if (!oldParentNode->ops || !oldParentNode->ops->link) return -1;
 
     return oldParentNode->ops->link(oldParentNode, oldName, newParentNode, newName);
@@ -988,6 +1272,7 @@ int VFS::symlink(const char* target, const char* linkPath) {
 
     VNode* parentNode = resolvePath(parent, nullptr);
     NodeRef parentRef(parentNode);
+    if (onReadOnlyFs(parentNode)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!parentNode || !parentNode->ops || !parentNode->ops->symlink) return -1;
 
     VNode* newNode = nullptr;

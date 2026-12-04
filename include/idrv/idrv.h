@@ -146,6 +146,9 @@ typedef struct IdrvModule {
 /* What a handler asks the kernel to do after it. */
 #define IDRV_IRQ_DONE 0
 #define IDRV_IRQ_NET_RECEIVE (1u << 0)   /* drain the network device's receive ring */
+#define IDRV_IRQ_AUDIO_PERIOD (1u << 1)  /* wake whoever waits on the audio device whose
+                                            context is this interrupt's context */
+#define IDRV_IRQ_AUDIO_JACK (1u << 2)    /* that device's jacks changed (ops->jacks) */
 
 typedef struct IdrvIrqOps {
     /* Acknowledges the device's interrupt causes; on a shared INTx line its
@@ -169,6 +172,82 @@ typedef struct IdrvNetOps {
     int (*linkUp)(void* context);
     int (*interruptDriven)(void* context);   /* nonzero: it raises IDRV_IRQ_NET_RECEIVE */
 } IdrvNetOps;
+
+/*
+ * An audio output device (audio plan step 2: one playback stream). The kernel
+ * owns the PCM ring the driver allocates: it writes samples into it and reads
+ * the position the hardware reads next. The driver's interrupt (registered
+ * with the same context) returns IDRV_IRQ_AUDIO_PERIOD once per finished
+ * period, which wakes the kernel's writer. Every call runs under the big
+ * kernel lock; none may sleep (delayUs for short register waits is fine).
+ */
+#define IDRV_AUDIO_FORMAT_S16LE 1u
+
+typedef struct IdrvAudioConfig {
+    uint32_t rate;           /* frames per second: 48000 */
+    uint32_t channels;       /* 2 (interleaved, left first) */
+    uint32_t format;         /* IDRV_AUDIO_FORMAT_* */
+    uint32_t periodBytes;    /* one interrupt per period; a multiple of 128 */
+    uint32_t periods;        /* periods in the ring, 2..32 */
+    uint32_t reserved;
+} IdrvAudioConfig;
+
+/* The hardware volume (audio plan step 4): `steps` settings 0..steps-1, each
+ * stepCentiDb hundredths of a dB above the one below, zeroDbStep the one at
+ * 0 dB (the loudest that does not amplify). */
+typedef struct IdrvAudioVolumeRange {
+    uint32_t steps;          /* 0: no hardware volume */
+    int32_t stepCentiDb;
+    uint32_t zeroDbStep;
+    uint32_t hasMute;
+} IdrvAudioVolumeRange;
+
+/* ops->jacks' bits: what is plugged into the outputs' jacks. */
+#define IDRV_AUDIO_JACK_HEADPHONE (1u << 0)
+#define IDRV_AUDIO_JACK_LINE_OUT (1u << 1)
+
+typedef struct IdrvAudioOps {
+    const char* name;        /* as the log and tools show it: "hda" */
+    /* sizeof(IdrvAudioOps) the driver was built with; 0 means the step-2
+     * table, which ends at periodsDone (IDRV_AUDIO_HAS tells). */
+    uint32_t size;
+    uint32_t reserved;
+    /* Sets the stream and the codec path up for `config` (stopped). *ring is
+     * where the kernel writes samples (periodBytes * periods bytes, zeroed),
+     * reachable by the CPU; IDRV_EINVAL for a format the device cannot play. */
+    int (*open)(void* context, const IdrvAudioConfig* config, void** ring);
+    /* Starts the DMA from the ring's first byte. */
+    int (*start)(void* context);
+    /* Stops the DMA (safe when not started). */
+    void (*stop)(void* context);
+    /* Stops and frees what open made; the ring pointer becomes invalid. */
+    void (*close)(void* context);
+    /* The byte offset in the ring the hardware reads next, [0, ring size). */
+    uint32_t (*position)(void* context);
+    /* Periods the device has finished since start (its interrupts). */
+    uint64_t (*periodsDone)(void* context);
+
+    /* Added in step 4 (the kernel checks IDRV_AUDIO_HAS). */
+
+    /* The hardware volume's range and its current setting. */
+    int (*volumeRange)(void* context, IdrvAudioVolumeRange* range, uint32_t* step, uint32_t* muted);
+    /* Sets it (kept across open/close; applied at once while open). */
+    int (*setVolume)(void* context, uint32_t step, uint32_t mute);
+    /* IDRV_AUDIO_JACK_* bits of what is plugged in now. */
+    uint32_t (*jacks)(void* context);
+
+    /* Added in step 6 (more than one device; USB headsets). */
+
+    /* A name for people: "Speakers (Realtek ALC221)", "Jabra EVOLVE 20 MS".
+     * Writes at most size bytes, NUL included. */
+    void (*describe)(void* context, char* text, uint32_t size);
+    /* The format the device plays best: rate, channels, format (open may
+     * also accept others; periodBytes and periods are left alone). */
+    int (*preferredFormat)(void* context, IdrvAudioConfig* config);
+} IdrvAudioOps;
+
+#define IDRV_AUDIO_HAS(ops, member) \
+    ((ops)->size >= offsetof(IdrvAudioOps, member) + sizeof((ops)->member))
 
 /* ---- The kernel's side ------------------------------------------------- */
 
@@ -224,6 +303,13 @@ typedef struct IdrvKernelApi {
 
     /* Bytes from the kernel's CSPRNG (as getentropy). */
     void (*random)(void* buffer, size_t length);
+
+    /* Added with audio (audio plan step 2). */
+
+    /* Adds an audio output device. Its interrupt (irqRegister with the same
+     * context) returns IDRV_IRQ_AUDIO_PERIOD per period. ops and context must
+     * stay valid. 0, IDRV_EINVAL (a missing op) or IDRV_ENOMEM (no slot). */
+    int (*audioRegister)(const IdrvAudioOps* ops, void* context);
 } IdrvKernelApi;
 
 /* Whether a kernel's table reaches `member` (a module built against a newer

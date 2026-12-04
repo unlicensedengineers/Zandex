@@ -37,7 +37,7 @@ OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
 
 ISO="$OUT_DIR/os-testsuite.iso"
-DISK="$OUT_DIR/ext4.img"
+DISK="${SUITE_DISK:-$OUT_DIR/ext4.img}"   # a root disk of its own (tools/ladybird-port/run-suite.sh)
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   BUILD_DIR="$BUILD_DIR" OUT_DIR="$OUT_DIR" "$ROOT/tools/os-testsuite/build-testsuite-iso.sh"
@@ -68,7 +68,7 @@ if [ "${QEMU_WIN:-0}" = 1 ]; then
     -device ich9-ahci,id=ahci -drive "id=ahci_disk,file=$(win "$RUN_DISK"),if=none,format=raw" \
     -device ide-hd,drive=ahci_disk,bus=ahci.0 \
     -device "$QEMU_NIC,netdev=net0" $QEMU_NETDEV \
-    -accel whpx,kernel-irqchip=off -vga std -m 1G -smp "$QEMU_SMP" \
+    -accel whpx,kernel-irqchip=off -vga std -m "${QEMU_MEM:-1G}" -smp "$QEMU_SMP" \
     -display "$([ "${QEMU_SHOW:-0}" = 1 ] && echo gtk || echo none)" -monitor none -pidfile "$(win "$OUT_DIR/qemu.pid")" \
     -serial "file:$(win "$LOG")" -no-shutdown -no-reboot ${QEMU_EXTRA_ARGS:-} &
   stop_qemu() {
@@ -86,7 +86,7 @@ else
   ${QEMU_USB:-} \
   -device "$QEMU_NIC,netdev=net0" \
   $QEMU_NETDEV \
-  -accel "$QEMU_ACCEL" -cpu max,+tsc -m 1G -smp "$QEMU_SMP" \
+  -accel "$QEMU_ACCEL" -cpu max,+tsc -m "${QEMU_MEM:-1G}" -smp "$QEMU_SMP" \
   -display none -monitor none \
   -serial "file:$LOG" -no-shutdown -no-reboot \
   ${QEMU_EXTRA_ARGS:-} &

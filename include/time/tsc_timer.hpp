@@ -35,6 +35,9 @@ bool timer_duties_overdue();
 void timer_run_overdue_duties();
 // How many times an AP has stood in for the boot CPU's tick since boot.
 uint64_t timer_failover_count();
+// The uptime in milliseconds at which a wait of `ms` is over: never early (the
+// clock is truncated, so "now + ms" could end up to a millisecond before).
+uint64_t time_deadline_after_ms(uint64_t ms);
 void pit_enable_timer_mode(uint32_t frequency_hz = 1000);
 // After pit_enable_timer_mode: keep the uptime with the TSC if it runs at a
 // constant rate (calibrating it if needed). False if the PIT ticks must do.
@@ -43,3 +46,5 @@ bool tsc_enable_clocksource();
 uint64_t time_get_uptime_ticks();
 uint64_t time_get_uptime_ms();
 uint64_t time_get_uptime_ns();
+void time_tsc_parameters(uint64_t* bootTsc, uint64_t* cyclesPerMs);
+uint64_t time_wall_offset_ns();   // time.cpp: Unix ns = this + uptime ns

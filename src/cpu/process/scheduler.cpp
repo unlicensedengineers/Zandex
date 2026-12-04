@@ -1,3 +1,6 @@
+#include <cpu/stats.hpp>
+#include <memory/vmm.hpp>
+#include <memory/heap.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <graphics/console.hpp>
@@ -8,6 +11,7 @@
 #include <cpu/percpu.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/klock.hpp>
+#include <fs/storage/storage_lock.hpp>
 #include <cpu/smp.hpp>
 #include <common/ports.hpp>
 #include <time/tsc_timer.hpp>
@@ -282,9 +286,57 @@ bool Scheduler::isBusyOnAnyCpu(Process* proc) {
     return current() == proc || getPerCPU()->deferredProcess == proc;
 }
 
+// Called with the big kernel lock held, which no idle CPU can take before this
+// one lets go of it: the IPI is sent then (flushKicks), for what is still
+// queued. A waker that blocks right after switches to what it woke itself,
+// and then no IPI and no second CPU waiting for the lock are needed. (A
+// quarter of the IPIs sent at once used to find the queue empty.)
 void Scheduler::kickIdleCpu(Process* proc) {
+    (void)proc;
     if (!SMP::schedulingActive()) return;
+    getPerCPU()->kickPending = 1;
+}
+
+void Scheduler::flushKicks() {
     PerCPUData* self = getPerCPU();
+    if (!self->kickPending) return;
+    self->kickPending = 0;
+    if (!SMP::schedulingActive()) return;
+    // An idle CPU for each queued process (one that may run it), until no
+    // idle CPU is left.
+    Process* waiting = nullptr;
+    for (int prio = static_cast<int>(ProcessPriority::High); prio >= 0 && !waiting; --prio) {
+        for (Process* proc = readyQueues[prio]; proc; proc = proc->next) {
+            if (!kickIdleCpuNow(proc)) {
+                waiting = proc;
+                break;
+            }
+        }
+    }
+    // None idle: the first one left preempts a CPU running something below
+    // it (a hog), now rather than at that CPU's next tick (up to 4 ms).
+    if (!waiting || waiting->queuedIn <= 0) return;
+    int lowest = waiting->queuedIn;
+    PerCPUData* target = nullptr;
+    for (uint32_t i = 0; i < SMP::kMaxCPUs; ++i) {
+        PerCPUData* cpu = SMP::cpu(i);
+        if (!cpu || cpu == self || !waiting->mayRunOn(i)) continue;
+        Process* running = cpu->currentProcess;
+        if (!running || running == cpu->idleProcess) continue;
+        const int prio = effectivePriority(running);
+        if (prio < lowest) {
+            lowest = prio;
+            target = cpu;
+        }
+    }
+    if (target) SMP::sendReschedule(target);
+}
+
+// Sends the IPI to one idle CPU that may run proc and has not been kicked
+// yet. False when no idle CPU is left at all.
+bool Scheduler::kickIdleCpuNow(Process* proc) {
+    PerCPUData* self = getPerCPU();
+    bool anyIdle = false;
     for (uint32_t i = 0; i < SMP::kMaxCPUs; ++i) {
         PerCPUData* cpu = SMP::cpu(i);
         if (!cpu || cpu == self || !proc->mayRunOn(i)) continue;
@@ -293,11 +345,13 @@ void Scheduler::kickIdleCpu(Process* proc) {
             // which the caller holds. If every idle CPU has been kicked, each
             // looks at the queue after clearing its flag (both sides exchange,
             // a full barrier), so it sees what was queued before.
+            anyIdle = true;
             if (__atomic_exchange_n(&cpu->idleKicked, 1U, __ATOMIC_SEQ_CST) != 0) continue;
             SMP::sendReschedule(cpu);
-            return;
+            return true;
         }
     }
+    return anyIdle;
 }
 
 void Scheduler::switchTo(Process* oldProcess, Process* nextProcess) {
@@ -331,20 +385,68 @@ bool parkedOnSomeCpu(Process* proc) {
 }
 }
 
+// A process must never be current or parked on another CPU when this one
+// switches to it: both would run on its kernel stack. (It happened when the
+// storage lock gave up the big kernel lock inside schedule(); see
+// reapTerminated().) Cheap enough to keep: logged, then the switch goes on.
+void Scheduler::checkNotElsewhere(Process* next, int line) {
+    if (!next || next == idle()) return;
+    const uint32_t me = currentCpuIndex();
+    for (uint32_t i = 0; i < SMP::kMaxCPUs; ++i) {
+        if (i == me) continue;
+        PerCPUData* cpu = SMP::cpu(i);
+        if (!cpu || (cpu->currentProcess != next && cpu->deferredProcess != next)) continue;
+        char buf[96];
+        int n = 0;
+        auto put = [&](const char* t) { while (*t && n < 90) buf[n++] = *t++; };
+        auto num = [&](uint64_t v) {
+            char d[20];
+            int k = 0;
+            do { d[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 20);
+            while (k && n < 90) buf[n++] = d[--k];
+        };
+        put("[sched] switching to pid ");
+        num(next->getPID());
+        put(cpu->currentProcess == next ? ", which cpu " : ", parked on cpu ");
+        num(i);
+        put(" still has (line ");
+        num(static_cast<uint64_t>(line));
+        put(")\n");
+        buf[n] = 0;
+        Cereal::get().write(buf);
+    }
+}
+
+namespace {
+constexpr uint64_t kHogMs = 50;      // a burst this long makes a Normal thread Low
+constexpr uint64_t kAgingMs = 200;      // a Low thread waiting this long runs anyway
+constexpr uint64_t kAgingTurnMs = 100;  // ... once per this, per CPU
+}
+
+int Scheduler::effectivePriority(const Process* proc) {
+    const int prio = static_cast<int>(proc->getPriority());
+    if (prio == static_cast<int>(ProcessPriority::Normal) && cycles_per_ms &&
+        proc->burstCycles > kHogMs * cycles_per_ms) {
+        return static_cast<int>(ProcessPriority::Low);
+    }
+    return prio;
+}
+
 void Scheduler::addToReadyQueue(Process* proc) {
-    if (!proc || proc->getState() != ProcessState::Ready) return;
+    if (!proc) return;
+    if (proc->getState() != ProcessState::Ready) return;
     if (parkedOnSomeCpu(proc)) return;
 
-    int prio = static_cast<int>(proc->getPriority());
+    int prio = effectivePriority(proc);
     if (prio < 0 || prio > 3) return;
 
-    // Guard against double-insertion: re-adding a process already in the queue
-    // would splice the list onto itself and create a cycle. Queues are short.
-    for (Process* it = readyQueues[prio]; it; it = it->next) {
-        if (it == proc) return;
-    }
+    // Guard against double-insertion: re-adding a process already in a queue
+    // would splice the list onto itself and create a cycle.
+    if (proc->queuedIn >= 0) return;
 
     proc->next = nullptr;
+    proc->queuedIn = static_cast<int8_t>(prio);
+    proc->queuedAtMs = time_get_uptime_ms();
 
     if (!readyQueues[prio]) {
         readyQueues[prio] = proc;
@@ -361,11 +463,13 @@ void Scheduler::addToReadyQueue(Process* proc) {
 }
 
 void Scheduler::addToReadyQueueFront(Process* proc) {
-    if (!proc || proc->getState() != ProcessState::Ready) return;
+    if (!proc) return;
+    if (proc->getState() != ProcessState::Ready) return;
     if (parkedOnSomeCpu(proc)) return;
 
-    int prio = static_cast<int>(proc->getPriority());
+    int prio = effectivePriority(proc);
     if (prio < 0 || prio > 3) return;
+    if (proc->queuedIn >= 0) return;   // already queued (see addToReadyQueue)
 
     // See addToReadyQueue(): never insert the same node twice.
     for (Process* it = readyQueues[prio]; it; it = it->next) {
@@ -374,6 +478,8 @@ void Scheduler::addToReadyQueueFront(Process* proc) {
 
     proc->next = readyQueues[prio];
     readyQueues[prio] = proc;
+    proc->queuedIn = static_cast<int8_t>(prio);
+    proc->queuedAtMs = time_get_uptime_ms();
     // See addToReadyQueue().
     if (proc != current() || !proc->mayRunOn(currentCpuIndex())) kickIdleCpu(proc);
 }
@@ -381,8 +487,9 @@ void Scheduler::addToReadyQueueFront(Process* proc) {
 void Scheduler::removeFromReadyQueue(Process* proc) {
     if (!proc) return;
     
-    int prio = static_cast<int>(proc->getPriority());
+    int prio = proc->queuedIn;
     if (prio < 0 || prio > 3) return;
+    proc->queuedIn = -1;
     
     if (!readyQueues[prio]) return;
     
@@ -414,8 +521,39 @@ void Scheduler::addProcess(Process* proc) {
     }
 }
 
+// Before a Process is freed: no ready queue may still hold it, whatever its
+// priority says (a freed process left in a queue made addToReadyQueue follow
+// freed memory: a GP fault with 0xaa poison in the registers).
+void Scheduler::purgeFromQueues(Process* proc) {
+    for (int prio = 0; prio < 4; ++prio) {
+        Process* previous = nullptr;
+        for (Process* it = readyQueues[prio]; it; previous = it, it = it->next) {
+            if (it != proc) continue;
+            proc->queuedIn = -1;
+            if (previous) {
+                previous->next = it->next;
+            } else {
+                readyQueues[prio] = it->next;
+            }
+            Cereal::get().write("[sched] a process about to be freed was still queued: pid ");
+            char buf[24];
+            int n = 0;
+            uint64_t v = proc->getPID();
+            char d[24];
+            do { d[n++] = static_cast<char>('0' + v % 10); v /= 10; } while (v);
+            for (int i = 0; i < n; ++i) buf[i] = d[n - 1 - i];
+            buf[n] = 0;
+            Cereal::get().write(buf);
+            Cereal::get().write(prio == static_cast<int>(proc->getPriority()) ? " (its own queue)\n" : " (another priority's queue)\n");
+            break;
+        }
+    }
+    proc->next = nullptr;
+}
+
 void Scheduler::removeProcess(uint32_t pid) {
     if (!allProcessesHead) return;
+    StorageLock::AllowUnlocked keepTheLock(false, false);   // see reapTerminated()
 
     // Never free a process some CPU still runs or sits on the stack of; wait()
     // only gets here for children findChild() reported as fully off-CPU.
@@ -448,11 +586,20 @@ void Scheduler::removeProcess(uint32_t pid) {
         // SessionManager::get().onProcessExit(pid);
         if (current() == toDelete) current() = nullptr;
 
+        purgeFromQueues(toDelete);
         delete toDelete;
     }
 }
 
 void Scheduler::reapTerminated() {
+    // Freeing a process closes its files, and a storage operation may give up
+    // the big kernel lock while it waits when the running syscall allows that
+    // (a read). Here it must not: this runs inside schedule(), where the
+    // current process may already be marked Blocked and, woken by the files
+    // being closed (a pipe's EOF), be on a ready queue while this CPU is still
+    // on its kernel stack. With the lock gone another CPU switched to it, and
+    // two CPUs ran on one stack (login's, under Ladybird's page loads).
+    StorageLock::AllowUnlocked keepTheLock(false, false);
     Process* previous = nullptr;
     Process* process = allProcessesHead;
 
@@ -478,6 +625,7 @@ void Scheduler::reapTerminated() {
             }
 
             removeFromReadyQueue(process);
+            purgeFromQueues(process);
             Process* leader = nullptr;
             if (process->isThread()) {
                 for (Process* p = allProcessesHead; p; p = p->allNext) {
@@ -503,8 +651,25 @@ void Scheduler::reapTerminated() {
 
 Process* Scheduler::getNextProcess() {
     const uint32_t cpu = currentCpuIndex();
+    // A Low thread that has waited kAgingMs runs now, but each CPU does that
+    // at most once per kAgingTurnMs: the hogs are never starved by a desktop
+    // that keeps every CPU busy, and never jump ahead of it more often.
+    const uint64_t nowMs = time_get_uptime_ms();
+    static uint64_t lastAgedTurn[SMP::kMaxCPUs];
+    int first = 2;
+    if (cpu < SMP::kMaxCPUs && nowMs - lastAgedTurn[cpu] >= kAgingTurnMs) {
+        for (Process* p = readyQueues[0]; p; p = p->next) {
+            if (p->mayRunOn(cpu) && nowMs - p->queuedAtMs >= kAgingMs) {
+                first = 0;
+                lastAgedTurn[cpu] = nowMs;
+                break;
+            }
+        }
+    }
     // Check queues in order of priority: High (2), Normal (1), Low (0)
-    for (int i = 2; i >= 0; i--) {
+    for (int pass = 0; pass < 2; ++pass)
+    for (int i = pass == 0 ? first : 2; i >= 0; i--) {
+        if (pass == 1 && first == 2) break;
         Process* previous = nullptr;
         for (Process* next = readyQueues[i]; next; previous = next, next = next->next) {
             if (!next->mayRunOn(cpu)) continue;   // left for another CPU
@@ -564,6 +729,8 @@ void Scheduler::schedule() {
     if (!nextProcess) return;
 
     Process* oldProcess = current();
+    checkNotElsewhere(nextProcess, __LINE__);
+    Stats::account();   // the time so far to the one leaving
     current() = nextProcess;
     current()->setState(ProcessState::Running);
     current()->getContext()->cr3 = processCR3(current());
@@ -716,6 +883,8 @@ void Scheduler::schedule(InterruptFrame* frame) {
         removeFromReadyQueue(nextProcess);
     }
     
+    checkNotElsewhere(nextProcess, __LINE__);
+    Stats::account();   // the time so far to the one leaving
     current() = nextProcess;
     current()->setState(ProcessState::Running);
     current()->getContext()->cr3 = processCR3(current());
@@ -868,13 +1037,15 @@ void Scheduler::onProcessTerminated(Process* process) {
 }
 
 void Scheduler::wakeExpiredSleepers(uint64_t nowMs) {
+    const uint64_t nowNs = time_get_uptime_ns();
     Process* process = allProcessesHead;
     while (process) {
         if (process->alarmDeadlineMs != 0 && nowMs >= process->alarmDeadlineMs) {
             process->alarmDeadlineMs = process->alarmIntervalMs ? nowMs + process->alarmIntervalMs : 0;
+            process->alarmRequestMs = process->alarmIntervalMs;
             process->sendSignal(SIGALRM);
         }
-        if (process->getState() == ProcessState::Blocked && process->sleepDeadlineReached(nowMs)) {
+        if (process->getState() == ProcessState::Blocked && process->sleepDeadlineReached(nowNs)) {
             process->clearSleep();
             process->setState(ProcessState::Ready);
             addToReadyQueueFront(process);
@@ -884,10 +1055,14 @@ void Scheduler::wakeExpiredSleepers(uint64_t nowMs) {
 }
 
 void Scheduler::wakeAllBlockedProcesses() {
+    wakeChannel(nullptr);
+}
+
+void Scheduler::wakeChannel(const void* a, const void* b) {
     const uint64_t nowMs = time_get_uptime_ms();
     Process* process = allProcessesHead;
     while (process) {
-        if (process->getState() == ProcessState::Blocked) {
+        if (process->getState() == ProcessState::Blocked && (!a || process->waitsOn(a, b))) {
             // A plain sleep, or a futex wait (which may have no deadline), is
             // not for I/O to end.
             if ((process->isSleeping() || process->futex.queued) && !process->wakesOnEvents() &&
@@ -901,6 +1076,80 @@ void Scheduler::wakeAllBlockedProcesses() {
             addToReadyQueue(process);
         }
         process = process->allNext;
+    }
+}
+
+void Scheduler::checkLostWakeups(uint64_t nowMs) {
+    static uint64_t lastCheckMs = 0;
+    static uint32_t found = 0;
+    if (nowMs - lastCheckMs < 2000) return;
+    lastCheckMs = nowMs;
+    for (Process* p = allProcessesHead; p; p = p->allNext) {
+        const Debug::SyscallTrace& trace = p->getSyscallTrace();
+        if (p->getState() != ProcessState::Blocked || !trace.active || nowMs < trace.startMs ||
+            nowMs - trace.startMs < 2000) {
+            continue;
+        }
+        int64_t fd = 0;
+        int16_t revents = 0;
+        if (!p->pollHasReadyFd(&fd, &revents)) continue;
+        found++;
+        if (found <= 20 || found % 100 == 0) {
+            Console& con = Console::get();
+            con.drawText("[hang] tid ");
+            con.drawNumber(p->getPID());
+            con.drawText(" (");
+            con.drawText(p->getName());
+            con.drawText(") asleep in poll for ");
+            con.drawNumber(static_cast<int64_t>(nowMs - trace.startMs));
+            con.drawText(" ms with fd ");
+            con.drawHex(static_cast<uint64_t>(fd));
+            con.drawText(" ready (revents ");
+            con.drawHex(static_cast<uint16_t>(revents));
+            con.drawText("): a lost wake-up, woken now (");
+            con.drawNumber(found);
+            con.drawText(" so far)\n");
+        }
+        p->clearSleep();
+        p->setState(ProcessState::Ready);
+        addToReadyQueue(p);
+    }
+}
+
+void Scheduler::logThreadsOf(Process* proc, const char* why) {
+    static uint32_t dumps = 0;
+    if (!proc) return;
+    const uint64_t now = time_get_uptime_ms();
+    uint32_t threads = 0;
+    uint64_t longest = 0;
+    for (Process* p = allProcessesHead; p; p = p->allNext) {
+        if (p != proc && !p->sharesStateWith(proc)) continue;
+        threads++;
+        const Debug::SyscallTrace& trace = p->getSyscallTrace();
+        if (trace.active && now >= trace.startMs && now - trace.startMs > longest) {
+            longest = now - trace.startMs;
+        }
+    }
+    // A single-threaded program killed while it waits a moment is ordinary (a
+    // parent ending its child); anything else may be stuck.
+    if (threads <= 1 && longest < 2000) return;
+    if (++dumps > 6) return;   // a few per boot: each can be long
+    Console& con = Console::get();
+    con.drawText("[hang] pid ");
+    con.drawNumber(proc->getGroupPID());
+    con.drawText(" (");
+    con.drawText(proc->getName());
+    con.drawText(") ");
+    con.drawText(why);
+    con.drawText(": ");
+    con.drawNumber(threads);
+    con.drawText(" threads\n");
+    uint32_t shown = 0;
+    for (Process* p = allProcessesHead; p && shown < 48; p = p->allNext) {
+        if (p != proc && !p->sharesStateWith(proc)) continue;
+        if (p->getState() == ProcessState::Terminated) continue;
+        p->logStuckState(now);
+        shown++;
     }
 }
 

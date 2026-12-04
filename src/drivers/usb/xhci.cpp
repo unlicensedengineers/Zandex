@@ -11,6 +11,8 @@
 #include <cpu/process/scheduler.hpp>
 #include <common/string.hpp>
 #include <drivers/usb/usb.hpp>
+#include <drivers/hid/hid_report.hpp>
+#include <drivers/audio/audio.hpp>
 #include <graphics/console.hpp>
 #include <interrupts/keyboard.hpp>
 #include <memory/pmm.hpp>
@@ -320,6 +322,13 @@ struct XHCISlotState {
     uint8_t mouseDci;
     uint8_t mouseInterface;
     uint8_t mouseMaxPacket;
+    bool mouseReportProtocol;      // reports read per mouseLayout (else the boot layout)
+    bool mouseWheelLogged;         // the first wheel report logged
+    bool mouseOtherIdLogged;       // the first report of another ID logged
+    uint32_t lastMouseTransferLength;
+    hid::MouseLayout mouseLayout;
+    bool consumerReady;           // a Consumer Control endpoint of its own (g_usbConsumer)
+    uint8_t consumerDci;
     uint64_t inputContextPhys;
     uint64_t outputContextPhys;
     uint64_t ep0RingPhys;
@@ -914,6 +923,9 @@ uint8_t max_endpoint_context_dci(const XHCISlotState& slot, uint8_t dci) {
     if (slot.mouseReady && slot.mouseDci > maxDci) {
         maxDci = slot.mouseDci;
     }
+    if (slot.consumerReady && slot.consumerDci > maxDci) {
+        maxDci = slot.consumerDci;
+    }
     return maxDci;
 }
 
@@ -985,11 +997,12 @@ uint8_t keyboard_key_usage_at(const HIDKeyboardReportLayout& layout, const uint8
     return static_cast<uint8_t>(hid_read_bits(report, reportLength, bitOffset, layout.keyArrayReportSize) & 0xFF);
 }
 
-void log_hid_report_prefix(uint8_t interfaceNumber, const uint8_t* reportDescriptor, uint16_t length) {
+void log_hid_report_prefix(uint8_t interfaceNumber, const uint8_t* reportDescriptor, uint16_t length,
+                           uint16_t limit = 32) {
     log_str("[usb:hid] if=");
     log_dec(interfaceNumber);
     log_str(" report-prefix=");
-    const uint16_t prefixLength = length < 32 ? length : 32;
+    const uint16_t prefixLength = length < limit ? length : limit;
     for (uint16_t i = 0; i < prefixLength; ++i) {
         log_hex(reportDescriptor[i]);
         if (i + 1 < prefixLength) {
@@ -1127,10 +1140,10 @@ HIDKeyboardParseStatus parse_hid_keyboard_report_descriptor(const uint8_t* repor
     if (layout.modifierBitOffset == 0xFFFF) {
         layout.modifierBitOffset = 0;
     }
+    // A bitmap keeps every bit (its usages stay below the modifiers, 0xE0):
+    // a cap at 128 dropped the keys from usage 0x80 on, Volume Up/Down.
     if (!layout.keyBitmap && layout.keyArrayCount > 16) {
         layout.keyArrayCount = 16;
-    } else if (layout.keyBitmap && layout.keyArrayCount > 128) {
-        layout.keyArrayCount = 128;
     }
     layout.valid = true;
     layout.bootProtocol = false;
@@ -1150,6 +1163,16 @@ bool enumerate_hub(XHCIControllerState& state, XHCISlotState& hubSlot);
 bool usbnet_owns_slot(const XHCIControllerState& state, uint8_t slotId);
 void usbnet_transfer_event(XHCIControllerState& state, const XHCITransferRequestBlock& event, uint32_t endpointId,
                            uint32_t code);
+bool usb_audio_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                              const XHCITransferRequestBlock& event, uint32_t code);
+void usb_audio_port_gone(XHCIControllerState& state, uint8_t rootPortId);
+void usb_audio_service();
+bool usb_consumer_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                                 const XHCITransferRequestBlock& event, uint32_t code);
+void usb_consumer_shared_report(XHCIControllerState& state, uint8_t slotId, uint8_t interfaceNumber,
+                                const uint8_t* report, uint32_t length);
+void usb_consumer_slot_reset(XHCIControllerState& state, uint8_t slotId);
+void usb_consumer_port_gone(XHCIControllerState& state, uint8_t rootPortId);
 
 void portsc_write(XHCIControllerState& state, uint8_t portIndex, uint32_t status, uint32_t setBits, uint32_t clearChangeBits) {
     const uint32_t value = (status & XHCI_PORTSC_PRESERVE_MASK) |
@@ -1266,11 +1289,33 @@ void drain_events(XHCIControllerState& state) {
 
     uint32_t drained = 0;
     while (drained < XHCI_EVENT_RING_TRBS) {
-        XHCITransferRequestBlock& event = state.eventRing[state.eventDequeue];
-        const bool cycle = (event.control & XHCI_TRB_CYCLE) != 0;
-        if (cycle != state.eventCycle) {
+        // A copy, and the dequeue moved past it before it is handled: handling
+        // a port change enumerates the port, which drains the ring again from
+        // inside here. Moving on afterwards made that inner drain handle this
+        // event a second time and this one then step past a slot the xHC had
+        // not written yet, so the next event (a replugged device's connect)
+        // was lost and ERDP ran one ahead of the producer.
+        // The cycle bit first, and only then the rest: the xHC writes the
+        // control dword last, so a copy taken before the check could pair a
+        // fresh cycle bit with a stale TRB pointer (a keyboard report that
+        // then matched nothing: a lost key).
+        XHCITransferRequestBlock* slotTrb = &state.eventRing[state.eventDequeue];
+        const uint32_t control =
+            *reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uint8_t*>(slotTrb) + 12);
+        if (((control & XHCI_TRB_CYCLE) != 0) != state.eventCycle) {
             break;
         }
+        asm volatile("" ::: "memory");
+        XHCITransferRequestBlock event = {};
+        event.parameter = *reinterpret_cast<volatile uint64_t*>(slotTrb);
+        event.status = *reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uint8_t*>(slotTrb) + 8);
+        event.control = control;
+        ++state.eventDequeue;
+        if (state.eventDequeue >= XHCI_EVENT_RING_TRBS) {
+            state.eventDequeue = 0;
+            state.eventCycle = !state.eventCycle;
+        }
+        ++drained;
 
         log_event(event);
         if (trb_type(event) == XHCI_TRB_TYPE_COMMAND_COMPLETION_EVENT) {
@@ -1289,8 +1334,12 @@ void drain_events(XHCIControllerState& state) {
                 XHCISlotState& slot = state.slots[slotId];
                 const uint32_t code = trb_completion_code(event);
                 const uint32_t endpointId = (event.control >> XHCI_TRB_ENDPOINT_ID_SHIFT) & 0x1F;
-                if (endpointId != 1 && usbnet_owns_slot(state, slotId)) {
+                if (endpointId != 1 && usb_audio_transfer_event(state, slotId, endpointId, event, code)) {
+                    // an audio stream's isochronous TD (nothing else of this slot's)
+                } else if (endpointId != 1 && usbnet_owns_slot(state, slotId)) {
                     usbnet_transfer_event(state, event, endpointId, code);
+                } else if (endpointId != 1 && usb_consumer_transfer_event(state, slotId, endpointId, event, code)) {
+                    // a Consumer Control report (the volume keys)
                 }
                 // The status stage's event ends a control transfer; so does an
                 // error on any of its TRBs (a STALL in the data stage points
@@ -1309,6 +1358,10 @@ void drain_events(XHCIControllerState& state) {
                 if (slot.mousePending && event_trb_pointer(event) == slot.pendingMouseTransferPhys) {
                     slot.mousePending = false;
                     slot.lastMouseCompletionCode = trb_completion_code(event);
+                    // The bytes that came: the TRB asked for mouseMaxPacket,
+                    // the event has what was left of it.
+                    const uint32_t residual = event.status & 0xFFFFFF;
+                    slot.lastMouseTransferLength = residual < slot.mouseMaxPacket ? slot.mouseMaxPacket - residual : 0;
                     complete_mouse_transfer(state, slot);
                 }
             }
@@ -1325,13 +1378,6 @@ void drain_events(XHCIControllerState& state) {
                 }
             }
         }
-
-        ++state.eventDequeue;
-        if (state.eventDequeue >= XHCI_EVENT_RING_TRBS) {
-            state.eventDequeue = 0;
-            state.eventCycle = !state.eventCycle;
-        }
-        ++drained;
     }
 
     const uint64_t erdp = state.eventRingPhys +
@@ -1544,18 +1590,41 @@ void complete_keyboard_transfer(XHCIControllerState& state, XHCISlotState& slot)
 
     const uint8_t* report = slot.keyboardReport;
     const HIDKeyboardReportLayout& layout = slot.keyboardLayout.valid ? slot.keyboardLayout : boot_keyboard_layout();
+    // A report-protocol keyboard may send its media keys under another
+    // report ID of the same interface (or in the keyboard report itself).
+    if (!layout.bootProtocol) {
+        usb_consumer_shared_report(state, slot.slotId, slot.keyboardInterface, report, slot.keyboardMaxPacket);
+    }
     if (!keyboard_report_matches_id(layout, report, slot.keyboardMaxPacket)) {
         submit_keyboard_transfer(state, slot);
         return;
     }
 
-    // Presses and releases against the previous report.
+    // Presses and releases against the previous report. A bitmap (an NKRO
+    // keyboard: one bit per key) becomes the list of keys it holds, the
+    // first 32: indexing it by position read only its first 32 bits, so the
+    // keys from the 33rd usage on (most letters past the first rows, Volume
+    // Up/Down at 0x80/0x81) never arrived.
     uint8_t oldKeys[32] = {};
     uint8_t newKeys[32] = {};
-    const uint8_t count = layout.keyArrayCount < 32 ? layout.keyArrayCount : 32;
-    for (uint8_t i = 0; i < count; ++i) {
-        oldKeys[i] = keyboard_key_usage_at(layout, slot.lastKeyboardReport, slot.keyboardMaxPacket, i);
-        newKeys[i] = keyboard_key_usage_at(layout, report, slot.keyboardMaxPacket, i);
+    uint8_t count = 0;
+    if (layout.keyBitmap) {
+        uint8_t oldCount = 0;
+        uint8_t newCount = 0;
+        for (uint16_t i = 0; i < layout.keyArrayCount; ++i) {
+            const uint8_t oldUsage = keyboard_key_usage_at(layout, slot.lastKeyboardReport, slot.keyboardMaxPacket,
+                                                           static_cast<uint8_t>(i));
+            const uint8_t newUsage = keyboard_key_usage_at(layout, report, slot.keyboardMaxPacket, static_cast<uint8_t>(i));
+            if (oldUsage && oldCount < 32) oldKeys[oldCount++] = oldUsage;
+            if (newUsage && newCount < 32) newKeys[newCount++] = newUsage;
+        }
+        count = 32;
+    } else {
+        count = layout.keyArrayCount < 32 ? layout.keyArrayCount : 32;
+        for (uint8_t i = 0; i < count; ++i) {
+            oldKeys[i] = keyboard_key_usage_at(layout, slot.lastKeyboardReport, slot.keyboardMaxPacket, i);
+            newKeys[i] = keyboard_key_usage_at(layout, report, slot.keyboardMaxPacket, i);
+        }
     }
     if (Keyboard::get().hidKeyboardReport(keyboard_modifier_byte(layout, slot.lastKeyboardReport, slot.keyboardMaxPacket),
                                           keyboard_modifier_byte(layout, report, slot.keyboardMaxPacket),
@@ -1747,32 +1816,136 @@ void complete_mouse_transfer(XHCIControllerState& state, XHCISlotState& slot) {
         return;
     }
 
-    if (slot.mouseMaxPacket >= 3) {
-        const uint8_t* report = slot.mouseReport;
-        const int8_t dx = static_cast<int8_t>(report[1]);
-        const int8_t dy = static_cast<int8_t>(report[2]);
-        const int8_t wheel = slot.mouseMaxPacket >= 4 ? static_cast<int8_t>(report[3]) : 0;
-        // Every report: one with no motion may still release a button.
-        if (Keyboard::get().injectPointerDelta(report[0], dx, dy, wheel, "[usb:mouse]")) {
-            g_inputActivity = true;
+    const uint32_t length = slot.lastMouseTransferLength;
+    const uint8_t* report = slot.mouseReport;
+    if (length > 0) {
+        // A receiver's other reports (consumer keys under another report ID)
+        // may share the mouse's interface.
+        if (slot.mouseReportProtocol) {
+            usb_consumer_shared_report(state, slot.slotId, slot.mouseInterface, report, length);
+        }
+        static constexpr hid::MouseLayout kBootLayout = hid::bootMouseLayout();
+        const hid::MouseLayout& layout = slot.mouseReportProtocol ? slot.mouseLayout : kBootLayout;
+        const hid::MouseReport r = hid::decodeMouse(layout, report, length);
+        if (!r.spoken) {
+            if (!slot.mouseOtherIdLogged) {
+                slot.mouseOtherIdLogged = true;
+                log_str("[usb:mouse] slot=");
+                log_dec(slot.slotId);
+                log_str(" first report of another ID: ");
+                log_dec(report[0]);
+                log_str(", ");
+                log_dec(length);
+                log_str(" bytes (not the mouse's, logged once)\n");
+            }
+        } else {
+            if (r.wheel != 0 && !slot.mouseWheelLogged) {
+                slot.mouseWheelLogged = true;
+                log_str("[usb:mouse] slot=");
+                log_dec(slot.slotId);
+                log_str(" first wheel report: ");
+                log_str(r.wheel > 0 ? "+" : "-");
+                log_dec(static_cast<uint64_t>(r.wheel > 0 ? r.wheel : -static_cast<int64_t>(r.wheel)));
+                log_str(slot.mouseReportProtocol ? " (report protocol, logged once)\n" : " (boot protocol, logged once)\n");
+            }
+            // Every report: one with no motion may still release a button.
+            if (Keyboard::get().injectPointerDelta(r.buttons, r.x, r.y, r.wheel, "[usb:mouse]")) {
+                g_inputActivity = true;
+            }
         }
     }
 
     submit_mouse_transfer(state, slot);
 }
 
-bool send_hid_mouse_boot_requests(XHCIControllerState& state, XHCISlotState& slot) {
+bool send_hid_set_protocol(XHCIControllerState& state, XHCISlotState& slot, uint16_t protocol) {
     UsbSetupPacket setup = {};
     setup.requestType = 0x21;
     setup.request = USB_REQUEST_SET_PROTOCOL;
-    setup.value = 0;
+    setup.value = protocol;   // 0 boot, 1 report
     setup.index = slot.mouseInterface;
     setup.length = 0;
-    if (!xhci_control_transfer(state, slot, setup, nullptr, 0)) {
+    return xhci_control_transfer(state, slot, setup, nullptr, 0);
+}
+
+void log_mouse_field(const char* name, const hid::MouseField& f, bool bitsWord) {
+    log_str(name);
+    log_str(" ");
+    log_dec(f.bitSize);
+    log_str(bitsWord ? " bits at " : " at ");
+    log_dec(f.bitOffset);
+    if (!f.isSigned) {
+        log_str(" unsigned");
+    }
+}
+
+// "[usb:mouse] slot=1 if=0 report protocol: buttons 3 at bit 0, x 8 bits at
+// 8, y 8 at 16, wheel 8 at 24, no report ID" (offsets in bits after the ID).
+void log_mouse_layout(const XHCISlotState& slot, const hid::MouseLayout& l, const char* how) {
+    log_str("[usb:mouse] slot=");
+    log_dec(slot.slotId);
+    log_str(" if=");
+    log_dec(slot.mouseInterface);
+    log_str(" ");
+    log_str(how);
+    log_str(": buttons ");
+    log_dec(l.buttonCount);
+    if (l.buttonCount > 0 && l.buttons[0].bitSize) {
+        log_str(" at bit ");
+        log_dec(l.buttons[0].bitOffset);
+    }
+    log_str(", ");
+    log_mouse_field("x", l.x, true);
+    log_str(", ");
+    log_mouse_field("y", l.y, false);
+    log_str(", ");
+    if (l.wheel.bitSize) {
+        log_mouse_field("wheel", l.wheel, false);
+    } else {
+        log_str("no wheel");
+    }
+    if (l.pan.bitSize) {
+        log_str(", ");
+        log_mouse_field("pan", l.pan, false);
+    }
+    if (l.usesReportIds) {
+        log_str(", report ID ");
+        log_dec(l.reportId);
+    } else {
+        log_str(", no report ID");
+    }
+    log_str(" (");
+    log_dec((l.reportBits + 7) / 8 + (l.usesReportIds ? 1 : 0));
+    log_str(" bytes)\n");
+}
+
+// Report protocol when the report descriptor has a usable mouse report (the
+// device's default after reset; SET_PROTOCOL(1) makes sure, in case the
+// firmware left it in boot protocol), else boot protocol. A device that
+// refuses SET_PROTOCOL(1) is asked for boot protocol; one that refuses both
+// stays in the report protocol it came up in.
+bool send_hid_mouse_boot_requests(XHCIControllerState& state, XHCISlotState& slot, const hid::MouseLayout* layout) {
+    slot.mouseReportProtocol = false;
+    if (layout) {
+        slot.mouseLayout = *layout;
+        if (send_hid_set_protocol(state, slot, 1)) {
+            slot.mouseReportProtocol = true;
+            log_mouse_layout(slot, *layout, "report protocol");
+        } else if (send_hid_set_protocol(state, slot, 0)) {
+            log_str("[usb:mouse] set report protocol failed; boot protocol\n");
+        } else {
+            slot.mouseReportProtocol = true;
+            log_mouse_layout(slot, *layout, "report protocol (SET_PROTOCOL refused)");
+        }
+    } else if (!send_hid_set_protocol(state, slot, 0)) {
         log_str("[usb:mouse] set boot protocol failed\n");
     }
+    if (!slot.mouseReportProtocol) {
+        static constexpr hid::MouseLayout kBootLayout = hid::bootMouseLayout();
+        log_mouse_layout(slot, kBootLayout, "boot protocol");
+    }
 
-    setup = {};
+    UsbSetupPacket setup = {};
     setup.requestType = 0x21;
     setup.request = USB_REQUEST_SET_IDLE;
     setup.value = 0;
@@ -1791,7 +1964,8 @@ bool configure_mouse_endpoint(
     uint8_t interfaceNumber,
     uint8_t endpointAddress,
     uint16_t maxPacket,
-    uint8_t interval
+    uint8_t interval,
+    const hid::MouseLayout* layout
 ) {
     const uint8_t dci = endpoint_dci(endpointAddress);
     if (dci == 0 || dci >= 32) {
@@ -1800,13 +1974,10 @@ bool configure_mouse_endpoint(
 
     slot.mouseDci = dci;
     slot.mouseInterface = interfaceNumber;
-    slot.mouseMaxPacket = static_cast<uint8_t>((maxPacket & 0x7FF) ? (maxPacket & 0x7FF) : 3);
-    if (slot.mouseMaxPacket < 3) {
-        slot.mouseMaxPacket = 3;
-    }
-    if (slot.mouseMaxPacket > 8) {
-        slot.mouseMaxPacket = 8;
-    }
+    // Report-protocol mice (gaming ones, receivers) send more than the boot
+    // report's 3-4 bytes; a full-speed interrupt packet is at most 64.
+    const uint16_t packet = static_cast<uint16_t>((maxPacket & 0x7FF) ? (maxPacket & 0x7FF) : 3);
+    slot.mouseMaxPacket = static_cast<uint8_t>(packet < 3 ? 3 : packet > 64 ? 64 : packet);
     if (interval == 0) {
         interval = 10;
     }
@@ -1842,7 +2013,7 @@ bool configure_mouse_endpoint(
         return false;
     }
 
-    send_hid_mouse_boot_requests(state, slot);
+    send_hid_mouse_boot_requests(state, slot, layout);
 
     slot.mouseReady = true;
     log_str("[usb:mouse] ready slot=");
@@ -1906,6 +2077,7 @@ bool allocate_slot_resources(
     uint8_t slotId,
     const XHCIEnumerationTarget& target
 ) {
+    usb_consumer_slot_reset(state, slotId);   // a stale one from an earlier device
     slot = {};
     slot.allocated = true;
     slot.slotId = slotId;
@@ -2544,6 +2716,418 @@ uint32_t ring_index_of(const XHCIRing& ring, uint64_t trbPhys) {
     return index < XHCI_TRANSFER_RING_TRBS - 1 ? static_cast<uint32_t>(index) : UINT32_MAX;
 }
 
+// ---------------------------------------------------------------------------
+// Consumer Control: the media keys of USB keyboards (Mute, Volume Up/Down,
+// play/pause, ..., and whatever a keyboard's firmware makes of Fn+key), of
+// headsets' buttons and media remotes. A boot keyboard's own reports cannot
+// carry them, so they come on a HID interface of their own (most keyboards'
+// second one) or, on a keyboard without a boot interface, under a report ID
+// of the keyboard's reports. Enumeration reads each such interface's report
+// descriptor (hid::parseConsumerControl, include/drivers/hid/hid_report.hpp)
+// and, for one with consumer fields, polls its interrupt-IN endpoint like
+// the keyboard's, or reads the keyboard's own reports
+// (usb_consumer_shared_report; a mouse's too). Each report is diffed against the keys
+// held: Mute, Volume Increment and Volume Decrement go to Keyboard::keyChanged
+// as KeyMute/KeyVolumeUp/KeyVolumeDown (repeat and the desktop follow from
+// there), every other usage pressed is logged ("[usb:hid] ... consumer usage
+// 0x00cd pressed", at most USB_CONSUMER_LOGS_PER_WINDOW lines per window), so
+// a keyboard's log says what its keys send. Releases are not logged.
+// Everything runs under the big kernel lock; the event path never issues
+// commands, so an endpoint that halts (STALL) stays quiet until the device
+// is enumerated again.
+// ---------------------------------------------------------------------------
+
+constexpr uint8_t USB_CONSUMER_MAX = 4;
+constexpr uint8_t USB_CONSUMER_MAX_ERRORS = 8;
+constexpr uint16_t USB_CONSUMER_MAX_PACKET = 1024;   // the report buffer is a page
+constexpr uint64_t USB_CONSUMER_LOG_WINDOW_MS = 10000;
+constexpr uint8_t USB_CONSUMER_LOGS_PER_WINDOW = 20;
+
+struct UsbConsumerHeld {
+    uint16_t usage;
+    uint8_t reportId;
+};
+
+struct UsbConsumerControl {
+    bool active;
+    bool ownEndpoint;          // false: the reports come in the keyboard's (same interface)
+    bool pending;
+    XHCIControllerState* controller;
+    uint8_t slotId;
+    uint8_t rootPortId;
+    uint8_t interfaceNumber;
+    uint8_t dci;
+    uint8_t errors;            // transfer errors in a row
+    uint8_t heldCount;
+    uint8_t mappedSeen;        // the mapped keys logged once each (bit per key)
+    uint16_t maxPacket;
+    uint64_t pendingPhys;
+    XHCIRing ring;
+    uint8_t* report;
+    uint64_t reportPhys;
+    UsbConsumerHeld held[hid::kMaxPressed];
+    uint64_t logWindowMs;
+    uint8_t logsInWindow;
+    uint32_t logsDropped;
+    hid::ConsumerLayout layout;
+};
+
+UsbConsumerControl g_usbConsumer[USB_CONSUMER_MAX] = {};
+
+void log_hex4(uint16_t value) {
+    static constexpr char digits[] = "0123456789abcdef";
+    char text[7] = {'0', 'x', digits[(value >> 12) & 0xF], digits[(value >> 8) & 0xF], digits[(value >> 4) & 0xF],
+                    digits[value & 0xF], 0};
+    log_str(text);
+}
+
+const char* usb_consumer_key_name(uint16_t usage) {
+    switch (usage) {
+    case hid::kUsageMute: return "mute";
+    case hid::kUsageVolumeIncrement: return "volume-up";
+    case hid::kUsageVolumeDecrement: return "volume-down";
+    default: return nullptr;
+    }
+}
+
+// One line per press. A mapped key is logged the first time only (it shows
+// the path works); an unmapped one every time, within the window's budget.
+void usb_consumer_log_press(UsbConsumerControl& c, uint16_t usage) {
+    const char* name = usb_consumer_key_name(usage);
+    if (name) {
+        const uint8_t bit = static_cast<uint8_t>(usage == hid::kUsageMute ? 1 : usage == hid::kUsageVolumeIncrement ? 2 : 4);
+        if (c.mappedSeen & bit) {
+            return;
+        }
+        c.mappedSeen |= bit;
+    }
+    const uint64_t now = time_get_uptime_ms();
+    if (now - c.logWindowMs >= USB_CONSUMER_LOG_WINDOW_MS || now < c.logWindowMs) {
+        c.logWindowMs = now;
+        c.logsInWindow = 0;
+    }
+    if (c.logsInWindow >= USB_CONSUMER_LOGS_PER_WINDOW) {
+        ++c.logsDropped;
+        return;
+    }
+    ++c.logsInWindow;
+    log_str("[usb:hid] slot=");
+    log_dec(c.slotId);
+    log_str(" if=");
+    log_dec(c.interfaceNumber);
+    log_str(" consumer usage ");
+    log_hex4(usage);
+    log_str(" pressed");
+    if (name) {
+        log_str(" (");
+        log_str(name);
+        log_str(" key, logged once)");
+    }
+    if (c.logsDropped) {
+        log_str(" [");
+        log_dec(c.logsDropped);
+        log_str(" presses not logged before]");
+        c.logsDropped = 0;
+    }
+    log_str("\n");
+}
+
+void usb_consumer_release_all(UsbConsumerControl& c) {
+    for (uint8_t i = 0; i < c.heldCount; ++i) {
+        const uint16_t key = hid::consumerKeyCode(c.held[i].usage);
+        if (key != KeyNone) {
+            Keyboard::get().keyChanged(key, false, "[usb:consumer]");
+        }
+    }
+    c.heldCount = 0;
+}
+
+// One report against the keys held: releases first, then presses, only for
+// the usages of this report's ID.
+void usb_consumer_apply(UsbConsumerControl& c, const uint8_t* report, uint32_t length) {
+    const hid::ConsumerPressed pressed = hid::decodeConsumerControl(c.layout, report, length);
+    if (!pressed.spoken) {
+        return;
+    }
+    auto inReport = [&pressed](uint16_t usage) {
+        for (uint8_t i = 0; i < pressed.count; ++i) {
+            if (pressed.usages[i] == usage) return true;
+        }
+        return false;
+    };
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < c.heldCount; ++i) {
+        const UsbConsumerHeld held = c.held[i];
+        if (held.reportId != pressed.reportId || inReport(held.usage)) {
+            c.held[kept++] = held;
+            continue;
+        }
+        const uint16_t key = hid::consumerKeyCode(held.usage);
+        if (key != KeyNone) {
+            Keyboard::get().keyChanged(key, false, "[usb:consumer]");
+            g_inputActivity = true;
+        }
+    }
+    c.heldCount = kept;
+    for (uint8_t i = 0; i < pressed.count; ++i) {
+        const uint16_t usage = pressed.usages[i];
+        bool held = false;
+        for (uint8_t h = 0; h < c.heldCount && !held; ++h) {
+            held = c.held[h].usage == usage;
+        }
+        if (held || c.heldCount >= hid::kMaxPressed) {
+            continue;   // already down (perhaps from another report), or no room to track its release
+        }
+        c.held[c.heldCount++] = {usage, pressed.reportId};
+        usb_consumer_log_press(c, usage);
+        const uint16_t key = hid::consumerKeyCode(usage);
+        if (key != KeyNone) {
+            Keyboard::get().keyChanged(key, true, "[usb:consumer]");
+            g_inputActivity = true;
+        }
+    }
+}
+
+void usb_consumer_submit(UsbConsumerControl& c) {
+    if (!c.active || !c.ownEndpoint || c.pending || !c.report || !c.ring.trbs) {
+        return;
+    }
+    memset(c.report, 0, c.maxPacket);
+    XHCITransferRequestBlock trb = {};
+    trb.parameter = c.reportPhys;
+    trb.status = c.maxPacket;
+    trb.control = (XHCI_TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) | XHCI_TRB_ISP | XHCI_TRB_IOC;
+    c.pendingPhys = ring_trb_phys(c.ring, ring_enqueue(c.ring, trb));
+    c.pending = true;
+    asm volatile("" ::: "memory");
+    mmio_write32(c.controller->doorbellBase, c.slotId * 4, c.dci);
+}
+
+bool usb_consumer_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                                 const XHCITransferRequestBlock& event, uint32_t code) {
+    for (UsbConsumerControl& c : g_usbConsumer) {
+        if (!c.active || !c.ownEndpoint || c.controller != &state || c.slotId != slotId || c.dci != endpointId) {
+            continue;
+        }
+        if (!c.pending || event_trb_pointer(event) != c.pendingPhys) {
+            return true;   // this endpoint's, but not the TRB in flight (a stop)
+        }
+        c.pending = false;
+        if (code == XHCI_COMPLETION_SUCCESS || code == XHCI_COMPLETION_SHORT_PACKET) {
+            const uint32_t residual = event.status & XHCI_TRANSFER_EVENT_LENGTH_MASK;
+            c.errors = 0;
+            usb_consumer_apply(c, c.report, residual < c.maxPacket ? c.maxPacket - residual : 0);
+        } else {
+            ++c.errors;
+            log_str("[usb:hid] slot=");
+            log_dec(slotId);
+            log_str(" consumer control interrupt cc=");
+            log_dec(code);
+            log_str("(");
+            log_str(completion_code_name(code));
+            log_str(")");
+            if (c.errors >= USB_CONSUMER_MAX_ERRORS) {
+                // Do not keep a failing endpoint busy (and the log full).
+                log_str(", giving up on it\n");
+                usb_consumer_release_all(c);
+                c.active = false;
+                state.slots[slotId].consumerReady = false;
+                return true;
+            }
+            log_str("\n");
+        }
+        usb_consumer_submit(c);
+        return true;
+    }
+    return false;
+}
+
+// A report from a keyboard or mouse whose consumer fields share its
+// interface (a receiver's mouse interface carries its keyboard's media keys).
+void usb_consumer_shared_report(XHCIControllerState& state, uint8_t slotId, uint8_t interfaceNumber,
+                                const uint8_t* report, uint32_t length) {
+    for (UsbConsumerControl& c : g_usbConsumer) {
+        if (c.active && !c.ownEndpoint && c.controller == &state && c.slotId == slotId &&
+            c.interfaceNumber == interfaceNumber) {
+            usb_consumer_apply(c, report, length);
+        }
+    }
+}
+
+void usb_consumer_slot_reset(XHCIControllerState& state, uint8_t slotId) {
+    for (UsbConsumerControl& c : g_usbConsumer) {
+        if (c.active && c.controller == &state && c.slotId == slotId) {
+            usb_consumer_release_all(c);
+            c.active = false;
+            c.pending = false;
+        }
+    }
+}
+
+// The device is gone (or being enumerated again): keys it held are let go,
+// or a volume key held while it was pulled out would repeat for good.
+void usb_consumer_port_gone(XHCIControllerState& state, uint8_t rootPortId) {
+    for (UsbConsumerControl& c : g_usbConsumer) {
+        if (c.active && c.controller == &state && c.rootPortId == rootPortId) {
+            usb_consumer_release_all(c);
+            c.active = false;
+            c.pending = false;
+            state.slots[c.slotId].consumerReady = false;
+        }
+    }
+}
+
+// Where one of the mapped keys is, for the log.
+void log_consumer_key_source(const hid::ConsumerLayout& layout, uint16_t usage) {
+    log_str(usb_consumer_key_name(usage));
+    for (uint8_t i = 0; i < layout.bitCount; ++i) {
+        if (layout.bits[i].usage == usage) {
+            log_str(" bit ");
+            log_dec(layout.bits[i].bitOffset);
+            log_str(" of report ");
+            log_dec(layout.bits[i].reportId);
+            return;
+        }
+    }
+    log_str(hid::hasUsage(layout, usage) ? " in an array" : " absent");
+}
+
+void log_consumer_layout(const XHCISlotState& slot, uint8_t interfaceNumber, const hid::ConsumerLayout& layout) {
+    log_str("[usb:hid] slot=");
+    log_dec(slot.slotId);
+    log_str(" if=");
+    log_dec(interfaceNumber);
+    log_str(" consumer control: ");
+    log_consumer_key_source(layout, hid::kUsageMute);
+    log_str(", ");
+    log_consumer_key_source(layout, hid::kUsageVolumeIncrement);
+    log_str(", ");
+    log_consumer_key_source(layout, hid::kUsageVolumeDecrement);
+    log_str("; ");
+    log_dec(layout.bitCount);
+    log_str(" button usages");
+    for (uint8_t i = 0; i < layout.arrayCount; ++i) {
+        const hid::ConsumerArray& a = layout.arrays[i];
+        log_str(", array report ");
+        log_dec(a.reportId);
+        log_str(" ");
+        log_dec(a.count);
+        log_str("x");
+        log_dec(a.size);
+        log_str(" bits values ");
+        log_dec(static_cast<uint64_t>(a.logicalMinimum < 0 ? 0 : a.logicalMinimum));
+        log_str("..");
+        log_dec(static_cast<uint64_t>(a.logicalMaximum < 0 ? 0 : a.logicalMaximum));
+    }
+    log_str(layout.usesReportIds ? "; report IDs\n" : "\n");
+}
+
+// Starts reading a Consumer Control interface: on its own interrupt-IN
+// endpoint (configured as the keyboard's is, Max ESIT Payload included), or
+// in the keyboard's reports (`shared`).
+bool setup_usb_consumer(XHCIControllerState& state, XHCISlotState& slot, uint8_t interfaceNumber,
+                        uint8_t endpointAddress, uint16_t maxPacket, uint8_t interval,
+                        const hid::ConsumerLayout& layout, bool shared) {
+    UsbConsumerControl* entry = nullptr;
+    for (UsbConsumerControl& c : g_usbConsumer) {
+        if (!c.active) {
+            entry = &c;
+            break;
+        }
+    }
+    if (!entry) {
+        log_str("[usb:hid] no room for another consumer control interface\n");
+        return false;
+    }
+    UsbConsumerControl& c = *entry;
+    // The ring and report pages of an earlier device are used again.
+    XHCIRing ring = c.ring;
+    uint8_t* report = c.report;
+    const uint64_t reportPhys = c.reportPhys;
+    c = {};
+    c.ring = ring;
+    c.report = report;
+    c.reportPhys = reportPhys;
+    c.controller = &state;
+    c.slotId = slot.slotId;
+    c.rootPortId = slot.rootPortId;
+    c.interfaceNumber = interfaceNumber;
+    c.ownEndpoint = !shared;
+    c.layout = layout;
+    log_consumer_layout(slot, interfaceNumber, layout);
+
+    if (shared) {
+        c.active = true;
+        log_str("[usb:hid] slot=");
+        log_dec(slot.slotId);
+        log_str(" consumer control read from if=");
+        log_dec(interfaceNumber);
+        log_str("'s own reports (keyboard or mouse)\n");
+        return true;
+    }
+
+    const uint8_t dci = endpoint_dci(endpointAddress);
+    if (dci < 2 || dci >= 32) {
+        return false;
+    }
+    c.dci = dci;
+    c.maxPacket = static_cast<uint16_t>(maxPacket & 0x7FF);
+    if (c.maxPacket == 0) c.maxPacket = 8;
+    if (c.maxPacket > USB_CONSUMER_MAX_PACKET) c.maxPacket = USB_CONSUMER_MAX_PACKET;
+    if (!c.ring.trbs) {
+        if (!ring_allocate(c.ring)) {
+            log_str("[usb:hid] consumer control ring allocation failed\n");
+            return false;
+        }
+    } else {
+        memset(c.ring.trbs, 0, XHCI_TRANSFER_RING_TRBS * sizeof(XHCITransferRequestBlock));
+        c.ring.enqueue = 0;
+        c.ring.cycle = true;
+        auto& link = c.ring.trbs[XHCI_TRANSFER_RING_TRBS - 1];
+        link.parameter = c.ring.phys;
+        link.control = (XHCI_TRB_TYPE_LINK << XHCI_TRB_TYPE_SHIFT) | XHCI_LINK_TOGGLE_CYCLE;
+    }
+    if (!c.report) {
+        c.report = reinterpret_cast<uint8_t*>(alloc_dma_pages(1, c.reportPhys));
+        if (!c.report) {
+            log_str("[usb:hid] consumer control report allocation failed\n");
+            return false;
+        }
+    }
+
+    memset(slot.inputContext, 0, slot.inputContextPages * PMM::PAGE_SIZE);
+    auto* control = input_control_context(state, slot);
+    control[1] = (1U << 0) | (1U << dci);
+    populate_slot_context(state, slot, max_endpoint_context_dci(slot, dci));
+    auto* endpoint = input_endpoint_context(state, slot, dci);
+    memset(endpoint, 0, state.contextSize);
+    endpoint[0] = static_cast<uint32_t>(xhci_interrupt_interval(slot.speedId, interval ? interval : 10)) << 16;
+    endpoint[1] = (3U << 1) |
+        (static_cast<uint32_t>(XHCI_ENDPOINT_TYPE_INTERRUPT_IN) << 3) |
+        (static_cast<uint32_t>(c.maxPacket) << 16);
+    endpoint[2] = static_cast<uint32_t>(c.ring.phys | 1U);
+    endpoint[3] = static_cast<uint32_t>(c.ring.phys >> 32);
+    endpoint[4] = c.maxPacket | (static_cast<uint32_t>(c.maxPacket) << 16);   // average TRB length, Max ESIT Payload
+    if (!command_configure_endpoint(state, slot.slotId, slot.inputContextPhys, false)) {
+        log_str("[usb:hid] consumer control configure endpoint failed\n");
+        return false;
+    }
+    // No SET_IDLE: a consumer interface reports on change by default, and
+    // the diff ignores repeats of the same report anyway.
+    slot.consumerDci = dci;
+    slot.consumerReady = true;
+    c.active = true;
+    log_str("[usb:hid] slot=");
+    log_dec(slot.slotId);
+    log_str(" consumer control ready dci=");
+    log_dec(dci);
+    log_str(" max=");
+    log_dec(c.maxPacket);
+    log_str("\n");
+    usb_consumer_submit(c);
+    return true;
+}
+
 struct UsbEcmFunction {
     uint8_t configValue;
     uint8_t controlInterface;
@@ -3055,6 +3639,1479 @@ bool usbnet_owns_slot(const XHCIControllerState& state, uint8_t slotId) {
     return g_usbnet.ready && g_usbnet.controller == &state && g_usbnet.slotId == slotId;
 }
 
+// ---------------------------------------------------------------------------
+// USB Audio Class 1 playback (audio plan step 6: the Jabra EVOLVE 20 headset,
+// QEMU's usb-audio). Enumeration finds the class's streaming interface with
+// an isochronous OUT endpoint, reads the AudioControl interface's terminals
+// and units (the feature unit on the output path is the hardware volume) and
+// every alternate setting's format, and registers the function as an audio
+// device (Audio::registerDevice, built in, so no .idrv indirection).
+//
+// The stream: open picks the alternate setting for the format, adds the
+// endpoint (Configure Endpoint), SET_INTERFACE, and SET_CUR of the sampling
+// frequency when the endpoint has that control. The kernel's PCM ring is
+// played through a transfer ring of isochronous TDs, one per service
+// interval of the endpoint (1 ms at full speed: 192 bytes at 48 kHz stereo),
+// each reading its bytes straight out of the PCM ring (a TD crossing the
+// ring's end or a 64 KiB boundary takes a second TRB). TDs cover at most one
+// lap of the ring ahead of what has completed and are queued again as they
+// complete, so the stream never stops; the TD that ends a period asks for an
+// interrupt (IOC), whose event moves the position and calls
+// Audio::periodInterrupt. Every TD is "as soon as possible" (SIA): the xHC
+// schedules each one service interval after the one before.
+//
+// Hot-plug: a port that changes (unplugged, or connected again) drops the
+// audio device on it (Audio::unregisterDevice, Disable Slot), and the next
+// enumeration registers it again with the same context, so its slot in the
+// registry comes back. Everything runs under the big kernel lock; the event
+// path (usb_audio_transfer_event, inside drain_events) never issues commands.
+// ---------------------------------------------------------------------------
+
+constexpr uint8_t USB_CLASS_AUDIO = 0x01;
+constexpr uint8_t USB_AUDIO_SUBCLASS_CONTROL = 0x01;
+constexpr uint8_t USB_AUDIO_SUBCLASS_STREAMING = 0x02;
+constexpr uint8_t USB_DESCRIPTOR_CS_ENDPOINT = 0x25;
+constexpr uint8_t USB_ENDPOINT_TYPE_ISOCH = 0x01;
+constexpr uint8_t UAC_HEADER = 0x01;
+constexpr uint8_t UAC_INPUT_TERMINAL = 0x02;
+constexpr uint8_t UAC_OUTPUT_TERMINAL = 0x03;
+constexpr uint8_t UAC_MIXER_UNIT = 0x04;
+constexpr uint8_t UAC_SELECTOR_UNIT = 0x05;
+constexpr uint8_t UAC_FEATURE_UNIT = 0x06;
+constexpr uint8_t UAC_PROCESSING_UNIT = 0x07;
+constexpr uint8_t UAC_EXTENSION_UNIT = 0x08;
+constexpr uint8_t UAC_AS_GENERAL = 0x01;
+constexpr uint8_t UAC_FORMAT_TYPE = 0x02;
+constexpr uint8_t UAC_EP_GENERAL = 0x01;
+constexpr uint8_t UAC_SET_CUR = 0x01;
+constexpr uint8_t UAC_GET_CUR = 0x81;
+constexpr uint8_t UAC_GET_MIN = 0x82;
+constexpr uint8_t UAC_GET_MAX = 0x83;
+constexpr uint8_t UAC_GET_RES = 0x84;
+constexpr uint8_t UAC_FU_MUTE = 0x01;
+constexpr uint8_t UAC_FU_VOLUME = 0x02;
+constexpr uint8_t UAC_EP_SAMPLING_FREQ = 0x01;   // control selector, and bit 0 of the CS endpoint's bmAttributes
+constexpr uint16_t UAC_FORMAT_PCM = 0x0001;
+constexpr uint8_t XHCI_ENDPOINT_TYPE_ISOCH_OUT = 1;
+constexpr uint32_t XHCI_TRB_TYPE_ISOCH = 5;
+constexpr uint32_t XHCI_TRB_TYPE_DISABLE_SLOT_COMMAND = 10;
+constexpr uint32_t XHCI_TRB_CHAIN = 1u << 4;
+constexpr uint32_t XHCI_TRB_SIA = 1u << 31;
+constexpr uint32_t XHCI_COMPLETION_RING_UNDERRUN = 14;
+constexpr uint32_t XHCI_COMPLETION_RING_OVERRUN = 15;
+constexpr uint32_t XHCI_COMPLETION_MISSED_SERVICE = 23;
+constexpr uint32_t XHCI_COMPLETION_STOPPED_SHORT = 28;
+
+constexpr uint32_t UAUDIO_DEVICES = 2;          // headsets at once (contexts kept for replugs)
+constexpr uint32_t UAUDIO_MAX_ALTS = 8;
+constexpr uint32_t UAUDIO_MAX_RATES = 8;
+constexpr uint32_t UAUDIO_MAX_ENTITIES = 24;
+constexpr uint32_t UAUDIO_MAX_SOURCES = 4;
+constexpr uint32_t UAUDIO_RING_TRBS = 512;      // two pages; the last entry is the link
+constexpr uint32_t UAUDIO_MAX_TDS = 448;        // TDs in flight
+constexpr uint32_t UAUDIO_TD_MAX_TRBS = 3;      // ring end + a 64 KiB boundary
+constexpr uint64_t UAUDIO_STALL_MS = 1000;      // no completion this long while running: restart
+
+// A terminal or unit of the AudioControl interface.
+struct UacEntity {
+    uint8_t id;
+    uint8_t subtype;
+    uint16_t terminalType;   // terminals
+    uint8_t channels;        // input terminals
+    uint8_t sourceCount;
+    uint8_t sources[UAUDIO_MAX_SOURCES];
+    uint8_t controlCount;    // feature units: bmaControls entries (master, then each channel)
+    uint16_t controls[9];
+};
+
+// An alternate setting of a streaming interface that has an OUT data endpoint.
+struct UacAlt {
+    uint8_t interface;
+    uint8_t alternate;
+    uint8_t terminalLink;
+    uint16_t formatTag;
+    uint8_t formatType;
+    uint8_t channels;
+    uint8_t subframe;        // bytes per sample
+    uint8_t bits;
+    bool continuous;         // a range rates[0]..rates[1] rather than a list
+    uint8_t rateCount;
+    uint32_t rates[UAUDIO_MAX_RATES];
+    uint8_t endpoint;
+    uint8_t endpointAttributes;
+    uint16_t maxPacket;      // bytes per transaction
+    uint8_t transactions;    // per service interval (high speed: 1 + additional)
+    uint8_t interval;        // bInterval
+    uint8_t synchAddress;
+    uint8_t feedbackEndpoint;
+    uint8_t csAttributes;    // the class-specific endpoint's bmAttributes
+};
+
+struct UacParse {
+    bool haveControl;
+    uint8_t acInterface;
+    uint16_t adc;
+    uint8_t entityCount;
+    UacEntity entities[UAUDIO_MAX_ENTITIES];
+    uint8_t altCount;
+    UacAlt alts[UAUDIO_MAX_ALTS];
+};
+
+struct UacTd {
+    uint16_t firstTrb;
+    uint8_t trbs;
+    uint64_t endBytes;       // stream bytes queued up to the end of this TD
+};
+
+// One audio function. Plain storage: contexts stay valid for good (the audio
+// registry keeps them), and a replugged headset gets its old one back.
+struct UsbAudioDevice {
+    bool used;
+    bool present;
+    uint32_t attachCount;
+    XHCIControllerState* controller;
+    uint8_t slotId;
+    uint8_t rootPortId;
+    uint8_t speedId;
+    uint16_t vendor;
+    uint16_t product;
+    char serial[32];
+    char label[64];
+
+    uint8_t acInterface;
+    uint8_t altCount;
+    UacAlt alts[UAUDIO_MAX_ALTS];
+    uint8_t featureUnit;     // 0: none
+    bool masterVolume;
+    bool masterMute;
+    uint16_t channelVolume;  // bit N: channel N has its own volume
+    uint16_t channelMute;
+    uint8_t volumeChannel;   // the channel volumes are read from (0: master)
+    bool hasVolume;
+    bool hasMute;
+    int32_t volMin;
+    int32_t volMax;
+    int32_t volRes;          // the step the driver uses (1/256 dB)
+    uint32_t volSteps;
+    int32_t volStepCentiDb;
+    uint32_t volZeroStep;
+    uint32_t volStep;
+    bool muted;
+
+    // The stream.
+    bool open;
+    bool running;
+    bool epConfigured;
+    bool needsRestart;
+    uint32_t openAttach;     // attachCount when it was opened
+    uint8_t altIndex;
+    uint8_t dci;
+    uint32_t rate;
+    uint32_t channels;
+    uint32_t frameBytes;
+    uint32_t periodBytes;
+    uint32_t ringBytes;
+    uint32_t tdsPerSecond;
+    uint8_t* ring;
+    uint64_t ringPhys;
+    uint32_t ringPages;
+    XHCITransferRequestBlock* trbs;
+    uint64_t trbsPhys;
+    uint32_t enqueue;
+    bool cycle;
+    UacTd tds[UAUDIO_MAX_TDS];
+    uint32_t tdHead;
+    uint32_t tdCount;
+    uint32_t trbsInFlight;
+    uint64_t frac;           // rate remainder carried from TD to TD
+    uint64_t queuedBytes;
+    uint64_t doneBytes;
+    uint64_t periods;
+    uint64_t lastEventMs;
+    uint64_t underruns;
+    uint64_t missed;
+    uint64_t errors;
+    uint64_t restarts;
+};
+
+UsbAudioDevice g_usbAudio[UAUDIO_DEVICES] = {};
+
+// One log line, written at once (other CPUs' lines do not split it).
+struct UaLine {
+    char text[224];
+    size_t n = 0;
+
+    UaLine() { s("[usb-audio] "); }
+    UaLine& s(const char* t) {
+        while (t && *t && n + 2 < sizeof(text)) text[n++] = *t++;
+        return *this;
+    }
+    UaLine& d(uint64_t v) {
+        char digits[21];
+        int i = 20;
+        digits[i] = '\0';
+        do {
+            digits[--i] = static_cast<char>('0' + v % 10);
+            v /= 10;
+        } while (v);
+        return s(&digits[i]);
+    }
+    UaLine& i(int64_t v) {
+        if (v < 0) {
+            s("-");
+            return d(static_cast<uint64_t>(-v));
+        }
+        return d(static_cast<uint64_t>(v));
+    }
+    UaLine& hex(uint64_t v, int digits) {
+        static constexpr char kDigits[] = "0123456789abcdef";
+        s("0x");
+        for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+            const char c[2] = {kDigits[(v >> shift) & 0xF], 0};
+            s(c);
+        }
+        return *this;
+    }
+    // A value in hundredths, as "-12.50".
+    UaLine& centi(int64_t v) {
+        if (v < 0) {
+            s("-");
+            v = -v;
+        }
+        d(static_cast<uint64_t>(v / 100));
+        s(".");
+        const char c[3] = {static_cast<char>('0' + v % 100 / 10), static_cast<char>('0' + v % 10), 0};
+        return s(c);
+    }
+    // A UAC volume (1/256 dB) as dB.
+    UaLine& db(int32_t v) { return centi(static_cast<int64_t>(v) * 100 / 256).s(" dB"); }
+    void end() {
+        text[n++] = '\n';
+        text[n] = '\0';
+        Cereal::get().write(text);
+    }
+};
+
+uint32_t uac_u24(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
+}
+
+const char* uac_terminal_name(uint16_t type) {
+    switch (type) {
+        case 0x0101: return "USB streaming";
+        case 0x0201: return "microphone";
+        case 0x0204: return "headset microphone";
+        case 0x0301: return "speaker";
+        case 0x0302: return "headphones";
+        case 0x0402: return "headset";
+        case 0x0403: return "speakerphone";
+        default: break;
+    }
+    switch (type >> 8) {
+        case 0x01: return "USB";
+        case 0x02: return "input";
+        case 0x03: return "output";
+        case 0x04: return "bidirectional";
+        case 0x05: return "telephony";
+        case 0x06: return "external";
+        case 0x07: return "embedded";
+        default: return "unknown";
+    }
+}
+
+const char* uac_sync_name(uint8_t attributes) {
+    switch ((attributes >> 2) & 3) {
+        case 0: return "none";
+        case 1: return "asynchronous";
+        case 2: return "adaptive";
+        default: return "synchronous";
+    }
+}
+
+// The xHCI Interval of an isochronous endpoint: 2^Interval microframes
+// (xHCI 6.2.3.6; Linux's xhci_parse_exponent_interval). bInterval is an
+// exponent at full and high speed alike, in frames at full speed.
+uint8_t uac_xhci_interval(uint8_t speedId, uint8_t bInterval) {
+    uint8_t exponent = static_cast<uint8_t>((bInterval < 1 ? 1 : bInterval > 16 ? 16 : bInterval) - 1);
+    if (speedId == 1) {
+        exponent = static_cast<uint8_t>(exponent + 3);   // full speed: 1 frame = 2^3 microframes
+    }
+    return exponent > 15 ? 15 : exponent;
+}
+
+bool uac_alt_usable(const UacAlt& alt) {
+    return alt.endpoint && alt.formatTag == UAC_FORMAT_PCM && alt.formatType == 1 && alt.subframe == 2 &&
+        alt.bits == 16 && alt.channels >= 1 && alt.rateCount > 0 && alt.maxPacket > 0;
+}
+
+bool uac_alt_has_rate(const UacAlt& alt, uint32_t rate) {
+    if (alt.continuous) {
+        return alt.rateCount >= 2 && rate >= alt.rates[0] && rate <= alt.rates[1];
+    }
+    for (uint8_t i = 0; i < alt.rateCount; ++i) {
+        if (alt.rates[i] == rate) return true;
+    }
+    return false;
+}
+
+void uac_log_alt(const UacAlt& alt, bool hasEndpoint, uint8_t speedId) {
+    UaLine line;
+    line.s("streaming interface ").d(alt.interface).s(" alt ").d(alt.alternate).s(": ");
+    if (!hasEndpoint) {
+        line.s("no data endpoint").s(alt.alternate == 0 ? " (zero bandwidth)" : "").end();
+        return;
+    }
+    if (alt.formatTag == UAC_FORMAT_PCM) {
+        line.s("PCM");
+    } else {
+        line.s("format ").hex(alt.formatTag, 4);
+    }
+    line.s(" type ").d(alt.formatType).s(", ").d(alt.channels).s(" ch, ").d(alt.subframe).s("-byte subframes, ")
+        .d(alt.bits).s(" bits, ");
+    if (alt.continuous && alt.rateCount >= 2) {
+        line.d(alt.rates[0]).s("-").d(alt.rates[1]).s(" Hz");
+    } else {
+        for (uint8_t r = 0; r < alt.rateCount; ++r) line.s(r ? "/" : "").d(alt.rates[r]);
+        line.s(" Hz");
+    }
+    line.s(", terminal ").d(alt.terminalLink).end();
+    const uint32_t microframes = 1u << uac_xhci_interval(speedId, alt.interval);
+    UaLine ep;
+    ep.s("  endpoint ").hex(alt.endpoint, 2).s((alt.endpoint & USB_ENDPOINT_IN) ? " in" : " out")
+        .s(", isochronous, ").d(alt.maxPacket).s(" B x").d(alt.transactions).s(" every ").d(microframes * 125)
+        .s(" us (bInterval ").d(alt.interval).s("), sync ").s(uac_sync_name(alt.endpointAttributes))
+        .s(", sampling-frequency control ").s((alt.csAttributes & UAC_EP_SAMPLING_FREQ) ? "yes" : "no");
+    if (alt.feedbackEndpoint || alt.synchAddress) {
+        ep.s(", feedback endpoint ").hex(alt.feedbackEndpoint ? alt.feedbackEndpoint : alt.synchAddress, 2)
+            .s(" (not read: nominal packet sizes)");
+    }
+    ep.s((alt.endpoint & USB_ENDPOINT_IN) ? " - capture, not used"
+         : uac_alt_usable(alt)            ? ""
+                                          : " - not playable here (16-bit PCM only)")
+        .end();
+}
+
+// Reads the audio function's descriptors out of the configuration, logging
+// every one: the AudioControl interface's terminals and units, and each
+// streaming interface's alternate settings.
+void uac_parse(const uint8_t* d, uint16_t total, uint8_t speedId, UacParse& p) {
+    p = {};
+    enum class In : uint8_t { None, Control, Streaming };
+    In in = In::None;
+    UacAlt cur = {};
+    bool curValid = false;
+    bool curHasEndpoint = false;
+    bool lastWasData = false;
+    auto finishAlt = [&]() {
+        if (!curValid) return;
+        uac_log_alt(cur, curHasEndpoint, speedId);
+        if (curHasEndpoint && !(cur.endpoint & USB_ENDPOINT_IN) && p.altCount < UAUDIO_MAX_ALTS) {
+            p.alts[p.altCount++] = cur;
+        }
+        curValid = false;
+    };
+    auto addEntity = [&](uint8_t id, uint8_t subtype) -> UacEntity* {
+        if (p.entityCount >= UAUDIO_MAX_ENTITIES) return nullptr;
+        UacEntity& e = p.entities[p.entityCount++];
+        e = {};
+        e.id = id;
+        e.subtype = subtype;
+        return &e;
+    };
+    auto addSources = [&](UacEntity* e, const uint8_t* list, uint8_t count) {
+        for (uint8_t i = 0; e && i < count && e->sourceCount < UAUDIO_MAX_SOURCES; ++i) {
+            e->sources[e->sourceCount++] = list[i];
+        }
+    };
+    for (uint16_t o = 0; o + 2 <= total;) {
+        const uint8_t len = d[o];
+        const uint8_t type = d[o + 1];
+        if (len < 2 || o + len > total) break;
+        if (type == USB_DESCRIPTOR_INTERFACE && len >= 9) {
+            finishAlt();
+            const uint8_t cls = d[o + 5];
+            const uint8_t sub = d[o + 6];
+            if (cls == USB_CLASS_AUDIO && sub == USB_AUDIO_SUBCLASS_CONTROL) {
+                in = In::Control;
+                if (!p.haveControl) {
+                    p.haveControl = true;
+                    p.acInterface = d[o + 2];
+                }
+            } else if (cls == USB_CLASS_AUDIO && sub == USB_AUDIO_SUBCLASS_STREAMING) {
+                in = In::Streaming;
+                cur = {};
+                cur.interface = d[o + 2];
+                cur.alternate = d[o + 3];
+                curValid = true;
+                curHasEndpoint = false;
+                lastWasData = false;
+            } else {
+                in = In::None;
+            }
+        } else if (type == USB_DESCRIPTOR_CS_INTERFACE && len >= 3 && in == In::Control) {
+            const uint8_t sub = d[o + 2];
+            UaLine line;
+            if (sub == UAC_HEADER && len >= 8) {
+                p.adc = static_cast<uint16_t>(d[o + 3] | (d[o + 4] << 8));
+                line.s("control interface ").d(p.acInterface).s(": UAC ").hex(p.adc, 4).s(", streaming interfaces");
+                for (uint8_t i = 0; i < d[o + 7] && 8 + i < len; ++i) line.s(" ").d(d[o + 8 + i]);
+                line.end();
+            } else if (sub == UAC_INPUT_TERMINAL && len >= 12) {
+                UacEntity* e = addEntity(d[o + 3], sub);
+                const uint16_t tt = static_cast<uint16_t>(d[o + 4] | (d[o + 5] << 8));
+                if (e) {
+                    e->terminalType = tt;
+                    e->channels = d[o + 7];
+                }
+                line.s("input terminal ").d(d[o + 3]).s(": ").hex(tt, 4).s(" (").s(uac_terminal_name(tt)).s("), ")
+                    .d(d[o + 7]).s(" ch, config ").hex(static_cast<uint16_t>(d[o + 8] | (d[o + 9] << 8)), 4).end();
+            } else if (sub == UAC_OUTPUT_TERMINAL && len >= 9) {
+                UacEntity* e = addEntity(d[o + 3], sub);
+                const uint16_t tt = static_cast<uint16_t>(d[o + 4] | (d[o + 5] << 8));
+                if (e) e->terminalType = tt;
+                addSources(e, &d[o + 7], 1);
+                line.s("output terminal ").d(d[o + 3]).s(" <- ").d(d[o + 7]).s(": ").hex(tt, 4).s(" (")
+                    .s(uac_terminal_name(tt)).s(")").end();
+            } else if ((sub == UAC_MIXER_UNIT || sub == UAC_SELECTOR_UNIT) && len >= 5) {
+                const uint8_t pins = d[o + 4];
+                UacEntity* e = addEntity(d[o + 3], sub);
+                const uint8_t count = static_cast<uint8_t>(5 + pins <= len ? pins : len - 5);
+                addSources(e, &d[o + 5], count);
+                line.s(sub == UAC_MIXER_UNIT ? "mixer unit " : "selector unit ").d(d[o + 3]).s(" <-");
+                for (uint8_t i = 0; i < count; ++i) line.s(" ").d(d[o + 5 + i]);
+                line.end();
+            } else if (sub == UAC_FEATURE_UNIT && len >= 7) {
+                UacEntity* e = addEntity(d[o + 3], sub);
+                addSources(e, &d[o + 4], 1);
+                const uint8_t size = d[o + 5] ? d[o + 5] : 1;
+                const uint8_t count = static_cast<uint8_t>((len - 7) / size);
+                line.s("feature unit ").d(d[o + 3]).s(" <- ").d(d[o + 4]).s(":");
+                for (uint8_t i = 0; i < count && i < 9; ++i) {
+                    const uint16_t c = static_cast<uint16_t>(d[o + 6 + i * size] | (size > 1 ? d[o + 7 + i * size] << 8 : 0));
+                    if (e) {
+                        e->controls[i] = c;
+                        e->controlCount = static_cast<uint8_t>(i + 1);
+                    }
+                    line.s(i == 0 ? " master" : " ch");
+                    if (i) line.d(i);
+                    line.s(" ").hex(c, size > 1 ? 4 : 2);
+                    if (c & 1) line.s("=mute");
+                    if (c & 2) line.s(c & 1 ? "+volume" : "=volume");
+                }
+                line.end();
+            } else if ((sub == UAC_PROCESSING_UNIT || sub == UAC_EXTENSION_UNIT) && len >= 7) {
+                const uint8_t pins = d[o + 6];
+                UacEntity* e = addEntity(d[o + 3], sub);
+                const uint8_t count = static_cast<uint8_t>(7 + pins <= len ? pins : len - 7);
+                addSources(e, &d[o + 7], count);
+                line.s(sub == UAC_PROCESSING_UNIT ? "processing unit " : "extension unit ").d(d[o + 3]).s(" <-");
+                for (uint8_t i = 0; i < count; ++i) line.s(" ").d(d[o + 7 + i]);
+                line.end();
+            } else {
+                line.s("control descriptor subtype ").d(sub).s(" (").d(len).s(" bytes)").end();
+            }
+        } else if (type == USB_DESCRIPTOR_CS_INTERFACE && len >= 3 && in == In::Streaming && curValid) {
+            const uint8_t sub = d[o + 2];
+            if (sub == UAC_AS_GENERAL && len >= 7) {
+                cur.terminalLink = d[o + 3];
+                cur.formatTag = static_cast<uint16_t>(d[o + 5] | (d[o + 6] << 8));
+            } else if (sub == UAC_FORMAT_TYPE && len >= 8) {
+                cur.formatType = d[o + 3];
+                cur.channels = d[o + 4];
+                cur.subframe = d[o + 5];
+                cur.bits = d[o + 6];
+                const uint8_t n = d[o + 7];
+                if (n == 0 && len >= 14) {
+                    cur.continuous = true;
+                    cur.rates[0] = uac_u24(&d[o + 8]);
+                    cur.rates[1] = uac_u24(&d[o + 11]);
+                    cur.rateCount = 2;
+                } else {
+                    for (uint8_t i = 0; i < n && 8 + 3 * i + 3 <= len && cur.rateCount < UAUDIO_MAX_RATES; ++i) {
+                        cur.rates[cur.rateCount++] = uac_u24(&d[o + 8 + 3 * i]);
+                    }
+                }
+            }
+        } else if (type == USB_DESCRIPTOR_ENDPOINT && len >= 7 && in == In::Streaming && curValid) {
+            const uint8_t address = d[o + 2];
+            const uint8_t attributes = d[o + 3];
+            const uint16_t raw = static_cast<uint16_t>(d[o + 4] | (d[o + 5] << 8));
+            lastWasData = false;
+            if ((attributes & 3) == USB_ENDPOINT_TYPE_ISOCH) {
+                if (((attributes >> 4) & 3) == 1) {
+                    cur.feedbackEndpoint = address;   // explicit feedback (asynchronous OUT)
+                } else if (!curHasEndpoint) {
+                    curHasEndpoint = true;
+                    lastWasData = true;
+                    cur.endpoint = address;
+                    cur.endpointAttributes = attributes;
+                    cur.maxPacket = static_cast<uint16_t>(raw & 0x7FF);
+                    cur.transactions = static_cast<uint8_t>(1 + ((raw >> 11) & 3));
+                    cur.interval = d[o + 6];
+                    cur.synchAddress = len >= 9 ? d[o + 8] : 0;
+                }
+            }
+        } else if (type == USB_DESCRIPTOR_CS_ENDPOINT && len >= 4 && in == In::Streaming && curValid && lastWasData) {
+            if (d[o + 2] == UAC_EP_GENERAL) {
+                cur.csAttributes = d[o + 3];
+            }
+            lastWasData = false;
+        }
+        o = static_cast<uint16_t>(o + len);
+    }
+    finishAlt();
+}
+
+const UacEntity* uac_entity(const UacParse& p, uint8_t id) {
+    for (uint8_t i = 0; i < p.entityCount; ++i) {
+        if (p.entities[i].id == id) return &p.entities[i];
+    }
+    return nullptr;
+}
+
+// The chain of entities from `from` back to the terminal `target` (path[0] is
+// `from`); its length, 0 if `from` does not reach it.
+uint8_t uac_path(const UacParse& p, uint8_t from, uint8_t target, uint8_t* path, uint8_t depth) {
+    if (depth >= 8) return 0;
+    path[depth] = from;
+    if (from == target) return static_cast<uint8_t>(depth + 1);
+    const UacEntity* e = uac_entity(p, from);
+    if (!e || e->subtype == UAC_INPUT_TERMINAL) return 0;
+    for (uint8_t s = 0; s < e->sourceCount; ++s) {
+        const uint8_t n = uac_path(p, e->sources[s], target, path, static_cast<uint8_t>(depth + 1));
+        if (n) return n;
+    }
+    return 0;
+}
+
+// Reads a string descriptor as ASCII (others shown as '?').
+bool usb_read_string(XHCIControllerState& state, XHCISlotState& slot, uint8_t index, char* out, size_t size) {
+    if (size) out[0] = '\0';
+    if (!index || size < 2) return false;
+    uint8_t languages[4] = {};
+    uint16_t languageId = 0x0409;
+    if (get_descriptor_at(state, slot, USB_DESCRIPTOR_STRING, 0, 0, sizeof(languages), languages) &&
+        languages[0] >= 4) {
+        languageId = static_cast<uint16_t>(languages[2] | (languages[3] << 8));
+    }
+    static uint8_t text[255];
+    memset(text, 0, sizeof(text));
+    if (!get_descriptor_at(state, slot, USB_DESCRIPTOR_STRING, index, languageId, sizeof(text), text) ||
+        text[0] < 4 || text[1] != USB_DESCRIPTOR_STRING) {
+        return false;
+    }
+    const size_t chars = (static_cast<size_t>(text[0]) - 2) / 2;
+    size_t n = 0;
+    for (size_t c = 0; c < chars && n + 1 < size; ++c) {
+        const uint16_t ch = static_cast<uint16_t>(text[2 + 2 * c] | (text[3 + 2 * c] << 8));
+        out[n++] = ch >= 0x20 && ch < 0x7F ? static_cast<char>(ch) : '?';
+    }
+    while (n && out[n - 1] == ' ') --n;
+    out[n] = '\0';
+    return n > 0;
+}
+
+bool command_disable_slot(XHCIControllerState& state, uint8_t slotId) {
+    XHCITransferRequestBlock command = {};
+    command.control = (XHCI_TRB_TYPE_DISABLE_SLOT_COMMAND << XHCI_TRB_TYPE_SHIFT) |
+        (static_cast<uint32_t>(slotId) << XHCI_TRB_SLOT_ID_SHIFT);
+    return submit_command(state, command, nullptr);
+}
+
+bool uac_request(UsbAudioDevice& d, uint8_t requestType, uint8_t request, uint16_t value, uint16_t index,
+                 void* data, uint16_t length) {
+    if (!d.present || !d.controller) return false;
+    UsbSetupPacket setup = {};
+    setup.requestType = requestType;
+    setup.request = request;
+    setup.value = value;
+    setup.index = index;
+    setup.length = length;
+    return xhci_control_transfer(*d.controller, d.controller->slots[d.slotId], setup, data, length);
+}
+
+// GET_CUR/MIN/MAX/RES of a feature unit control (mute: 1 byte, volume: 2).
+bool uac_fu_get(UsbAudioDevice& d, uint8_t request, uint8_t selector, uint8_t channel, int32_t& out) {
+    uint8_t b[2] = {};
+    const uint16_t length = selector == UAC_FU_MUTE ? 1 : 2;
+    if (!uac_request(d, 0xA1, request, static_cast<uint16_t>((selector << 8) | channel),
+                     static_cast<uint16_t>((d.featureUnit << 8) | d.acInterface), b, length)) {
+        return false;
+    }
+    out = selector == UAC_FU_MUTE ? b[0] : static_cast<int16_t>(b[0] | (b[1] << 8));
+    return true;
+}
+
+bool uac_fu_set(UsbAudioDevice& d, uint8_t selector, uint8_t channel, int32_t value) {
+    uint8_t b[2] = {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
+    return uac_request(d, 0x21, UAC_SET_CUR, static_cast<uint16_t>((selector << 8) | channel),
+                       static_cast<uint16_t>((d.featureUnit << 8) | d.acInterface), b,
+                       selector == UAC_FU_MUTE ? 1 : 2);
+}
+
+bool uac_set_interface(UsbAudioDevice& d, uint8_t interface, uint8_t alternate) {
+    return uac_request(d, 0x01, USB_REQUEST_SET_INTERFACE, alternate, interface, nullptr, 0);
+}
+
+// The device value of a volume step; the top step is the device's maximum
+// (its range need not be a whole number of steps).
+int32_t uac_step_value(const UsbAudioDevice& d, uint32_t step) {
+    if (step + 1 >= d.volSteps) return d.volMax;
+    return d.volMin + static_cast<int32_t>(step) * d.volRes;
+}
+
+uint32_t uac_value_step(const UsbAudioDevice& d, int32_t value) {
+    if (value >= d.volMax) return d.volSteps - 1;
+    if (value <= d.volMin) return 0;
+    const uint32_t step = static_cast<uint32_t>((value - d.volMin + d.volRes / 2) / d.volRes);
+    return step >= d.volSteps ? d.volSteps - 1 : step;
+}
+
+// Adds (or drops) the stream's isochronous OUT endpoint with Configure
+// Endpoint. Context as Linux's xhci_endpoint_init for an isochronous
+// endpoint: CErr 0 (isochronous TDs are never retried), Interval from
+// bInterval, Max Burst = high speed's additional transactions, Max ESIT
+// Payload = one service interval's bytes, which is also the average TRB
+// length.
+bool uac_configure_endpoint(UsbAudioDevice& d, const UacAlt& alt, bool add) {
+    XHCIControllerState& state = *d.controller;
+    XHCISlotState& slot = state.slots[d.slotId];
+    const uint8_t dci = endpoint_dci(alt.endpoint);
+    memset(slot.inputContext, 0, slot.inputContextPages * PMM::PAGE_SIZE);
+    auto* control = input_control_context(state, slot);
+    if (add) {
+        control[1] = (1U << 0) | (1U << dci);
+    } else {
+        control[0] = 1U << dci;
+        control[1] = 1U << 0;
+    }
+    populate_slot_context(state, slot, max_endpoint_context_dci(slot, add ? dci : 1));
+    if (add) {
+        auto* ep = input_endpoint_context(state, slot, dci);
+        memset(ep, 0, state.contextSize);
+        const uint32_t esit = static_cast<uint32_t>(alt.maxPacket) * alt.transactions;
+        ep[0] = (static_cast<uint32_t>(uac_xhci_interval(slot.speedId, alt.interval)) << 16) |
+            (((esit >> 16) & 0xFF) << 24);
+        ep[1] = (static_cast<uint32_t>(XHCI_ENDPOINT_TYPE_ISOCH_OUT) << 3) |
+            (static_cast<uint32_t>(alt.transactions - 1) << 8) |
+            (static_cast<uint32_t>(alt.maxPacket) << 16);
+        ep[2] = static_cast<uint32_t>(d.trbsPhys | 1U);   // DCS = 1: the fresh ring's cycle
+        ep[3] = static_cast<uint32_t>(d.trbsPhys >> 32);
+        ep[4] = (esit & 0xFFFF) | ((esit & 0xFFFF) << 16);
+    }
+    return command_configure_endpoint(state, d.slotId, slot.inputContextPhys, false);
+}
+
+void uac_ring_reset(UsbAudioDevice& d) {
+    memset(d.trbs, 0, UAUDIO_RING_TRBS * sizeof(XHCITransferRequestBlock));
+    auto& link = d.trbs[UAUDIO_RING_TRBS - 1];
+    link.parameter = d.trbsPhys;
+    link.status = 0;
+    link.control = (XHCI_TRB_TYPE_LINK << XHCI_TRB_TYPE_SHIFT) | XHCI_LINK_TOGGLE_CYCLE;   // valid once written on a wrap
+    d.enqueue = 0;
+    d.cycle = true;
+    d.tdHead = 0;
+    d.tdCount = 0;
+    d.trbsInFlight = 0;
+}
+
+// Queues the next TD: the next service interval's frames (rate / TDs per
+// second, the remainder carried, so 44.1 kHz alternates 44 and 45 frames),
+// straight out of the PCM ring. false when one lap of the ring (or the TRB
+// ring) is already in flight.
+bool uac_queue_td(UsbAudioDevice& d) {
+    if (d.tdCount >= UAUDIO_MAX_TDS || d.trbsInFlight + UAUDIO_TD_MAX_TRBS >= UAUDIO_RING_TRBS - 8) {
+        return false;
+    }
+    const uint64_t next = d.frac + d.rate;
+    const uint32_t bytes = static_cast<uint32_t>(next / d.tdsPerSecond) * d.frameBytes;
+    if (d.queuedBytes + bytes - d.doneBytes > d.ringBytes) {
+        return false;
+    }
+
+    uint64_t segPhys[UAUDIO_TD_MAX_TRBS];
+    uint32_t segLen[UAUDIO_TD_MAX_TRBS];
+    uint32_t segments = 0;
+    uint32_t offset = static_cast<uint32_t>(d.queuedBytes % d.ringBytes);
+    uint32_t left = bytes;
+    do {
+        uint32_t len = left;
+        if (len > d.ringBytes - offset) len = d.ringBytes - offset;
+        const uint64_t phys = d.ringPhys + offset;
+        const uint64_t toBoundary = 0x10000 - (phys & 0xFFFF);   // a TRB's buffer never crosses 64 KiB
+        if (len > toBoundary) len = static_cast<uint32_t>(toBoundary);
+        segPhys[segments] = phys;
+        segLen[segments] = len;
+        ++segments;
+        left -= len;
+        offset = (offset + len) % d.ringBytes;
+    } while (left && segments < UAUDIO_TD_MAX_TRBS);
+    if (left) {
+        return false;   // cannot happen with packets of at most 3 KiB
+    }
+
+    const uint64_t start = d.queuedBytes;
+    const uint64_t end = start + bytes;
+    // The TD that ends a period (a boundary in (start, end]) interrupts.
+    const bool ioc = bytes && start / d.periodBytes != end / d.periodBytes;
+    const uint32_t maxPacket = d.alts[d.altIndex].maxPacket ? d.alts[d.altIndex].maxPacket : 1;
+    const uint32_t packets = bytes ? (bytes + maxPacket - 1) / maxPacket : 1;
+
+    const uint32_t first = d.enqueue;
+    uint32_t firstControl = 0;
+    uint32_t transferred = 0;
+    for (uint32_t s = 0; s < segments; ++s) {
+        const bool last = s + 1 == segments;
+        // TD Size: packets left after this TRB (xHCI 4.11.2.4; Linux's
+        // xhci_td_remainder), 0 on the last.
+        uint32_t tdSize = 0;
+        if (!last) {
+            tdSize = packets - (transferred + segLen[s]) / maxPacket;
+            if (tdSize > 31) tdSize = 31;
+        }
+        XHCITransferRequestBlock trb = {};
+        trb.parameter = segPhys[s];
+        trb.status = segLen[s] | (tdSize << 17);   // interrupter 0
+        // First TRB: Isoch, SIA (TBC and TLBPC 0: full/high speed, one
+        // burst); the rest Normal, chained.
+        uint32_t control = s == 0 ? (XHCI_TRB_TYPE_ISOCH << XHCI_TRB_TYPE_SHIFT) | XHCI_TRB_SIA
+                                  : (XHCI_TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT);
+        if (!last) control |= XHCI_TRB_CHAIN;
+        if (last && ioc) control |= XHCI_TRB_IOC;
+        control |= d.cycle ? XHCI_TRB_CYCLE : 0;
+        if (s == 0) {
+            // Handed to the xHC last, once the rest of the TD is written.
+            firstControl = control;
+            control ^= XHCI_TRB_CYCLE;
+        }
+        trb.control = control;
+        d.trbs[d.enqueue] = trb;
+        transferred += segLen[s];
+        if (d.enqueue + 1 >= UAUDIO_RING_TRBS - 1) {
+            auto& link = d.trbs[UAUDIO_RING_TRBS - 1];
+            link.parameter = d.trbsPhys;
+            link.status = 0;
+            asm volatile("" ::: "memory");
+            link.control = (XHCI_TRB_TYPE_LINK << XHCI_TRB_TYPE_SHIFT) | XHCI_LINK_TOGGLE_CYCLE |
+                (last ? 0 : XHCI_TRB_CHAIN) | (d.cycle ? XHCI_TRB_CYCLE : 0);
+            d.enqueue = 0;
+            d.cycle = !d.cycle;
+        } else {
+            ++d.enqueue;
+        }
+    }
+    asm volatile("" ::: "memory");
+    *reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uint8_t*>(&d.trbs[first]) + 12) = firstControl;
+
+    UacTd& td = d.tds[(d.tdHead + d.tdCount) % UAUDIO_MAX_TDS];
+    td.firstTrb = static_cast<uint16_t>(first);
+    td.trbs = static_cast<uint8_t>(segments);
+    td.endBytes = end;
+    ++d.tdCount;
+    d.trbsInFlight += segments;
+    d.queuedBytes = end;
+    d.frac = next % d.tdsPerSecond;
+    return true;
+}
+
+uint32_t uac_fill(UsbAudioDevice& d) {
+    uint32_t queued = 0;
+    while (d.running && uac_queue_td(d)) ++queued;
+    return queued;
+}
+
+void uac_doorbell(UsbAudioDevice& d) {
+    asm volatile("" ::: "memory");
+    mmio_write32(d.controller->doorbellBase, static_cast<uint32_t>(d.slotId) * 4, d.dci);
+}
+
+bool uac_td_contains(const UacTd& td, uint32_t index) {
+    uint32_t at = td.firstTrb;
+    for (uint8_t k = 0; k < td.trbs; ++k) {
+        if (at == index) return true;
+        at = at + 1 >= UAUDIO_RING_TRBS - 1 ? 0 : at + 1;
+    }
+    return false;
+}
+
+// The oldest `count` TDs are done (played, or skipped by the xHC).
+void uac_complete(UsbAudioDevice& d, uint32_t count) {
+    for (uint32_t k = 0; k < count && d.tdCount; ++k) {
+        const UacTd& td = d.tds[d.tdHead];
+        d.doneBytes = td.endBytes;
+        d.trbsInFlight -= td.trbs;
+        d.tdHead = (d.tdHead + 1) % UAUDIO_MAX_TDS;
+        --d.tdCount;
+    }
+}
+
+// One period interrupt for each period boundary the position passed.
+void uac_report_periods(UsbAudioDevice& d) {
+    const uint64_t periods = d.doneBytes / d.periodBytes;
+    while (d.running && d.periods < periods) {
+        ++d.periods;
+        Audio::periodInterrupt(&d);
+    }
+}
+
+bool uac_should_log(uint64_t count) {
+    return count <= 4 || count % 1000 == 0;
+}
+
+// From drain_events: ring bookkeeping, the period interrupts and requeueing;
+// never a command.
+bool usb_audio_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                              const XHCITransferRequestBlock& event, uint32_t code) {
+    for (UsbAudioDevice& d : g_usbAudio) {
+        if (!d.present || d.controller != &state || d.slotId != slotId || !d.dci || endpointId != d.dci) {
+            continue;
+        }
+        if (!d.running || !d.epConfigured) {
+            return true;   // a stopped stream's last TD (Stopped) and the like
+        }
+        d.lastEventMs = time_get_uptime_ms();
+        if (code == XHCI_COMPLETION_RING_UNDERRUN || code == XHCI_COMPLETION_RING_OVERRUN) {
+            // The xHC ran out of TDs: every one queued was serviced (TDs
+            // without IOC report nothing). Requeue and ring again.
+            ++d.underruns;
+            if (uac_should_log(d.underruns)) {
+                UaLine().s(d.label).s(": ring underrun ").d(d.underruns).s(" after ").d(d.doneBytes).s(" bytes")
+                    .end();
+            }
+            uac_complete(d, d.tdCount);
+        } else if (code == XHCI_COMPLETION_STOPPED || code == XHCI_COMPLETION_STOPPED_LENGTH_INVALID ||
+                   code == XHCI_COMPLETION_STOPPED_SHORT) {
+            d.needsRestart = true;   // stopped behind our back: the tick restarts it
+            return true;
+        } else {
+            const uint64_t pointer = event_trb_pointer(event);
+            uint32_t found = UINT32_MAX;
+            if (pointer >= d.trbsPhys && pointer < d.trbsPhys + (UAUDIO_RING_TRBS - 1) * sizeof(XHCITransferRequestBlock)) {
+                const uint32_t index = static_cast<uint32_t>((pointer - d.trbsPhys) / sizeof(XHCITransferRequestBlock));
+                for (uint32_t k = 0; k < d.tdCount; ++k) {
+                    if (uac_td_contains(d.tds[(d.tdHead + k) % UAUDIO_MAX_TDS], index)) {
+                        found = k;
+                        break;
+                    }
+                }
+            }
+            if (code == XHCI_COMPLETION_MISSED_SERVICE) {
+                if (uac_should_log(++d.missed)) {
+                    UaLine().s(d.label).s(": missed service ").d(d.missed).end();
+                }
+            } else if (code != XHCI_COMPLETION_SUCCESS && code != XHCI_COMPLETION_SHORT_PACKET) {
+                if (uac_should_log(++d.errors)) {
+                    UaLine().s(d.label).s(": TD error ").d(d.errors).s(": cc=").d(code).s(" (")
+                        .s(completion_code_name(code)).s(")").end();
+                }
+            }
+            if (found != UINT32_MAX) {
+                uac_complete(d, found + 1);
+            }
+        }
+        uac_report_periods(d);
+        if (uac_fill(d) || code == XHCI_COMPLETION_RING_UNDERRUN) {
+            uac_doorbell(d);
+        }
+        return true;
+    }
+    return false;
+}
+
+// --- The IdrvAudioOps --------------------------------------------------------
+
+UsbAudioDevice& uac_of(void* context) {
+    return *static_cast<UsbAudioDevice*>(context);
+}
+
+int uac_pick_alt(const UsbAudioDevice& d, uint32_t rate, uint32_t channels) {
+    for (uint8_t i = 0; i < d.altCount; ++i) {
+        const UacAlt& alt = d.alts[i];
+        if (uac_alt_usable(alt) && alt.channels == channels && uac_alt_has_rate(alt, rate)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int ua_preferred_format(void* context, IdrvAudioConfig* config) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!config) return IDRV_EINVAL;
+    static constexpr uint32_t kRates[] = {48000, 44100, 96000, 32000, 24000, 22050, 16000, 11025, 8000};
+    static constexpr uint32_t kChannels[] = {2, 1};
+    for (uint32_t rate : kRates) {
+        for (uint32_t channels : kChannels) {
+            if (uac_pick_alt(d, rate, channels) >= 0) {
+                config->rate = rate;
+                config->channels = channels;
+                config->format = IDRV_AUDIO_FORMAT_S16LE;
+                return IDRV_OK;
+            }
+        }
+    }
+    for (uint8_t i = 0; i < d.altCount; ++i) {
+        if (uac_alt_usable(d.alts[i])) {
+            config->rate = d.alts[i].rates[0];
+            config->channels = d.alts[i].channels;
+            config->format = IDRV_AUDIO_FORMAT_S16LE;
+            return IDRV_OK;
+        }
+    }
+    return IDRV_ENODEV;
+}
+
+void ua_stop(void* context) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!d.running) return;
+    d.running = false;
+    if (d.present && d.epConfigured && d.openAttach == d.attachCount) {
+        XHCIControllerState& state = *d.controller;
+        // Stop Endpoint (it fails harmlessly when the xHC had stopped it),
+        // then move its dequeue pointer past everything queued.
+        command_stop_endpoint(state, d.slotId, d.dci, false);
+        command_set_tr_dequeue(state, d.slotId, d.dci,
+                               d.trbsPhys + static_cast<uint64_t>(d.enqueue) * sizeof(XHCITransferRequestBlock), d.cycle);
+    }
+    d.tdHead = 0;
+    d.tdCount = 0;
+    d.trbsInFlight = 0;
+}
+
+void ua_close(void* context) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!d.open) return;
+    ua_stop(context);
+    if (d.present && d.openAttach == d.attachCount) {
+        const UacAlt& alt = d.alts[d.altIndex];
+        if (d.epConfigured) {
+            uac_configure_endpoint(d, alt, false);
+        }
+        if (d.present) {
+            uac_set_interface(d, alt.interface, 0);
+        }
+        d.epConfigured = false;
+        d.dci = 0;
+    }
+    if (d.ringPhys) {
+        PMM::FreeFrames(d.ringPhys, d.ringPages);
+    }
+    d.ring = nullptr;
+    d.ringPhys = 0;
+    d.ringPages = 0;
+    d.open = false;
+    UaLine().s(d.label).s(": closed, ").d(d.periods).s(" periods, ").d(d.underruns).s(" ring underruns, ")
+        .d(d.missed).s(" missed, ").d(d.errors).s(" errors").end();
+}
+
+int ua_open(void* context, const IdrvAudioConfig* config, void** ring) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!config || !ring) return IDRV_EINVAL;
+    *ring = nullptr;
+    if (!d.present) return IDRV_ENODEV;
+    if (d.open) return IDRV_EIO;   // one owner (the kernel's registry also says busy)
+    const uint32_t frameBytes = config->channels * 2;
+    if (config->format != IDRV_AUDIO_FORMAT_S16LE || !config->channels || !config->periodBytes ||
+        config->periods < 2 || config->periods > 32 || config->periodBytes % frameBytes != 0 ||
+        static_cast<uint64_t>(config->periodBytes) * config->periods > 4u * 1024 * 1024) {
+        return IDRV_EINVAL;
+    }
+    const int altIndex = uac_pick_alt(d, config->rate, config->channels);
+    if (altIndex < 0) {
+        UaLine().s(d.label).s(": no alternate setting plays ").d(config->rate).s(" Hz ").d(config->channels)
+            .s(" ch 16-bit").end();
+        return IDRV_EINVAL;
+    }
+    const UacAlt& alt = d.alts[altIndex];
+    const uint8_t exponent = uac_xhci_interval(d.speedId, alt.interval);
+    uint32_t tdsPerSecond = 8000u >> exponent;
+    if (!tdsPerSecond) tdsPerSecond = 1;
+    const uint32_t maxTdBytes = (config->rate + tdsPerSecond - 1) / tdsPerSecond * frameBytes;
+    if (maxTdBytes > static_cast<uint32_t>(alt.maxPacket) * alt.transactions) {
+        UaLine().s(d.label).s(": ").d(maxTdBytes).s("-byte packets do not fit the endpoint's ")
+            .d(alt.maxPacket).s(" x").d(alt.transactions).end();
+        return IDRV_EINVAL;
+    }
+
+    const uint32_t ringBytes = config->periodBytes * config->periods;
+    const uint32_t pages = static_cast<uint32_t>((ringBytes + PMM::PAGE_SIZE - 1) / PMM::PAGE_SIZE);
+    // The kernel maps the ring into its writer (phys = virt - the direct
+    // map's base): contiguous, page aligned, reached through the direct map.
+    uint64_t phys = PMM::AllocFramesAbove(pages, PMM::KERNEL_HIGH_ALLOC_MIN);
+    if (!phys) phys = PMM::AllocFrames(pages);
+    if (!phys) return IDRV_ENOMEM;
+    uint8_t* virt = reinterpret_cast<uint8_t*>(VMM::PhysToVirt(phys));
+    memset(virt, 0, static_cast<size_t>(pages) * PMM::PAGE_SIZE);
+    if (!d.trbs) {
+        // Kept for good (the context is). Through the direct map, above the
+        // low window a non-PIE program's image covers in the identity map.
+        const uint32_t trbPages = pages_for_bytes(UAUDIO_RING_TRBS * sizeof(XHCITransferRequestBlock));
+        uint64_t trbPhys = PMM::AllocFramesAbove(trbPages, PMM::KERNEL_HIGH_ALLOC_MIN);
+        if (!trbPhys) trbPhys = PMM::AllocFrames(trbPages);
+        if (!trbPhys) {
+            PMM::FreeFrames(phys, pages);
+            return IDRV_ENOMEM;
+        }
+        d.trbsPhys = trbPhys;
+        d.trbs = reinterpret_cast<XHCITransferRequestBlock*>(VMM::PhysToVirt(trbPhys));
+    }
+
+    const uint32_t attach = d.attachCount;
+    d.altIndex = static_cast<uint8_t>(altIndex);
+    d.dci = endpoint_dci(alt.endpoint);
+    d.rate = config->rate;
+    d.channels = config->channels;
+    d.frameBytes = frameBytes;
+    d.periodBytes = config->periodBytes;
+    d.ringBytes = ringBytes;
+    d.tdsPerSecond = tdsPerSecond;
+    d.ring = virt;
+    d.ringPhys = phys;
+    d.ringPages = pages;
+    d.running = false;
+    d.periods = 0;
+    d.doneBytes = 0;
+    d.queuedBytes = 0;
+    d.underruns = d.missed = d.errors = d.restarts = 0;
+    uac_ring_reset(d);
+    d.open = true;
+    d.openAttach = attach;
+
+    // The endpoint first (bandwidth), then the alternate setting, as Linux's
+    // usb_set_interface does; then the rate, where the endpoint has the control.
+    const char* failed = nullptr;
+    if (!uac_configure_endpoint(d, alt, true)) {
+        failed = "configure endpoint";
+    } else {
+        d.epConfigured = true;
+        if (!uac_set_interface(d, alt.interface, alt.alternate)) {
+            failed = "SET_INTERFACE";
+        }
+    }
+    if (!failed && d.present && d.attachCount == attach && (alt.csAttributes & UAC_EP_SAMPLING_FREQ)) {
+        uint8_t rate[3] = {static_cast<uint8_t>(config->rate), static_cast<uint8_t>(config->rate >> 8),
+                           static_cast<uint8_t>(config->rate >> 16)};
+        if (!uac_request(d, 0x22, UAC_SET_CUR, UAC_EP_SAMPLING_FREQ << 8, alt.endpoint, rate, 3)) {
+            UaLine().s(d.label).s(": SET_CUR sampling frequency failed (carrying on)").end();
+        } else {
+            uint8_t now[3] = {};
+            if (uac_request(d, 0xA2, UAC_GET_CUR, UAC_EP_SAMPLING_FREQ << 8, alt.endpoint, now, 3)) {
+                UaLine().s(d.label).s(": sampling frequency ").d(uac_u24(now)).s(" Hz").end();
+            }
+        }
+    }
+    if (!failed && (!d.present || d.attachCount != attach)) {
+        failed = "the device went away";
+    }
+    if (failed) {
+        UaLine().s(d.label).s(": open failed: ").s(failed).end();
+        ua_close(context);
+        return IDRV_EIO;
+    }
+    UaLine().s(d.label).s(": open ").d(d.rate).s(" Hz ").d(d.channels).s(" ch, interface ").d(alt.interface)
+        .s(" alt ").d(alt.alternate).s(", endpoint ").hex(alt.endpoint, 2).s(" (dci ").d(d.dci).s("), ")
+        .d(d.rate / d.tdsPerSecond * d.frameBytes).s(" B per TD, ").d(d.tdsPerSecond).s(" TDs/s, ring ")
+        .d(config->periods).s(" x ").d(d.periodBytes).s(" B").end();
+    *ring = virt;
+    return IDRV_OK;
+}
+
+int ua_start(void* context) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!d.present || !d.open || d.openAttach != d.attachCount || !d.epConfigured) return IDRV_EIO;
+    if (d.running) return IDRV_OK;
+    d.queuedBytes = 0;
+    d.doneBytes = 0;
+    d.periods = 0;
+    d.frac = 0;
+    d.tdHead = 0;
+    d.tdCount = 0;
+    d.trbsInFlight = 0;
+    d.needsRestart = false;
+    d.running = true;
+    d.lastEventMs = time_get_uptime_ms();
+    uac_fill(d);
+    uac_doorbell(d);
+    return IDRV_OK;
+}
+
+uint32_t ua_position(void* context) {
+    UsbAudioDevice& d = uac_of(context);
+    return d.open && d.ringBytes ? static_cast<uint32_t>(d.doneBytes % d.ringBytes) : 0;
+}
+
+uint64_t ua_periods_done(void* context) {
+    return uac_of(context).periods;
+}
+
+int ua_volume_range(void* context, IdrvAudioVolumeRange* range, uint32_t* step, uint32_t* muted) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!range) return IDRV_EINVAL;
+    *range = {};
+    if (d.hasVolume) {
+        range->steps = d.volSteps;
+        range->stepCentiDb = d.volStepCentiDb;
+        range->zeroDbStep = d.volZeroStep;
+    }
+    range->hasMute = d.hasMute ? 1 : 0;
+    if (step) *step = d.hasVolume ? d.volStep : 0;
+    if (muted) *muted = d.muted ? 1 : 0;
+    return IDRV_OK;
+}
+
+int ua_set_volume(void* context, uint32_t step, uint32_t mute) {
+    UsbAudioDevice& d = uac_of(context);
+    if (!d.hasVolume && !d.hasMute) return IDRV_EINVAL;
+    if (d.hasVolume && step >= d.volSteps) step = d.volSteps - 1;
+    if (!d.present) return IDRV_ENODEV;
+    bool ok = true;
+    if (d.hasVolume) {
+        const int32_t value = uac_step_value(d, step);
+        if (d.masterVolume) {
+            ok = uac_fu_set(d, UAC_FU_VOLUME, 0, value) && ok;
+        } else {
+            for (uint8_t ch = 1; ch < 9; ++ch) {
+                if (d.channelVolume & (1u << ch)) ok = uac_fu_set(d, UAC_FU_VOLUME, ch, value) && ok;
+            }
+        }
+    }
+    if (d.hasMute) {
+        if (d.masterMute) {
+            ok = uac_fu_set(d, UAC_FU_MUTE, 0, mute ? 1 : 0) && ok;
+        } else {
+            for (uint8_t ch = 1; ch < 9; ++ch) {
+                if (d.channelMute & (1u << ch)) ok = uac_fu_set(d, UAC_FU_MUTE, ch, mute ? 1 : 0) && ok;
+            }
+        }
+    }
+    if (!ok) return IDRV_EIO;
+    if (d.hasVolume) d.volStep = step;
+    d.muted = mute != 0;
+    return IDRV_OK;
+}
+
+uint32_t ua_jacks(void*) {
+    return 0;   // a headset is not a jack
+}
+
+void ua_describe(void* context, char* text, uint32_t size) {
+    const UsbAudioDevice& d = uac_of(context);
+    if (!text || !size) return;
+    uint32_t i = 0;
+    for (; d.label[i] && i + 1 < size; ++i) text[i] = d.label[i];
+    text[i] = '\0';
+}
+
+const IdrvAudioOps kUsbAudioOps = {
+    "usb-audio",
+    sizeof(IdrvAudioOps),
+    0,
+    ua_open,
+    ua_start,
+    ua_stop,
+    ua_close,
+    ua_position,
+    ua_periods_done,
+    ua_volume_range,
+    ua_set_volume,
+    ua_jacks,
+    ua_describe,
+    ua_preferred_format,
+};
+
+// Reads the feature unit's volume range and current settings.
+void uac_read_volume(UsbAudioDevice& d) {
+    d.hasVolume = false;
+    d.hasMute = false;
+    if (!d.featureUnit) {
+        UaLine().s("no feature unit on the output path: no hardware volume").end();
+        return;
+    }
+    if (d.masterVolume || d.channelVolume) {
+        uint8_t channel = 0;
+        if (!d.masterVolume) {
+            while (channel < 9 && !(d.channelVolume & (1u << channel))) ++channel;
+        }
+        d.volumeChannel = channel;
+        int32_t min = 0, max = 0, res = 0, cur = 0;
+        if (uac_fu_get(d, UAC_GET_MIN, UAC_FU_VOLUME, channel, min) &&
+            uac_fu_get(d, UAC_GET_MAX, UAC_FU_VOLUME, channel, max) &&
+            uac_fu_get(d, UAC_GET_RES, UAC_FU_VOLUME, channel, res) &&
+            uac_fu_get(d, UAC_GET_CUR, UAC_FU_VOLUME, channel, cur) && max > min) {
+            // GET_RES is unsigned in practice; steps finer than 1/4 dB are
+            // grouped, so the step stays a sensible size in centi-dB.
+            int32_t step = res > 0 ? res : (res < 0 ? -res : 1);
+            if (step < 64) step = (64 + step - 1) / step * step;
+            d.volMin = min;
+            d.volMax = max;
+            d.volRes = step;
+            d.volSteps = static_cast<uint32_t>((max - min) / step) + 1;
+            d.volStepCentiDb = step * 100 / 256 > 0 ? step * 100 / 256 : 1;
+            const int32_t zero = min >= 0 ? 0 : (0 - min) / step;
+            d.volZeroStep = static_cast<uint32_t>(zero) >= d.volSteps ? d.volSteps - 1 : static_cast<uint32_t>(zero);
+            d.volStep = uac_value_step(d, cur);
+            d.hasVolume = true;
+            UaLine line;
+            line.s("volume: feature unit ").d(d.featureUnit);
+            if (d.masterVolume) {
+                line.s(" master");
+            } else {
+                line.s(" channel ").d(channel).s(" (each channel set alike)");
+            }
+            line.s(", ").db(min).s(" to ").db(max).s(" by ").db(res)
+                .s(" (raw ").hex(static_cast<uint16_t>(min), 4).s("..").hex(static_cast<uint16_t>(max), 4)
+                .s(" res ").hex(static_cast<uint16_t>(res), 4).s("): ").d(d.volSteps).s(" steps of ")
+                .centi(d.volStepCentiDb).s(" dB, 0 dB at ").d(d.volZeroStep).s("; now ").db(cur).s(" = step ")
+                .d(d.volStep).end();
+        } else {
+            UaLine().s("volume: feature unit ").d(d.featureUnit).s(" did not answer GET_MIN/MAX/RES/CUR (or an empty range): no hardware volume").end();
+        }
+    }
+    if (d.masterMute || d.channelMute) {
+        uint8_t channel = 0;
+        if (!d.masterMute) {
+            while (channel < 9 && !(d.channelMute & (1u << channel))) ++channel;
+        }
+        int32_t cur = 0;
+        d.hasMute = true;
+        if (uac_fu_get(d, UAC_GET_CUR, UAC_FU_MUTE, channel, cur)) {
+            d.muted = cur != 0;
+        }
+        UaLine().s("mute: feature unit ").d(d.featureUnit).s(d.masterMute ? " master" : " per channel").s(", now ")
+            .s(d.muted ? "on" : "off").end();
+    }
+}
+
+// Enumeration found the device's configuration: is there an audio function
+// to play through? Registers it (true) or leaves the device alone (false).
+bool setup_usb_audio(XHCIControllerState& state, XHCISlotState& slot, const uint8_t* config, uint16_t total,
+                     uint16_t vendor, uint16_t product, uint8_t productString, uint8_t serialString) {
+    bool streaming = false;
+    for (uint16_t o = 0; o + 9 <= total;) {
+        const uint8_t len = config[o];
+        if (len < 2 || o + len > total) break;
+        if (config[o + 1] == USB_DESCRIPTOR_INTERFACE && config[o + 5] == USB_CLASS_AUDIO &&
+            config[o + 6] == USB_AUDIO_SUBCLASS_STREAMING) {
+            streaming = true;
+        }
+        o = static_cast<uint16_t>(o + len);
+    }
+    if (!streaming) return false;
+
+    UaLine().s("device ").hex(vendor, 4).s(":").hex(product, 4).s(" slot ").d(slot.slotId).s(" root port ")
+        .d(slot.rootPortId).s(" speed ").d(slot.speedId).s(" (").s(port_speed_name(slot.speedId)).s("), config ")
+        .d(config[5]).s(", ").d(total).s(" bytes of descriptors").end();
+    static UacParse parse;
+    uac_parse(config, total, slot.speedId, parse);
+    uint8_t usable = 0;
+    for (uint8_t i = 0; i < parse.altCount; ++i) usable = static_cast<uint8_t>(usable + (uac_alt_usable(parse.alts[i]) ? 1 : 0));
+    if (!parse.haveControl || usable == 0) {
+        UaLine().s(parse.haveControl ? "no 16-bit PCM playback alternate setting: not used"
+                                     : "no AudioControl interface: not used").end();
+        return false;
+    }
+
+    // The playback path: from an output terminal that is not USB streaming
+    // back to the streaming input terminal the first playable setting feeds.
+    uint8_t link = 0;
+    for (uint8_t i = 0; i < parse.altCount && !link; ++i) {
+        if (uac_alt_usable(parse.alts[i])) link = parse.alts[i].terminalLink;
+    }
+    uint8_t path[8] = {};
+    uint8_t pathLength = 0;
+    for (uint8_t i = 0; i < parse.entityCount && !pathLength; ++i) {
+        const UacEntity& e = parse.entities[i];
+        if (e.subtype == UAC_OUTPUT_TERMINAL && (e.terminalType >> 8) != 0x01) {
+            pathLength = uac_path(parse, e.id, link, path, 0);
+        }
+    }
+    uint8_t featureUnit = 0;
+    const UacEntity* fu = nullptr;
+    {
+        UaLine line;
+        line.s("playback path:");
+        if (!pathLength) line.s(" none found from terminal ").d(link);
+        for (uint8_t k = pathLength; k-- > 0;) {
+            const UacEntity* e = uac_entity(parse, path[k]);
+            line.s(k + 1 == pathLength ? " " : " -> ");
+            if (!e) {
+                line.s("?").d(path[k]);
+                continue;
+            }
+            switch (e->subtype) {
+                case UAC_INPUT_TERMINAL: line.s("input terminal "); break;
+                case UAC_OUTPUT_TERMINAL: line.s("output terminal "); break;
+                case UAC_FEATURE_UNIT: line.s("feature unit "); break;
+                case UAC_MIXER_UNIT: line.s("mixer unit "); break;
+                case UAC_SELECTOR_UNIT: line.s("selector unit "); break;
+                default: line.s("unit "); break;
+            }
+            line.d(e->id);
+            if (e->subtype == UAC_OUTPUT_TERMINAL) line.s(" (").s(uac_terminal_name(e->terminalType)).s(")");
+        }
+        line.end();
+    }
+    for (uint8_t k = 0; k < pathLength && !featureUnit; ++k) {   // the one nearest the output
+        const UacEntity* e = uac_entity(parse, path[k]);
+        if (!e || e->subtype != UAC_FEATURE_UNIT) continue;
+        bool any = false;
+        for (uint8_t c = 0; c < e->controlCount; ++c) any = any || (e->controls[c] & 3);
+        if (any) {
+            featureUnit = e->id;
+            fu = e;
+        }
+    }
+
+    char label[64] = {};
+    char serial[32] = {};
+    if (!usb_read_string(state, slot, productString, label, sizeof(label))) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        const char* prefix = "USB audio ";
+        size_t n = 0;
+        while (prefix[n]) {
+            label[n] = prefix[n];
+            ++n;
+        }
+        for (int shift = 12; shift >= 0; shift -= 4) label[n++] = kHex[(vendor >> shift) & 0xF];
+        label[n++] = ':';
+        for (int shift = 12; shift >= 0; shift -= 4) label[n++] = kHex[(product >> shift) & 0xF];
+        label[n] = '\0';
+    }
+    usb_read_string(state, slot, serialString, serial, sizeof(serial));
+
+    // Its context: the one this device had before (unplugged and back: the
+    // same serial, else the same vendor:product, as a headset plugged into
+    // another port; QEMU's serial is the port path), else a fresh one, else
+    // any that is gone.
+    UsbAudioDevice* d = nullptr;
+    for (UsbAudioDevice& c : g_usbAudio) {
+        if (c.used && !c.present && c.vendor == vendor && c.product == product && strcmp(c.serial, serial) == 0) {
+            d = &c;
+            break;
+        }
+    }
+    for (UsbAudioDevice& c : g_usbAudio) {
+        if (!d && c.used && !c.present && c.vendor == vendor && c.product == product) d = &c;
+    }
+    for (UsbAudioDevice& c : g_usbAudio) {
+        if (!d && !c.used) d = &c;
+    }
+    for (UsbAudioDevice& c : g_usbAudio) {
+        if (!d && !c.present) d = &c;
+    }
+    if (!d) {
+        UaLine().s(label).s(": no free audio context (").d(UAUDIO_DEVICES).s(" in use): not used").end();
+        return false;
+    }
+
+    // A stream left open from before the unplug keeps its ring until its
+    // owner closes it; nothing of it touches this attachment.
+    d->running = false;
+    d->epConfigured = false;
+    d->needsRestart = false;
+    d->dci = 0;
+    d->controller = &state;
+    d->slotId = slot.slotId;
+    d->rootPortId = slot.rootPortId;
+    d->speedId = slot.speedId;
+    d->vendor = vendor;
+    d->product = product;
+    memcpy(d->serial, serial, sizeof(d->serial));
+    memcpy(d->label, label, sizeof(d->label));
+    d->acInterface = parse.acInterface;
+    d->altCount = parse.altCount;
+    memcpy(d->alts, parse.alts, sizeof(d->alts));
+    d->featureUnit = featureUnit;
+    d->masterVolume = d->masterMute = false;
+    d->channelVolume = d->channelMute = 0;
+    if (fu) {
+        d->masterVolume = fu->controlCount > 0 && (fu->controls[0] & UAC_FU_VOLUME) != 0;
+        d->masterMute = fu->controlCount > 0 && (fu->controls[0] & UAC_FU_MUTE) != 0;
+        for (uint8_t c = 1; c < fu->controlCount && c < 9; ++c) {
+            if (fu->controls[c] & 2) d->channelVolume = static_cast<uint16_t>(d->channelVolume | (1u << c));
+            if (fu->controls[c] & 1) d->channelMute = static_cast<uint16_t>(d->channelMute | (1u << c));
+        }
+    }
+    d->present = true;   // the class requests below go through uac_request
+    uac_read_volume(*d);
+    if (!d->present) {
+        return false;   // its port changed while we asked (unplugged again)
+    }
+    ++d->attachCount;
+    d->used = true;
+
+    IdrvAudioConfig preferred = {};
+    ua_preferred_format(d, &preferred);
+    UaLine().s(label).s(serial[0] ? " (serial " : "").s(serial).s(serial[0] ? ")" : "").s(": playback ready, prefers ")
+        .d(preferred.rate).s(" Hz ").d(preferred.channels).s(" ch 16-bit").end();
+    if (!Audio::registerDevice(&kUsbAudioOps, d)) {
+        UaLine().s(label).s(": the audio registry is full").end();
+        d->present = false;
+        return false;
+    }
+    return true;
+}
+
+// The root port changed (unplugged, or about to be enumerated again): the
+// audio devices on it are gone. Their slots are disabled so nothing touches
+// them again; the next enumeration starts in a fresh one.
+void usb_audio_port_gone(XHCIControllerState& state, uint8_t rootPortId) {
+    for (UsbAudioDevice& d : g_usbAudio) {
+        if (!d.present || d.controller != &state || d.rootPortId != rootPortId) {
+            continue;
+        }
+        const uint8_t slotId = d.slotId;
+        d.present = false;
+        d.running = false;
+        d.epConfigured = false;
+        d.dci = 0;
+        UaLine().s(d.label).s(": gone from port ").d(rootPortId).s(d.open ? " (its stream was open)" : "").end();
+        Audio::unregisterDevice(&d);
+        XHCISlotState& slot = state.slots[slotId];
+        if (slot.allocated) {
+            if (command_disable_slot(state, slotId)) {
+                state.dcbaa[slotId] = 0;
+            }
+            slot.allocated = false;
+            slot.usable = false;
+            slot.configured = false;
+        }
+    }
+}
+
+// From the tick's poll (never inside drain_events): restarts a stream whose
+// endpoint stopped completing TDs.
+void usb_audio_service() {
+    for (UsbAudioDevice& d : g_usbAudio) {
+        if (!d.present || !d.running || !d.epConfigured) continue;
+        const uint64_t now = time_get_uptime_ms();
+        if (!d.needsRestart && now - d.lastEventMs < UAUDIO_STALL_MS) continue;
+        XHCIControllerState& state = *d.controller;
+        XHCISlotState& slot = state.slots[d.slotId];
+        const uint32_t epState = output_endpoint_context(state, slot, d.dci)[0] & 7;
+        ++d.restarts;
+        if (uac_should_log(d.restarts)) {
+            UaLine().s(d.label).s(": no completion for ").d(now - d.lastEventMs).s(" ms (endpoint state ")
+                .d(epState).s("), restarting the stream (").d(d.restarts).s(")").end();
+        }
+        d.running = false;   // its Stopped event is not a completion
+        if (epState == 2) {
+            command_reset_endpoint(state, d.slotId, d.dci, false);
+        } else if (epState == 1) {
+            command_stop_endpoint(state, d.slotId, d.dci, false);
+        }
+        command_set_tr_dequeue(state, d.slotId, d.dci,
+                               d.trbsPhys + static_cast<uint64_t>(d.enqueue) * sizeof(XHCITransferRequestBlock), d.cycle);
+        if (!d.present || !d.epConfigured) continue;   // unplugged meanwhile
+        d.running = true;
+        d.needsRestart = false;
+        d.lastEventMs = time_get_uptime_ms();
+        uac_complete(d, d.tdCount);   // what was queued is lost: the position moves past it
+        uac_report_periods(d);
+        uac_fill(d);
+        uac_doorbell(d);
+    }
+}
+
 bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& target) {
     const uint8_t portId = target.rootPortId ? target.rootPortId : target.portId;
     const uint8_t speedId = target.speedId;
@@ -3116,6 +5173,8 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     const uint16_t vendorId = static_cast<uint16_t>(descriptor[8] | (descriptor[9] << 8));
     const uint16_t productId = static_cast<uint16_t>(descriptor[10] | (descriptor[11] << 8));
     const uint8_t configCount = descriptor[17];
+    const uint8_t productString = descriptor[15];
+    const uint8_t serialString = descriptor[16];
 
     log_str("[usb:xhci] device slot=");
     log_dec(slotId);
@@ -3167,6 +5226,7 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     uint16_t mouseEndpointMaxPacket = 3;
     uint8_t mouseEndpointInterval = 10;
     uint8_t currentMouseInterface = 0;
+    uint16_t mouseReportDescriptorLength = 0;
 
     for (uint16_t offset = 0; offset + 2 <= totalLength;) {
         const uint8_t len = descriptor[offset];
@@ -3261,6 +5321,7 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
                 mouseEndpointMaxPacket = static_cast<uint16_t>((maxPacket & 0x7FF) ? (maxPacket & 0x7FF) : 3);
                 mouseEndpointInterval = descriptor[offset + 6] ? descriptor[offset + 6] : 10;
                 mouseInterface = currentMouseInterface;
+                mouseReportDescriptorLength = currentReportDescriptorLength;
                 foundMouseEndpoint = true;
             }
         }
@@ -3289,6 +5350,13 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     }
     slot.configured = true;
     log_enumeration_stage(state, portId, slotId, "configuration-set");
+
+    // A USB Audio Class 1 playback function (a headset, a USB DAC) becomes an
+    // audio output device; its other interfaces (a headset's HID buttons) are
+    // handled below as usual.
+    if (setup_usb_audio(state, slot, descriptor, totalLength, vendorId, productId, productString, serialString)) {
+        log_enumeration_stage(state, portId, slotId, "usb-audio");
+    }
 
     HIDKeyboardReportLayout keyboardLayout = boot_keyboard_layout();
     if (!foundKeyboardEndpoint) {
@@ -3339,6 +5407,49 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
         }
     }
 
+    // Consumer Control (the media keys): the first HID interface, other than
+    // a boot keyboard or mouse, whose report descriptor has consumer Input
+    // fields; a report-protocol keyboard's own interface counts too, its
+    // reports then carry both (under different report IDs). A STALLed or
+    // failed read costs nothing but the line in the log.
+    bool foundConsumer = false;
+    bool consumerShared = false;
+    uint8_t consumerCandidate = 0;
+    static hid::ConsumerLayout consumerLayout;   // ~0.7 KiB: enumeration runs under the big kernel lock
+    for (uint8_t candidateIndex = 0; candidateIndex < reportKeyboardCandidateCount && !foundConsumer; ++candidateIndex) {
+        const HIDKeyboardCandidate& candidate = reportKeyboardCandidates[candidateIndex];
+        const bool isKeyboard = foundKeyboardEndpoint && !keyboardLayout.bootProtocol &&
+            candidate.interfaceNumber == keyboardInterface;
+        static uint8_t reportDescriptor[XHCI_MAX_HID_REPORT_DESCRIPTOR_BYTES];
+        uint16_t reportLength = candidate.reportDescriptorLength;
+        if (reportLength > sizeof(reportDescriptor)) {
+            reportLength = sizeof(reportDescriptor);
+        }
+        memset(reportDescriptor, 0, sizeof(reportDescriptor));
+        if (reportLength == 0 ||
+            !get_hid_report_descriptor(state, slot, candidate.interfaceNumber, reportLength, reportDescriptor)) {
+            log_str("[usb:hid] if=");
+            log_dec(candidate.interfaceNumber);
+            log_str(" report descriptor read failed\n");
+            continue;
+        }
+        if (!isKeyboard) {
+            log_hid_report_prefix(candidate.interfaceNumber, reportDescriptor, reportLength);
+        }
+        const hid::ParseResult result = hid::parseConsumerControl(reportDescriptor, reportLength, consumerLayout);
+        if (result == hid::ParseResult::Ok) {
+            foundConsumer = true;
+            consumerShared = isKeyboard;
+            consumerCandidate = candidateIndex;
+        } else if (result == hid::ParseResult::Malformed) {
+            log_str("[usb:hid] if=");
+            log_dec(candidate.interfaceNumber);
+            log_str(" report descriptor rejected (malformed), length=");
+            log_dec(reportLength);
+            log_str("\n");
+        }
+    }
+
     bool endpointsOk = true;
     bool selectedInterface = false;
     if (foundKeyboardEndpoint) {
@@ -3360,23 +5471,84 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     } else {
         log_str("[usb:kbd] no keyboard endpoint\n");
     }
+    bool mouseHasConsumer = false;
+    static hid::ConsumerLayout mouseConsumerLayout;   // static, as consumerLayout
     if (foundMouseEndpoint) {
         selectedInterface = true;
+        // Report protocol, as Linux's usbhid runs mice: the boot report need
+        // not carry the wheel (Logitech's c077 leaves it out), so the layout
+        // comes from the report descriptor (hid::parseMouse). Without a
+        // usable one the mouse stays on the boot protocol.
+        static uint8_t mouseDescriptor[XHCI_MAX_HID_REPORT_DESCRIPTOR_BYTES];
+        static hid::MouseLayout mouseLayout;
+        bool haveMouseLayout = false;
+        uint16_t length = mouseReportDescriptorLength;
+        if (length > sizeof(mouseDescriptor)) {
+            length = sizeof(mouseDescriptor);
+        }
+        memset(mouseDescriptor, 0, sizeof(mouseDescriptor));
+        if (length == 0) {
+            log_str("[usb:mouse] if=");
+            log_dec(mouseInterface);
+            log_str(" has no report descriptor\n");
+        } else if (!get_hid_report_descriptor(state, slot, mouseInterface, length, mouseDescriptor)) {
+            log_str("[usb:mouse] if=");
+            log_dec(mouseInterface);
+            log_str(" report descriptor read failed\n");
+        } else {
+            log_hid_report_prefix(mouseInterface, mouseDescriptor, length, 128);
+            const hid::ParseResult parsed = hid::parseMouse(mouseDescriptor, length, mouseLayout);
+            if (parsed == hid::ParseResult::Ok) {
+                haveMouseLayout = true;
+                mouseHasConsumer =
+                    hid::parseConsumerControl(mouseDescriptor, length, mouseConsumerLayout) == hid::ParseResult::Ok;
+            } else {
+                log_str("[usb:mouse] if=");
+                log_dec(mouseInterface);
+                log_str(parsed == hid::ParseResult::Malformed ? " report descriptor rejected (malformed), length="
+                                                              : " report descriptor has no relative mouse report, length=");
+                log_dec(length);
+                log_str("\n");
+            }
+        }
         if (!configure_mouse_endpoint(
             state,
             slot,
             mouseInterface,
             mouseEndpointAddress,
             mouseEndpointMaxPacket,
-            mouseEndpointInterval
+            mouseEndpointInterval,
+            haveMouseLayout ? &mouseLayout : nullptr
         )) {
             log_enumeration_failure(state, portId, slotId, "enable-mouse-endpoint");
             endpointsOk = false;
+            mouseHasConsumer = false;
         } else {
             log_enumeration_stage(state, portId, slotId, "mouse-endpoint-enabled");
+            mouseHasConsumer = mouseHasConsumer && slot.mouseReportProtocol;
         }
     } else {
         log_str("[usb:mouse] no boot mouse endpoint\n");
+    }
+    // After the keyboard and mouse: their Configure Endpoint commands do not
+    // count this endpoint in Context Entries before it is there. A failure
+    // leaves the rest of the device working.
+    if (foundConsumer) {
+        const HIDKeyboardCandidate& candidate = reportKeyboardCandidates[consumerCandidate];
+        if (setup_usb_consumer(state, slot, candidate.interfaceNumber, candidate.endpointAddress,
+                               candidate.endpointMaxPacket, candidate.endpointInterval, consumerLayout,
+                               consumerShared)) {
+            selectedInterface = true;
+            log_enumeration_stage(state, portId, slotId, "consumer-control-enabled");
+        } else {
+            log_str("[usb:hid] consumer control setup failed\n");
+        }
+    }
+    // Consumer keys in the mouse's reports (a receiver's keyboard sends its
+    // media keys under another report ID of the mouse interface).
+    if (mouseHasConsumer &&
+        setup_usb_consumer(state, slot, mouseInterface, 0, 0, 0, mouseConsumerLayout, true)) {
+        selectedInterface = true;
     }
 
     if (deviceIsHub) {
@@ -3435,6 +5607,13 @@ bool bring_up_connected_port(XHCIControllerState& state, uint8_t portIndex) {
         return false;
     }
     state.portBusy[portIndex] = true;
+
+    // Whatever was on this port is gone (unplugged) or about to be reset and
+    // enumerated afresh: an audio device there stops being one now, and the
+    // next enumeration registers it again (the same context: its slot in the
+    // audio registry comes back).
+    usb_audio_port_gone(state, portId);
+    usb_consumer_port_gone(state, portId);   // and its volume keys let go
 
     uint32_t status = mmio_read32(port_base(state, portIndex), XHCI_PORTSC);
     if ((status & XHCI_PORTSC_CCS) == 0) {
@@ -4004,6 +6183,7 @@ bool XHCIController::initialize() {
 
 void XHCIController::poll() {
     handleInterrupt();
+    usb_audio_service();
     for (uint8_t i = 0; i < initializedControllers; ++i) {
         for (uint16_t slot = 0; slot < XHCI_MAX_SLOTS; ++slot) {
             sync_keyboard_leds(g_controllers[i], g_controllers[i].slots[slot]);

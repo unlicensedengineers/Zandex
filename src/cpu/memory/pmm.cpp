@@ -213,6 +213,9 @@ static IrqSpinlock s_pmmLock("pmm");
 // The non-PIE user-image window in frames (see PMM::AllocFrame).
 constexpr uint64_t kWindowFirst = 0x400000ULL / PMM::PAGE_SIZE;
 constexpr uint64_t kWindowEnd = PMM::KERNEL_HIGH_ALLOC_MIN / PMM::PAGE_SIZE;
+// Set when a search found the window full, cleared when a frame in it is freed:
+// once full it stays so, and every allocation searched all of it again.
+static bool s_windowFull = false;
 
 // ── Bit-manipulation helpers ──────────────────────────────────────────────
 void PMM::SetFrame(uint64_t frame) {
@@ -221,6 +224,9 @@ void PMM::SetFrame(uint64_t frame) {
 
 void PMM::ClearFrame(uint64_t frame) {
     s_bitmap[frame / 64] &= ~(1ULL << (frame % 64));
+    if (frame < kWindowEnd) {
+        s_windowFull = false;
+    }
 }
 
 bool PMM::TestFrame(uint64_t frame) {
@@ -416,52 +422,89 @@ void PMM::Initialize(const MemoryMap& map, uint64_t kernelBase, uint64_t kernelS
 
 // ── FindFirstFree ─────────────────────────────────────────────────────────
 uint64_t PMM::FindFirstFree(uint64_t startFrame) {
-    uint64_t startIdx = startFrame / 64;
-    for (uint64_t i = startIdx; i < s_bitmapSize; i++) {
-        if (s_bitmap[i] == 0xFFFFFFFFFFFFFFFFULL)
-            continue;  // Entire qword is full
-
-        // At least one bit is clear – find it
-        for (uint64_t bit = 0; bit < 64; bit++) {
-            uint64_t frame = i * 64 + bit;
-            if (frame < startFrame)
-                continue;
-            if (frame >= s_totalFrames)
-                return 0;
-            if (!(s_bitmap[i] & (1ULL << bit)))
-                return frame;
+    // A word at a time: the free bits of a word are its clear ones.
+    for (uint64_t i = startFrame / 64; i < s_bitmapSize; i++) {
+        uint64_t free = ~s_bitmap[i];
+        if (i == startFrame / 64) {
+            free &= ~0ULL << (startFrame % 64);
+        }
+        if (free) {
+            const uint64_t frame = i * 64 + static_cast<uint64_t>(__builtin_ctzll(free));
+            return frame < s_totalFrames ? frame : 0;
         }
     }
     return 0;  // Nothing free (0 is also reserved, so acts as "null")
+}
+
+// The first used frame at or after `frame` (s_totalFrames if there is none).
+static uint64_t firstUsedFrom(const uint64_t* bitmap, uint64_t words, uint64_t total, uint64_t frame) {
+    for (uint64_t i = frame / 64; i < words; i++) {
+        uint64_t used = bitmap[i];
+        if (i == frame / 64) {
+            used &= ~0ULL << (frame % 64);
+        }
+        if (used) {
+            const uint64_t found = i * 64 + static_cast<uint64_t>(__builtin_ctzll(used));
+            return found < total ? found : total;
+        }
+    }
+    return total;
+}
+
+// The first run of `count` free frames at or after `frame`, or 0.
+uint64_t PMM::findRunFrom(uint64_t frame, uint64_t count) {
+    while (frame < s_totalFrames) {
+        const uint64_t start = FindFirstFree(frame);
+        if (start == 0) {
+            return 0;
+        }
+        const uint64_t end = firstUsedFrom(s_bitmap, s_bitmapSize, s_totalFrames, start);
+        if (end - start >= count) {
+            return start;
+        }
+        frame = end;
+    }
+    return 0;
 }
 
 // ── FindContiguous ────────────────────────────────────────────────────────
 uint64_t PMM::FindContiguous(uint64_t count) {
     if (count == 0) return 0;
     if (count == 1) return FindFirstFree(1);
+    return findRunFrom(1, count);   // skip frame 0
+}
 
-    uint64_t runStart = 0;
-    uint64_t runLen   = 0;
-    uint64_t frame    = 1;  // Skip frame 0
+// ── Reclaim ───────────────────────────────────────────────────────────────
+namespace {
+uint64_t (*s_reclaim)(uint64_t) = nullptr;
 
-    while (frame < s_totalFrames) {
-        if (!TestFrame(frame)) {
-            if (runLen == 0)
-                runStart = frame;
-            runLen++;
-            if (runLen == count)
-                return runStart;
-            frame++;
-        } else {
-            runLen = 0;
-            frame++;
-        }
-    }
-    return 0;
+// Runs `allocate`, and once more if it failed and something was given back.
+template <typename Allocate>
+uint64_t withReclaim(uint64_t pages, Allocate allocate) {
+    const uint64_t got = allocate();
+    if (got != 0 || !s_reclaim) return got;
+    return s_reclaim(pages) != 0 ? allocate() : 0;
+}
+}
+
+void PMM::SetReclaim(uint64_t (*reclaim)(uint64_t)) {
+    s_reclaim = reclaim;
+}
+
+uint64_t PMM::AllocFrame() {
+    return withReclaim(256, [] { return allocOneFrame(); });
+}
+
+uint64_t PMM::AllocFrames(uint64_t count) {
+    return withReclaim(count + 4096, [count] { return allocRun(count); });
+}
+
+uint64_t PMM::AllocFramesAbove(uint64_t count, uint64_t minPhys) {
+    return withReclaim(count + 4096, [count, minPhys] { return allocRunAbove(count, minPhys); });
 }
 
 // ── AllocFrame ────────────────────────────────────────────────────────────
-uint64_t PMM::AllocFrame() {
+uint64_t PMM::allocOneFrame() {
     IrqSpinlockGuard guard(s_pmmLock);
     if (!s_initialized) return 0;
 
@@ -473,9 +516,15 @@ uint64_t PMM::AllocFrame() {
     // Next-fit was scattering single pages over all of RAM until, hours into a
     // build, no 128 KiB run was left above and heap arenas landed in the window.
     static uint64_t s_windowCursor = kWindowFirst;
-    uint64_t frame = FindFirstFree(s_windowCursor);
-    if (frame == 0 || frame >= kWindowEnd) {
-        frame = FindFirstFree(kWindowFirst);
+    uint64_t frame = 0;
+    if (!s_windowFull) {
+        frame = FindFirstFree(s_windowCursor);
+        if (frame == 0 || frame >= kWindowEnd) {
+            frame = FindFirstFree(kWindowFirst);
+        }
+        if (frame == 0 || frame >= kWindowEnd) {
+            s_windowFull = true;
+        }
     }
     if (frame != 0 && frame < kWindowEnd) {
         s_windowCursor = frame + 1;
@@ -526,7 +575,7 @@ void PMM::FreeFrame(uint64_t physAddr) {
 }
 
 // ── AllocFrames ───────────────────────────────────────────────────────────
-uint64_t PMM::AllocFrames(uint64_t count) {
+uint64_t PMM::allocRun(uint64_t count) {
     IrqSpinlockGuard guard(s_pmmLock);
     if (!s_initialized || count == 0) return 0;
 
@@ -546,34 +595,23 @@ uint64_t PMM::AllocFrames(uint64_t count) {
 // kernel metadata (heap arenas, page tables) that is reached through the low
 // identity map and must therefore stay clear of the non-PIE user image window
 // (see PMM::KERNEL_HIGH_ALLOC_MIN). Returns 0 if no qualifying run exists.
-uint64_t PMM::AllocFramesAbove(uint64_t count, uint64_t minPhys) {
+uint64_t PMM::allocRunAbove(uint64_t count, uint64_t minPhys) {
     IrqSpinlockGuard guard(s_pmmLock);
     if (!s_initialized || count == 0) return 0;
 
     uint64_t frame = minPhys / PAGE_SIZE;
     if (frame < 1) frame = 1;   // never hand out the null-guard frame
 
-    uint64_t runStart = 0;
-    uint64_t runLen = 0;
-    while (frame < s_totalFrames) {
-        if (!TestFrame(frame)) {
-            if (runLen == 0) runStart = frame;
-            runLen++;
-            if (runLen == count) {
-                for (uint64_t f = runStart; f < runStart + count; f++) {
-                    SetFrame(f);
-                    s_refcount[f] = 1;
-                    s_usedFrames++;
-                }
-                return runStart * PAGE_SIZE;
-            }
-            frame++;
-        } else {
-            runLen = 0;
-            frame++;
-        }
+    const uint64_t runStart = findRunFrom(frame, count);
+    if (runStart == 0) {
+        return 0;   // no contiguous run at/above minPhys
     }
-    return 0;   // no contiguous run at/above minPhys
+    for (uint64_t f = runStart; f < runStart + count; f++) {
+        SetFrame(f);
+        s_refcount[f] = 1;
+        s_usedFrames++;
+    }
+    return runStart * PAGE_SIZE;
 }
 
 uint64_t PMM::AllocFramesBelow(uint64_t count, uint64_t maxPhys) {

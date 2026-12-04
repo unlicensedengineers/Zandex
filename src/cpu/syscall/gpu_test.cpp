@@ -311,6 +311,7 @@ uint64_t Syscall::sys_gpu_test(uint64_t command, uint64_t buffer, uint64_t lengt
         case GpuTestCommand::Engine:
             name = "engine";
             ok = gpu.engineStoreTest(intel_gen9::EngineId::Blitter);
+            ok = gpu.engineStoreTest(intel_gen9::EngineId::Video) && ok;
             break;
         case GpuTestCommand::Render:
             name = "render";
@@ -331,6 +332,16 @@ uint64_t Syscall::sys_gpu_test(uint64_t command, uint64_t buffer, uint64_t lengt
         case GpuTestCommand::DrmState:
             name = "state";
             gpu.logRequestState();
+            ok = true;
+            break;
+        case GpuTestCommand::ClockAuto:
+        case GpuTestCommand::ClockMax:
+        case GpuTestCommand::ClockMin:
+            name = "clock";
+            gpu.setClockMode(which == GpuTestCommand::ClockMax ? IntelGen9Driver::ClockMode::Max
+                             : which == GpuTestCommand::ClockMin ? IntelGen9Driver::ClockMode::Min
+                                                                   : IntelGen9Driver::ClockMode::Auto);
+            gpu.logClock();
             ok = true;
             break;
         default:

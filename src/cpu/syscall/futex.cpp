@@ -87,20 +87,18 @@ uint64_t Syscall::sys_futex_wait(uint64_t address, uint64_t expected, uint64_t t
     if (current->hasDeliverableSignal()) return syscall_error(SysErrInterrupted);
 
     const bool timed = timeoutNs != kFutexNoTimeout;
-    uint64_t deadlineMs = 0;
+    uint64_t deadlineNs = 0;
     if (timed) {
         if (timeoutNs == 0) return syscall_error(SysErrTimedOut);
-        // Never early: the deadline is rounded up to the tick's milliseconds.
         const uint64_t now = time_get_uptime_ns();
-        const uint64_t deadlineNs = timeoutNs > UINT64_MAX - now ? UINT64_MAX : now + timeoutNs;
-        deadlineMs = deadlineNs / 1000000 + (deadlineNs % 1000000 ? 1 : 0);
+        deadlineNs = timeoutNs > UINT64_MAX - now ? UINT64_MAX : now + timeoutNs;
     }
 
     enqueue(current, keyOf(current, address));
     // Others may wake this process for reasons of their own (an IPC message);
     // it stays queued and goes back to sleep.
     while (true) {
-        if (timed) current->sleepUntil(deadlineMs);
+        if (timed) current->sleepUntilNs(deadlineNs);
         current->setState(ProcessState::Blocked);
         Scheduler::get().scheduleFromSyscall();
         current->clearSleep();
@@ -112,7 +110,7 @@ uint64_t Syscall::sys_futex_wait(uint64_t address, uint64_t expected, uint64_t t
             futexForget(current);
             return syscall_error(SysErrInterrupted);
         }
-        if (timed && time_get_uptime_ms() >= deadlineMs) {
+        if (timed && time_get_uptime_ns() >= deadlineNs) {
             futexForget(current);
             return syscall_error(SysErrTimedOut);
         }

@@ -26,6 +26,11 @@ public:
     // Returns the physical address, or 0 on failure.
     static uint64_t AllocFrame();
 
+    // Asked for memory when an allocation finds none (the file cache): gives
+    // back up to so many pages and returns how many. The allocation is then
+    // tried once more. Called with no lock of the PMM's held.
+    static void SetReclaim(uint64_t (*reclaim)(uint64_t pages));
+
     // Free a previously allocated 4 KiB physical frame.
     // Refcount-aware: only actually released once the last reference drops.
     static void FreeFrame(uint64_t physAddr);
@@ -122,7 +127,11 @@ private:
 
     // Find the first free frame starting at `startFrame`.
     static uint64_t FindFirstFree(uint64_t startFrame = 0);
+    static uint64_t findRunFrom(uint64_t frame, uint64_t count);
 
     // Find `count` contiguous free frames.
     static uint64_t FindContiguous(uint64_t count);
+    static uint64_t allocOneFrame();
+    static uint64_t allocRun(uint64_t count);
+    static uint64_t allocRunAbove(uint64_t count, uint64_t minPhys);
 };

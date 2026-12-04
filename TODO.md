@@ -187,7 +187,10 @@ thread waiting for anything spins through `Yield`, big kernel lock included. Wan
 - [x] 8. On the PC (2026-11-24): gl-offscreen, vk-offscreen and drm-probe pass; gl-window 25.7 -> 29.7 fps,
       vk-window 24.9 -> 29.9 fps. CPU use was not measured. Now exactly every second vblank of 60 Hz:
       the compositor's frame (draw, glFinish, flip) takes more than 16.7 ms.
-- [ ] GPU clock: the Gen9 driver never sets one (no RPNSWREQ/RPS at all), so the HD 530 may run at its
+- [x] GPU clock (2026-11-26, confirmed on the PC: gl-window ~120 fps in auto/max, 79 at min; the
+      compositor's GPU time per frame 25-45 ms -> 4-6 ms; the HD 530 runs 350-1050 MHz):
+      `intel_gen9_rps.cpp` requests the maximum while requests run, the minimum after 250 ms idle;
+      boot logs "[i915] GPU clock: MIN-MAX MHz ... now". Was: the Gen9 driver never sets one (no RPNSWREQ/RPS at all), so the HD 530 may run at its
       boot clock (350 MHz of 1050?). Not proven. First read RPNSWREQ (0xA008), RPSTAT1 (0xA01C) and
       RP_STATE_CAP (MCHBAR mirror 0x145998) in `gpu-test state`; then a gpu-test experiment that requests
       the maximum (i915's intel_rps.c, Gen9) and gl-window again.
@@ -225,20 +228,110 @@ InstantOS front end (Ladybird's only desktop UI is Qt). About 30 Rust crates (Li
 IPC, GC, allocator), ~35 vcpkg dependencies (Skia, ICU, HarfBuzz, FreeType, fontconfig, FFmpeg,
 libavif, libwebp, curl with HTTP/2-3, sqlite3, simdutf, mimalloc, llvm-libc, ...).
 
-- [ ] 1. Rust on InstantOS: Rust 1.98 with the musl target, its std linked against mlibc; a Rust
-      program (threads, Mutex/Condvar, fs, time, process, sockets, panics with unwinding,
-      thread_local) passes in the thread suite. mlibc gets a `syscall()` for what std calls
-      directly (futex, getrandom; the rest ENOSYS so std falls back); musl and mlibc layouts of
-      what std passes by pointer checked.
-- [ ] 2. The dependencies: vcpkg with an `x64-instantos` triplet (clang 20, libc++ and mlibc,
-      CMAKE_SYSTEM_NAME Linux) for Ladybird's vcpkg.json without Qt, D-Bus, ANGLE and Vulkan.
-- [ ] 3. LibJS: Ladybird configured for InstantOS; `js` and test-js run in the OS.
-- [ ] 4. All libraries and services; a page rendered headless in the OS (WebContent, RequestServer,
-      ImageDecoder over IPC) to an image.
-- [ ] 5. The front end (`UI/InstantOS` on the UI library): a window, tabs, address bar, the page
-      from WebContent's shared bitmaps, input.
-- [ ] 6. HTTPS, fonts, images and media in real use; then Skia on the GPU (Vulkan through Mesa's
-      anv) and the PC.
+- [x] 1. Rust on InstantOS. DONE 2026-11-25: `tools/rust-port` (README.md), `rust-smoke` 30/30 in
+      the thread suite on 1, 2, 4 and 6 CPUs (the VPS, KVM). std's musl build runs on mlibc through
+      `compat.c` (the two types whose layouts differ: `pthread_attr_t`, `struct sigaction`) and the
+      functions mlibc lacked (see README.md). Found on the way: SYSRET's SS lost its RPL on AMD
+      (every AMD CPU crashed on the first interrupt in user mode: `STAR` 0x10 -> 0x13),
+      `Sleep`/`poll`/sockets/`alarm` woke up to 1 ms early (`time_deadline_after_ms`), a loopback
+      `accept` reported an 8-byte address of 0.0.0.0, `/proc/self/exe` (kernel), `FIONBIO`. The
+      feature suite is green on AMD under KVM (638/638 at 1 and 2 CPUs, 640/640 at 4 and 6).
+- [x] 2. The dependencies. DONE 2026-11-25: vcpkg with the `x64-instantos` triplet (clang 20, libc++
+      and mlibc, CMAKE_SYSTEM_NAME Linux; `tools/ladybird-port`) builds all 61 libraries of Ladybird's
+      vcpkg.json without Qt, D-Bus, ANGLE, Vulkan and libedit; `check-libs.sh` finds nothing
+      undefined; `deps-smoke` (Skia, ICU, HarfBuzz, FreeType, fontconfig, curl, OpenSSL, sqlite, image
+      codecs, mimalloc) 36/36 in the OS. Found on the way: advisory file locks
+      (`src/fs/file_locks.cpp`: fcntl, OFD, flock), `Madvise` (179), connect to a closed loopback
+      port hung, mlibc's pipe2 ignored its flags; `lock-suite` 73/73 in the thread suite. Known gap:
+      MAP_SHARED of an ext4 file is a private copy per process (sqlite WAL between processes).
+- [x] 3. LibJS. DONE 2026-11-25: `tools/ladybird-port/build-ladybird.sh` (source changes in
+      `patch-ladybird.py`, Rust crates through `instantos-cargo`) builds `js` and `test-js-runtime`;
+      `run-suite.sh` boots them from a root disk. LibJS's runtime suite passes with the JIT: 9262
+      tests in 2376 suites, 0 failed, 33 s (4 CPUs, KVM). Found on the way: munmap/mprotect walked
+      every page of a range and shot down the TLB for each (72 s, and the boot CPU out for up to
+      6 s: now `NextMappedIn` and batches), RLIMIT_STACK read as unlimited.
+      Not there: clone()-based spawn (posix_spawn instead, so die_with_parent is not honoured),
+      pkeys, seccomp/landlock, inotify, libedit.
+- [x] 4. All libraries and services. DONE 2026-11-25: `GUI=1 build-ladybird.sh Hub WebContent
+      RequestServer ImageDecoder Compositor MediaServer AudioServer VideoDecoderServer SystemProbe`;
+      `Hub --headless=screenshot|text URL` (the Hub needs no UI in headless mode) renders a local
+      page, example.com and Wikipedia's "Operating system" (800x25218 px, images, scripts) over
+      HTTPS in the OS. It wants `FONTCONFIG_FILE` (`fonts.conf`) and `SSL_CERT_FILE` in the
+      environment. Found on the way: fstat of a socket, `memfd_create("")`. Left out: the sandbox
+      (renderers run unsandboxed), crash reports, WebGL (no ANGLE), WebRTC (tokio wants epoll and
+      eventfd), gamepads, audio output, notifications, process statistics, inotify. Fonts cover
+      Latin and Cyrillic only.
+- [x] 5. The front end. DONE 2026-11-25: `tools/ladybird-port/ui` (README.md there): the browser in
+      the window's process, tabs, address bar, page input, alerts, `<select>`, context menus, find,
+      zoom, clipboard, on the desktop's UI library (new there: `Window::start/step/finish` for a
+      program with its own loop, `TextBox` with 2047 characters, the clipboard and select-on-focus).
+      `package.sh` stages `/opt/ladybird` (206 MB); the taskbar's Web tile starts it when installed,
+      NetSurf otherwise. `run-ui-suite.sh` (real mouse and keys over QMP, KVM) 22/22. Found on the
+      way: on a machine with the shared libc++ the compositor linked it and did not start (static
+      now); images without NetSurf lacked mlibc's libdl/libm; `backtrace`/`backtrace_symbols`.
+- [ ] 6. Real use, and the PC:
+      - [x] memory: libraries are mapped, not read (`MLIBC_MAP_DSO_SEGMENTS`), and a file's pages are
+        kept once for every process that maps it (`src/memory/file_cache.cpp`): the browser with two
+        tabs takes about 450 MiB instead of 1,230 (2026-11-25). The main program and ld.so are still
+        read by the kernel's loader, a copy each.
+      - MAP_SHARED ext4 files shared between processes; inotify, epoll/eventfd (then WebRTC)
+      - [x] sound (audio plan step 8, 2026-11-28): the AudioServer's `INSTANTOS` backend
+        (`tools/ladybird-port/audioserver`) plays each tab's mix as an audio-manager stream (48 kHz
+        stereo float, opened while it plays). `run-sound-suite.sh` on hippo (KVM): a WAV, Ogg/Opus,
+        MP3 (both paused by script), a Web Audio oscillator and the WAV again, recorded from QEMU's
+        HDA, each at its frequency, level and length, no gaps or clicks: 81/81. Open: the browser's
+        first sound sometimes has a 7 ms gap 60 ms in (the media sink's 60 ms decoded ahead run out
+        before its cold pipeline makes more; 3 runs in 5 with 10-30 ms before the backend's fill ramp,
+        1 in 3 after). Not done: capture (getUserMedia), device choice from the page (audio-manager
+        picks the output).
+      - fonts for other scripts, text beyond ASCII in the UI library; cursor shapes; file pickers,
+        prompt(), downloads
+      - the sandbox; Skia on the GPU (Vulkan through Mesa's anv); WebGL
+      - the PC: `instant-install` unpacks Ladybird from the PC INITRD (done). First run 2026-11-25:
+        google.com did not resolve, 1.1.1.1 "SSL handshake failed", discord.com/login half loaded.
+        Fixed the same day, reproduced with `tools/net-suite/pppoe/pppoe.sh` on hippo:
+        `recvmmsg`/`sendmmsg` in mlibc (HTTP/3 crashed RequestServer), a UDP `connect` binds (QUIC's
+        getsockname), path MTU discovery for TCP (the line is PPPoE, 1492 bytes), and a resolver that
+        retries and tries every name server (the router there answers google.com with a referral:
+        `netcfg dns 1.1.1.1 8.8.8.8`). Open: a second run on the PC.
+      - speed (2026-11-26, measured with `kprof` on hippo behind `pppoe.sh`): wake-ups by channel,
+        a 64 MiB set-associative ext4 block cache, faster mlibc memcpy/memset/strlen/memmove, word-wise
+        frame search, a region hint for page faults: Wikipedia 3.7 -> 2.5 s, Google 3.3 -> 1.7 s,
+        Discord 12.2 -> 6.5 s. 2026-11-26 round 2: the clock from a shared page (no syscall), ppoll
+        without sigprocmask, lock-free TLS access, sequential anonymous fault-around, NMIs on their own
+        stack: Discord 4.4-4.7 s. Next: page faults off the big kernel lock (a per-address-space lock
+        around every mapping change), fewer reschedule IPIs, x2APIC (every xAPIC access is a VM exit),
+        a name cache for path lookups; why page faults on a program's own CR3 broke the kernel
+      - [x] Discord DM black page on the PC (2026-11-28): ~100 lazily loaded chunks on one HTTP/2
+        connection to discord.com failed together after 81 s (curl 16 "Error in the HTTP2 framing
+        layer", one 56). Our TCP never answered a zero-window probe: Linux (Cloudflare) probes a closed
+        window with an empty segment at RCV.NXT - 1, every RTO doubling, and only an ACK says it
+        opened. With the window update after a zero window lost (load, bursty loss) the connection
+        froze; on hippo, Cloudflare probed such a connection 6 times over 2 minutes and then dropped
+        it without a word (no RST in the next 8 minutes), so the browser kept multiplexing requests
+        onto a dead connection until something reset it. Seen on the wire through `pppoe.sh` (every Cloudflare probe in 5 runs
+        unanswered; all answered after the fix). Fixed in `processTcpSegment` (an ACK in reply, not
+        counted as a duplicate ACK); net suite "TCP: a closed window and lost window updates" (the
+        fake host's `PersistSender`): old kernel stalls at 260845 of 600000 bytes, now 1.4 s.
+        Open: TCP keepalive (the socket options are accepted but nothing is sent, so a connection
+        the peer dropped silently is noticed only when we send).
+      - YouTube's player showing an error on the PC (2026-11-28): YouTube plays on hippo (KVM, real
+        youtube.com): watch pages, ads, autoplay, Shorts, a seek, a background tab, AV1 480p
+        (YouTube's default here: `decodingInfo` says AV1 1080p is smooth), VP9 720p/1080p, with 2 vCPUs
+        and with the VM starved to under one core; a 2-minute network blackhole only stalls it. The
+        one error seen: "Your browser can't play this video" on DRM titles (YouTube's "Free with ads"
+        movies, which autoplay picked), since Ladybird has no EME/Widevine. The PC's log had no failed
+        googlevideo request and no media error (Ladybird told only the page), but YouTube's own record
+        (`yt-player-bandwidth` in localStorage) shows network interruptions of up to 40 s (143 s in
+        that hour) and 3.5 s mean request delay, against none and 0.036 s on hippo: the PC's
+        connections froze, which the zero-window fix above explains (a starved RequestServer closes the
+        window). Media errors now go to the log (`[media] ...`, `patch-ladybird.py`). Engine gaps seen:
+        `endOfStream("decode"|"network")` and a failed append do not error the media element
+        (MediaSource.cpp FIXMEs), an append of garbage is ignored. Open: a PC run with both fixes; the
+        i3-6100's CPU (1080p30 VP9 took ~0.8 of a hippo core, ~1.5 of the PC's, beside Discord)
+      - one kernel fault seen once, under nested KVM on hippo (2026-11-25): a page fault with a user
+        RIP, CS 8 and the flags of a syscall entry (or of the instruction before sysretq), in login's
+        read; not reproduced
 
 ### Signals (2026-11-25)
 
@@ -389,6 +482,19 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
       (`tools/build-gnu-tool.sh find|xargs`) so the dev disk has them.
 - [ ] A shortcut or icon for the terminal's compiler (e.g. open `/examples` in the file
       browser); a native text editor would make it a real development environment.
+
+## Store (started 2026-12-04, plans/store.md)
+
+- [x] Design (Figma "11 · Store", 11a-11l)
+- [x] `/bin/store`, the server on hippo, publish.py, keys; dependencies; user vs root installs; ratings
+- [x] The window v1 (`/Apps/Store`): Home, kinds, item page, Library, search, install/remove/update/open/rate
+- [ ] Themes and wallpapers: read `~/.config/themes` and `~/Pictures/Wallpapers`; Apply from the Store
+- [ ] `~/.local/bin` on the terminal's PATH, `~/.local/lib` for the loader (a user's packages)
+- [ ] Drivers: "For this PC" (match `devices=` against PCI ids), `modload` after install
+- [ ] Touchpoints: start menu STORE results, toasts, the taskbar tile's progress, Settings › Installed apps, Files
+- [ ] Updates when idle; pause/cancel a download; the space check before one; screenshots on item pages
+- [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird and gcc are published
+- [ ] The PC: try it by hand (Ladybird and gcc from the Store on the installed system)
 
 ## Desktop polish (paused 2026-10-28)
 

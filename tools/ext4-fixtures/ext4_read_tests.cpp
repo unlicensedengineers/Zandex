@@ -559,6 +559,83 @@ static void testInterleavedWorkers(const char* path, uint32_t seed) {
 // 15 parallel gcc's creating temp files in /work/tmp got ENOENT, and entries
 // were lost). Two handles on one directory and one file, each used after the
 // other changed the inode, must see and keep each other's changes.
+// SQLite's write-ahead log as Ladybird's caches and cookies write it: per
+// commit a 24-byte frame header, then a 4 KiB page straddling two blocks. Each
+// part-block write used to be device commands of its own (on the PC's hard
+// disk, seeks: RequestServer spent its time there and stopped answering); they
+// are held in the running transaction now, so the whole run is a few commits.
+class CountingBlockDevice : public FileBlockDevice {
+public:
+    using FileBlockDevice::FileBlockDevice;
+    bool write(uint64_t offset, const void* buffer, uint64_t sz) override {
+        ++writes;
+        return FileBlockDevice::write(offset, buffer, sz);
+    }
+    uint64_t writes = 0;
+};
+
+static void testSmallAppends(const char* path) {
+    std::printf("== small appends (%s) ==\n", path);
+    FILE* f = std::fopen(path, "r+b");
+    if (!f) { std::printf("  FAIL: cannot open %s\n", path); ++g_failures; ++g_checks; return; }
+    fseek(f, 0, SEEK_END); long fileSize = ftell(f); fseek(f, 0, SEEK_SET);
+    enum { kFrames = 300, kPage = 4096, kHeader = 24 };
+    std::vector<uint8_t> expect;
+    {
+        CountingBlockDevice dev(f, static_cast<uint64_t>(fileSize));
+        Ext4FS fs(&dev);
+        CHECK(fs.mount("/") == 0);
+        VNode* root = fs.getRoot();
+        VNode* wal = nullptr;
+        CHECK(root->ops->create(root, "wal", 0644, &wal) == 0 && wal);
+        const uint64_t before = dev.writes;
+        uint8_t page[kPage];
+        uint8_t header[kHeader];
+        uint64_t offset = 32;
+        expect.assign(32, 0);
+        CHECK(wal && wal->ops->write(wal, expect.data(), 32, 0) == 32);
+        int bad = 0;
+        for (int i = 0; wal && i < kFrames; ++i) {
+            for (int k = 0; k < kHeader; ++k) header[k] = static_cast<uint8_t>(i * 7 + k);
+            for (int k = 0; k < kPage; ++k) page[k] = static_cast<uint8_t>(i + k * 13);
+            bad += wal->ops->write(wal, header, kHeader, offset) != kHeader;
+            bad += wal->ops->write(wal, page, kPage, offset + kHeader) != kPage;
+            expect.insert(expect.end(), header, header + kHeader);
+            expect.insert(expect.end(), page, page + kPage);
+            offset += kHeader + kPage;
+            if (i % 50 == 49) {
+                // Read back mid-transaction: the held blocks, not the disk's.
+                std::vector<uint8_t> got(expect.size());
+                const int64_t r = wal->ops->read(wal, got.data(), got.size(), 0);
+                bad += r != static_cast<int64_t>(got.size()) || got != expect;
+            }
+        }
+        CHECK(bad == 0);
+        const uint64_t frameWrites = dev.writes - before;
+        fs.sync();
+        std::printf("  %d frames: %llu device writes (902 when written directly), %llu commits\n", kFrames,
+                    static_cast<unsigned long long>(frameWrites),
+                    static_cast<unsigned long long>(fs.commitCount()));
+        CHECK(frameWrites < kFrames / 2);
+        if (wal) releaseFresh(fs, wal);
+    }
+    fseek(f, 0, SEEK_SET);
+    {
+        FileBlockDevice dev2(f, static_cast<uint64_t>(fileSize));
+        Ext4FS fs2(&dev2);
+        CHECK(fs2.mount("/") == 0);
+        VNode* wal = resolveFresh(fs2, "/wal");
+        CHECK(wal != nullptr);
+        if (wal) {
+            std::vector<uint8_t> got(expect.size());
+            CHECK(wal->ops->read(wal, got.data(), got.size(), 0) == static_cast<int64_t>(got.size()));
+            CHECK(got == expect);
+            releaseFresh(fs2, wal);
+        }
+    }
+    std::fclose(f);
+}
+
 static void testStaleHandles(const char* path) {
     std::printf("== stale handles (%s) ==\n", path);
     FILE* f = std::fopen(path, "r+b");
@@ -1263,6 +1340,7 @@ int main(int argc, char** argv) {
     for (uint32_t s = 1; s <= 4; ++s) testJournalFuzz(jfuzzPath, jcrashPath, s * 977u + 3, 1500, s > 2);
     for (uint32_t s = 1; s <= 3; ++s) testInterleavedWorkers(jfuzzPath, s * 7919u);
     testStaleHandles(jfuzzPath);
+    testSmallAppends(jfuzzPath);
 
     char htreePath[512];
     std::snprintf(htreePath, sizeof(htreePath), "%s/ext4hw.img", dir);

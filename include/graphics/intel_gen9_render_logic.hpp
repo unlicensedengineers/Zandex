@@ -30,6 +30,7 @@ constexpr uint32_t MI_ARB_ENABLE = 1u << 0;
 constexpr uint32_t MI_ARB_DISABLE = 0;
 constexpr uint32_t MI_FLUSH_DW_STORE_INDEX = 1u << 21;
 constexpr uint32_t MI_INVALIDATE_TLB = 1u << 18;
+constexpr uint32_t MI_INVALIDATE_BSD = 1u << 7;    // MI_FLUSH_DW on the video engine
 
 constexpr uint32_t gfxOpPipeControl(uint32_t length) { return (3u << 29) | (3u << 27) | (2u << 24) | (length - 2); }
 constexpr uint32_t PIPE_CONTROL_GLOBAL_GTT_IVB = 1u << 24;
@@ -423,10 +424,10 @@ inline uint32_t* emitFlushRcs(uint32_t* cs, bool flush, bool invalidate) {
 }
 
 // gen8_emit_flush_xcs: MI_FLUSH_DW with a post-sync store (a barrier), and
-// the TLB invalidation.
-inline uint32_t* emitFlushXcs(uint32_t* cs, bool invalidate) {
+// the TLB invalidation (on the video engine also its own caches').
+inline uint32_t* emitFlushXcs(uint32_t* cs, bool invalidate, bool video = false) {
     cs[0] = (MI_FLUSH_DW + 1) | MI_FLUSH_DW_STORE_INDEX | MI_FLUSH_DW_OP_STOREDW |
-            (invalidate ? MI_INVALIDATE_TLB : 0);
+            (invalidate ? MI_INVALIDATE_TLB : 0) | (invalidate && video ? MI_INVALIDATE_BSD : 0);
     cs[1] = LRC_PPHWSP_SCRATCH_ADDR;
     cs[2] = 0;
     cs[3] = 0;
@@ -599,6 +600,7 @@ inline uint32_t ringPlacement(uint32_t tail, uint32_t bytes, uint32_t ringBytes)
 constexpr uint32_t MOCS_ENTRIES = 62;               // GEN9_NUM_MOCS_ENTRIES
 constexpr uint32_t GEN9_RCS_MOCS_BASE = 0xC800;     // GEN9_GFX_MOCS(0); context-saved
 constexpr uint32_t GEN9_BCS_MOCS_BASE = 0xCC00;     // GEN9_BLT_MOCS(0)
+constexpr uint32_t GEN9_VCS0_MOCS_BASE = 0xC900;    // GEN9_MFX0_MOCS(0)
 constexpr uint32_t GEN9_LNCFCMOCS_BASE = 0xB020;    // two 16-bit L3 entries a register
 
 // LE_CACHEABILITY (bits 1:0: 0 page table, 1 UC, 3 WB), LE_TGT_CACHE (3:2:

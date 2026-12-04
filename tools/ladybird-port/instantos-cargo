@@ -1,0 +1,35 @@
+#!/bin/bash
+# cargo for the Ladybird port: what Ladybird's CMake runs as RUST_CARGO. Crates
+# are built for x86_64-unknown-linux-musl against mlibc, so after a static
+# library is built its references to the few functions whose types differ are
+# sent to tools/rust-port/compat.c (redirect-archive.sh), which instantos-cc
+# links into everything.
+set -e
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+port="$here/../rust-port"
+T=x86_64-unknown-linux-musl
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-} -Ctarget-feature=-crt-static -Clink-self-contained=no -Crelocation-model=pic"
+"${REAL_CARGO:-cargo}" "$@"
+
+[ "${1:-}" = rustc ] || exit 0
+dir= ; pkg= ; profile=debug
+prev=
+for a in "$@"; do
+  case "$prev" in --target-dir) dir="$a" ;; --package) pkg="$a" ;; esac
+  [ "$a" = --release ] && profile=release
+  [ "$a" = -- ] && break
+  prev="$a"
+done
+lib="$dir/$T/$profile/lib$pkg.a"
+[ -f "$lib" ] || exit 0
+# The stamp names the file this made (cargo puts its own back, under an old
+# date, whenever it runs) and the list it was made with.
+stamp="$lib.redirected"
+state() { echo "$(stat -c '%i %s %Y' "$lib") $(cksum < "$port/wrapped-symbols")"; }
+if [ ! -e "$stamp" ] || [ "$(state)" != "$(cat "$stamp")" ]; then
+  # cargo's file is a hard link into deps/: that one stays as rustc wrote it.
+  cp "$lib" "$lib.new"
+  OBJCOPY="${OBJCOPY:-/usr/lib/llvm-20/bin/llvm-objcopy}" sh "$port/redirect-archive.sh" "$lib.new"
+  mv -f "$lib.new" "$lib"   # newer than what linked the last one
+  state > "$stamp"
+fi

@@ -335,6 +335,7 @@ public:
     int unmount() override;
     VNode* getRoot() override;
     bool isBlockBacked() const override { return true; }
+    bool cachesPages() const override { return true; }   // the storage lock's wrappers tell the cache
     // Every lookup makes a fresh node (makeVNode); the root is kept.
     void releaseNode(VNode* node) override;
 
@@ -412,6 +413,18 @@ public:
     // What the mount replayed from a dirty journal (0: it was clean).
     uint32_t replayedTransactions() const { return replayedTransactions_; }
     uint32_t replayedBlocks() const { return replayedBlocks_; }
+    // The journal says it needs recovery (RECOVER), and the mount was
+    // read-only, so it was not replayed.
+    bool needsRecovery() const { return needsRecovery_; }
+    // The volume label (s_volume_name), NUL-terminated, at most 16 bytes.
+    void copyLabel(char* out, size_t size) const {
+        size_t n = 0;
+        while (n + 1 < size && n < sizeof(sb.s_volume_name) && sb.s_volume_name[n]) {
+            out[n] = sb.s_volume_name[n];
+            ++n;
+        }
+        if (size) out[n] = 0;
+    }
     // Mounted ext4 volumes, for a system-wide sync (StorageSync, reboot).
     static uint32_t mountedCount();
     static Ext4FS* mountedVolume(uint32_t index);
@@ -526,9 +539,15 @@ private:
     VNodeOps ops{};
 
     // Block cache storage (allocated at mount once blockSize is known).
-    uint8_t* cacheData = nullptr;   // cacheSlots * blockSize bytes
+    // The block cache: kCacheWays-way set associative, least recently used out.
+    // A slot's buffer is allocated the first time it is filled.
+    static constexpr uint32_t kCacheWays = 8;
+    uint8_t** cacheData = nullptr;  // cacheSlots buffers of blockSize bytes (nullptr: not yet used)
     uint64_t* cacheTag = nullptr;   // owning block per slot (~0 == empty)
+    uint32_t* cacheUsed = nullptr;  // when each slot was last used (cacheClock)
     uint32_t cacheSlots = 0;        // 0 disables caching (falls back to direct I/O)
+    uint32_t cacheClock = 0;
+    uint8_t* cachedBlock(uint64_t block);    // the cached copy, or nullptr
 
     // Geometry derived from the superblock at mount time.
     Ext4Superblock sb;
@@ -561,6 +580,7 @@ private:
     static constexpr int kJHashSize = 512; // open-addressing index over jBlockNum
     uint32_t replayedTransactions_ = 0;
     uint32_t replayedBlocks_ = 0;
+    bool needsRecovery_ = false;
     bool jWriteEnabled;      // journal present, writable, and a simple (uncsummed) format
     bool jActive;            // a transaction is currently open
     bool jSkipCheckpoint;    // test hook: commit but do not checkpoint

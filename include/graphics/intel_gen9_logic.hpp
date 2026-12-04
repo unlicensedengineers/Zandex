@@ -228,6 +228,7 @@ inline uint64_t ptePhys(uint64_t pte) {
 
 constexpr uint32_t RENDER_RING_BASE = 0x02000;
 constexpr uint32_t BLT_RING_BASE = 0x22000;
+constexpr uint32_t VCS_RING_BASE = 0x12000;   // GEN6_BSD_RING_BASE: the video engine (VCS0)
 
 // Registers relative to an engine's base.
 constexpr uint32_t RING_TAIL = 0x30;
@@ -265,6 +266,7 @@ constexpr uint32_t RING_VALID = 1;
 constexpr uint32_t REG_GDRST = 0x941c;            // GEN6_GDRST
 constexpr uint32_t GRDOM_FULL = 1u << 0;
 constexpr uint32_t GRDOM_RENDER = 1u << 1;
+constexpr uint32_t GRDOM_MEDIA = 1u << 2;     // GEN6_GRDOM_MEDIA: VCS0
 constexpr uint32_t GRDOM_BLT = 1u << 3;
 
 // Interrupts (Gen8+; intel_gmd_interrupt_regs.h, i915_reg.h). The master
@@ -274,12 +276,19 @@ constexpr uint32_t REG_MASTER_IRQ = 0x44200;
 constexpr uint32_t MASTER_IRQ_CONTROL = 1u << 31;
 constexpr uint32_t MASTER_GT_RCS_IRQ = 1u << 0;
 constexpr uint32_t MASTER_GT_BCS_IRQ = 1u << 1;
+constexpr uint32_t MASTER_GT_VCS0_IRQ = 1u << 2;   // GEN8_GT_VCS0_IRQ: GT bank 1, bits 15:0
 constexpr uint32_t REG_GT_IMR0 = 0x44304;
 constexpr uint32_t REG_GT_IIR0 = 0x44308;
 constexpr uint32_t REG_GT_IER0 = 0x4430c;
+// GT bank N is at 0x44300 + 0x10 * N (GEN8_GT_ISR/IMR/IIR/IER); bank 1 holds
+// the video engines (VCS0 in bits 15:0, VCS1 in 31:16, which GT2 lacks).
+constexpr uint32_t gtImr(uint32_t bank) { return REG_GT_IMR0 + 0x10 * bank; }
+constexpr uint32_t gtIir(uint32_t bank) { return REG_GT_IIR0 + 0x10 * bank; }
+constexpr uint32_t gtIer(uint32_t bank) { return REG_GT_IER0 + 0x10 * bank; }
 constexpr uint32_t REG_PCU_IER = 0x444ec;
 constexpr uint32_t RCS_IRQ_SHIFT = 0;
 constexpr uint32_t BCS_IRQ_SHIFT = 16;
+constexpr uint32_t VCS_IRQ_SHIFT = 0;          // in GT bank 1
 constexpr uint32_t GT_RENDER_USER_INTERRUPT = 1u << 0;
 constexpr uint32_t GT_CS_MASTER_ERROR_INTERRUPT = 1u << 3;
 constexpr uint32_t GT_CONTEXT_SWITCH_INTERRUPT = 1u << 8;

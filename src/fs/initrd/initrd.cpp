@@ -115,6 +115,29 @@ VNode* InitrdFS::directoryNode(const char* prefix) {
     return node;
 }
 
+int InitrdFS::childDirectories(const char* prefix, char (*names)[64], int max) const {
+    if (!header || !prefix) return 0;
+    const size_t prefixLength = strlen(prefix);
+    int count = 0;
+    for (uint32_t i = 0; i < header->fileCount; i++) {
+        const char* name = header->files[i].name;
+        if (strncmp(name, prefix, prefixLength) != 0 || name[prefixLength] != '/') continue;
+        const char* child = name + prefixLength + 1;
+        size_t length = 0;
+        while (child[length] && child[length] != '/') length++;
+        if (child[length] != '/' || length == 0 || length >= 64) continue;   // a file, not a directory
+        bool seen = false;
+        for (int j = 0; j < count && !seen; j++) {
+            seen = strncmp(names[j], child, length) == 0 && names[j][length] == '\0';
+        }
+        if (seen || count >= max) continue;
+        memcpy(names[count], child, length);
+        names[count][length] = '\0';
+        count++;
+    }
+    return count;
+}
+
 int InitrdFS::mount(const char* path) {
     if (!header) return -1;
     

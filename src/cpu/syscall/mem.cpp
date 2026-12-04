@@ -1,3 +1,4 @@
+#include <memory/mm_lock.hpp>
 #include <graphics/intel_gen9_drm.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/process/scheduler.hpp>
@@ -52,39 +53,49 @@ struct KernelAsScope {
     ~KernelAsScope() { asm volatile("mov %0, %%cr3" :: "r"(saved) : "memory"); }
 };
 
+// Only what is mapped costs anything, and a run of pages costs one TLB
+// shootdown (a browser's garbage collector unmaps 4 MiB blocks and reserves
+// gigabytes; page by page that held the CPU for over a second).
 void unmapUserPages(PageTable* pageTable, uint64_t addr, size_t pages) {
     PageTable* kernelPt = VMM::GetKernelAddressSpace();
-    for (size_t i = 0; i < pages; i++) {
-        const uint64_t va = addr + i * PAGE_SIZE;
-        const uint64_t pa = VMM::VirtualToPhysicalIn(pageTable, va);
-        if (pa) {
-            const uint64_t frame = (pa & ~0xFFFULL);
+    const uint64_t end = addr + pages * PAGE_SIZE;
+    constexpr size_t kRun = 128;
+    uint64_t frames[kRun];
+    uint64_t va = VMM::NextMappedIn(pageTable, addr, end);
+    while (va < end) {
+        const uint64_t start = va;
+        size_t run = 0, owned = 0;
+        for (; va < end && run < kRun; va += PAGE_SIZE, run++) {
+            const uint64_t pa = VMM::VirtualToPhysicalIn(pageTable, va);
+            if (!pa) break;
+            const uint64_t frame = pa & ~0xFFFULL;
             // Is this the inherited kernel/firmware identity map (VA==kernel's PA
             // for this VA)? Those frames are shared kernel memory present in every
-            // process's low half.
+            // process's low half: never free them (double-free / frame-reuse
+            // corruption -- root cause of the P7.1 crashes). The mapping goes all
+            // the same: UnmapRangeFrom COW-clones the shallow-shared low-half
+            // tables before clearing, so the kernel's own identity map is never
+            // disturbed, and removing the alias is required so a subsequent
+            // (fixed-address) mmap can be re-backed by a fresh private frame via
+            // the demand-fault path (observed: ld.so loading a small dependency at
+            // a low fixed base over the identity window).
             const bool sharedIdentity = kernelPt &&
                 (VMM::VirtualToPhysicalIn(kernelPt, va) & ~0xFFFULL) == frame;
-
-            // Always drop the mapping from THIS address space. UnmapPageFrom
-            // COW-clones the shallow-shared low-half tables before clearing, so
-            // the kernel's own identity map is never disturbed. Removing the alias
-            // is required so a subsequent (fixed-address) mmap can be re-backed by
-            // a fresh private frame via the demand-fault path -- otherwise the
-            // "already backed" check would leave the supervisor identity page in
-            // place and a user access would fault (observed: ld.so loading a small
-            // dependency at a low fixed base over the identity window).
-            const uint64_t entry = VMM::LeafEntryIn(pageTable, va);
-            VMM::UnmapPageFrom(pageTable, va);
-
-            // Only return the frame to the PMM when it is genuinely owned by this
-            // address space; never free the inherited identity map (double-free /
-            // frame-reuse corruption -- root cause of the P7.1 crashes).
             // A kSharedFrame page (IPC shared memory, a device frame buffer, a
             // GPU buffer object) belongs to its manager, which frees it.
-            if (!sharedIdentity && !(entry & kSharedFrame)) {
-                PMM::FreeFrame(frame);
+            if (!sharedIdentity && !(VMM::LeafEntryIn(pageTable, va) & kSharedFrame)) {
+                frames[owned++] = frame;
             }
         }
+        if (run == 0) {
+            va += PAGE_SIZE;   // frame 0: nothing of ours
+        } else {
+            VMM::UnmapRangeFrom(pageTable, start, run);
+            for (size_t i = 0; i < owned; i++) {
+                PMM::FreeFrame(frames[i]);
+            }
+        }
+        va = VMM::NextMappedIn(pageTable, va, end);
     }
 }
 }
@@ -119,11 +130,11 @@ uint64_t Syscall::sys_mmap(uint64_t addr, uint64_t length, uint64_t prot) {
     // For an explicit fixed address, drop any prior mapping/reservation there.
     KernelAsScope kas;  // page-table ops below run unshadowed on the kernel AS
     if (addr != 0) {
-        unmapUserPages(pageTable, virt, pages);
+        // The region first: a thread faulting without the big kernel lock
+        // (Process::tryFaultWithoutBkl) maps pages only where a region is.
         current->mmapRemoveRange(virt, aligned_length);
-        for (size_t i = 0; i < pages; i++) {
-            asm volatile("invlpg (%0)" : : "r"(virt + i * PAGE_SIZE) : "memory");
-        }
+        MmLockGuard mm(current->mmLock());
+        unmapUserPages(pageTable, virt, pages);
     }
 
     if (!current->mmapAddRegion(virt, aligned_length, prot)) {
@@ -172,6 +183,12 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
     const bool anonymous = (flags & kMapAnonymous) != 0;
     FileDescriptor* file = anonymous ? nullptr : current->getFD(args.fd);
     if (!file && !anonymous) return syscall_error(SysErrBadFile);
+    // A shared writable mapping writes the file back: it needs a handle open
+    // for writing (EACCES, as POSIX says), which a read-only mount never
+    // hands out (EROFS when asked for one).
+    if (file && (flags & kMapShared) && (prot & MemoryProtWrite) && !current->getFD(args.fd, HandleRightWrite)) {
+        return syscall_error(VFS::isReadOnly(file) ? SysErrReadOnly : SysErrAccess);
+    }
 
     // Compute how many bytes are available from `offset`; pages beyond this are
     // zero-filled on fault and are never written back (EOF semantics).
@@ -227,11 +244,9 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
     // mapping/reservation before installing the new one.
     if (addr != 0) {
         current->mmapSyncRange(virt, aligned_length);
+        current->mmapRemoveRange(virt, aligned_length);   // first: see sys_mmap
+        MmLockGuard mm(current->mmLock());
         unmapUserPages(pageTable, virt, pages);
-        current->mmapRemoveRange(virt, aligned_length);
-        for (size_t i = 0; i < pages; i++) {
-            asm volatile("invlpg (%0)" : : "r"(virt + i * PAGE_SIZE) : "memory");
-        }
     }
 
     if (pagesObject) {
@@ -256,12 +271,14 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
         if (!(prot & MemoryProtExecute)) pageFlags |= NoExecute;
         {
             KernelAsScope kas;
+            MmLockGuard mm(current->mmLock());
             for (size_t i = 0; i < pages; i++) {
                 VMM::MapPageInto(pageTable, virt + i * PAGE_SIZE, target.pages[i], pageFlags);
             }
         }
         if (!current->mmapAddObjectRegion(virt, aligned_length, prot, target.object)) {
             KernelAsScope kas;
+            MmLockGuard mm(current->mmLock());
             unmapUserPages(pageTable, virt, pages);
             return syscall_error(SysErrNoMemory);
         }
@@ -306,27 +323,43 @@ uint64_t Syscall::sys_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
     // pages will materialize with the new protection from the updated region
     // record below. This keeps mprotect working on demand-paged mappings.
     KernelAsScope kas;  // page-table walks below run unshadowed on the kernel AS
-    for (uint64_t i = 0; i < pages; i++) {
-        const uint64_t va = addr + i * PAGE_SIZE;
-        if (VMM::VirtualToPhysicalIn(pageTable, va) == 0) {
-            continue;
-        }
-        // Break any copy-on-write share first so raising write permission never
-        // makes a shared frame writable in place.
-        VMM::HandleCowFault(pageTable, va);
-        // A shared page stays one (munmap must not free its frame), and keeps
-        // its caching.
-        uint64_t flags = leafFlags;
-        const uint64_t entry = VMM::LeafEntryIn(pageTable, va);
-        if (entry & kSharedFrame) {
-            flags |= kSharedFrame | (entry & (WriteCombine | CacheDisab));
-        }
-        VMM::ProtectPageIn(pageTable, va, flags);
-        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
-    }
-
-    // Record the new protection for the region so lazy faults honor it.
+    // The region first: a page a thread faults in without the big kernel lock
+    // meanwhile then gets the new protection, or is there to be changed below
+    // (the other way round, a guard page made PROT_NONE could come back
+    // writable).
     current->mmapProtectRange(addr, pages * PAGE_SIZE, prot);
+    MmLockGuard mm(current->mmLock());
+    const uint64_t end = addr + pages * PAGE_SIZE;
+    uint64_t va = VMM::NextMappedIn(pageTable, addr, end);
+    while (va < end) {
+        // Neighbours that get the same flags are one change and one shootdown.
+        const uint64_t start = va;
+        uint64_t runFlags = 0, run = 0;
+        for (; va < end && VMM::VirtualToPhysicalIn(pageTable, va) != 0; va += PAGE_SIZE, run++) {
+            // A shared page stays one (munmap must not free its frame), and keeps
+            // its caching. A frame others have too (copy-on-write after a fork, a
+            // file's page) never becomes writable in place: the first write copies it.
+            uint64_t flags = leafFlags;
+            const uint64_t entry = VMM::LeafEntryIn(pageTable, va);
+            if (entry & kSharedFrame) {
+                flags |= kSharedFrame | (entry & (WriteCombine | CacheDisab));
+            } else if ((flags & ReadWrite) &&
+                       PMM::RefCount(VMM::VirtualToPhysicalIn(pageTable, va) & ~0xFFFULL) > 1) {
+                flags = (flags & ~static_cast<uint64_t>(ReadWrite)) | kCowPage;
+            }
+            if (run == 0) {
+                runFlags = flags;
+            } else if (flags != runFlags) {
+                break;
+            }
+        }
+        if (run == 0) {
+            va += PAGE_SIZE;
+        } else {
+            VMM::ProtectRangeIn(pageTable, start, run, runFlags);
+        }
+        va = VMM::NextMappedIn(pageTable, va, end);
+    }
 
     return 0;
 }
@@ -343,10 +376,28 @@ uint64_t Syscall::sys_munmap(uint64_t addr, uint64_t length) {
     {
         KernelAsScope kas;  // page-table ops below run unshadowed on the kernel AS
         current->mmapSyncRange(addr, pages * PAGE_SIZE);
+        current->mmapRemoveRange(addr, pages * PAGE_SIZE);   // first: see sys_mmap
+        MmLockGuard mm(current->mmLock());
         unmapUserPages(current->getPageTable(), addr, pages);
     }
-    current->mmapRemoveRange(addr, pages * PAGE_SIZE);
 
+    return 0;
+}
+
+// madvise: MADV_DONTNEED and MADV_FREE take the pages of private mappings away
+// (they read as zeros, or from their file, when touched again); the rest are
+// hints that change nothing here.
+uint64_t Syscall::sys_madvise(uint64_t addr, uint64_t length, uint64_t advice) {
+    constexpr uint64_t kDontNeed = 4, kFree = 8, kCollapse = 25;
+    if ((addr & (PAGE_SIZE - 1)) != 0) return syscall_error(SysErrInvalid);
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) return syscall_error(SysErrInvalid);
+    if (advice > kCollapse) return syscall_error(SysErrInvalid);
+    const uint64_t bytes = (length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (bytes < length || addr + bytes < addr) return syscall_error(SysErrInvalid);
+    if (bytes == 0 || (advice != kDontNeed && advice != kFree)) return 0;
+    KernelAsScope kas;
+    current->mmapDiscardRange(addr, bytes, unmapUserPages);
     return 0;
 }
 
@@ -369,12 +420,42 @@ uint64_t mapDmaBufIntoCurrent(VNode* dmaBuf, uint64_t length) {
     PageTable* pageTable = current->getPageTable();
     {
         KernelAsScope kas;
+        MmLockGuard mm(current->mmLock());
         for (size_t i = 0; i < pages; i++) {
             VMM::MapPageInto(pageTable, virt + i * PAGE_SIZE, target.pages[i], pageFlags);
         }
     }
     if (!current->mmapAddObjectRegion(virt, alignedLength, MemoryProtRead | MemoryProtWrite, target.object)) {
         KernelAsScope kas;
+        MmLockGuard mm(current->mmLock());
+        unmapUserPages(pageTable, virt, pages);
+        return 0;
+    }
+    return virt;
+}
+
+uint64_t mapFramesIntoCurrent(MappedObject* object, uint64_t firstPhys, uint64_t pages) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current || !object || pages == 0) {
+        return 0;
+    }
+    const uint64_t length = pages * PAGE_SIZE;
+    const uint64_t virt = current->reserveMmapRegion(length);
+    if (virt == 0) {
+        return 0;
+    }
+    const uint64_t pageFlags = Present | UserSuper | ReadWrite | NoExecute | kSharedFrame;
+    PageTable* pageTable = current->getPageTable();
+    {
+        KernelAsScope kas;
+        MmLockGuard mm(current->mmLock());
+        for (uint64_t i = 0; i < pages; i++) {
+            VMM::MapPageInto(pageTable, virt + i * PAGE_SIZE, firstPhys + i * PAGE_SIZE, pageFlags);
+        }
+    }
+    if (!current->mmapAddObjectRegion(virt, length, MemoryProtRead | MemoryProtWrite, object)) {
+        KernelAsScope kas;
+        MmLockGuard mm(current->mmLock());
         unmapUserPages(pageTable, virt, pages);
         return 0;
     }

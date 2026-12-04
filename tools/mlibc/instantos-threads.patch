@@ -552,10 +552,20 @@ index 6158c1fe..983ee13f 100644
  			return -1;
  		}
 diff --git a/options/rtld/generic/linker.cpp b/options/rtld/generic/linker.cpp
-index 8e9c9a88..b599bbd1 100644
+index 8e9c9a88..c42d1943 100644
 --- a/options/rtld/generic/linker.cpp
 +++ b/options/rtld/generic/linker.cpp
-@@ -1425,6 +1425,9 @@ Tcb *allocateTcb() {
+@@ -662,7 +662,8 @@ frg::expected<LinkerError, void> ObjectRepository::_fetchFromFile(SharedObject *
+ 				initial_prot = prot;
+ 
+ 			void *map_pointer;
+-			if(mlibc::sysdep<VmMap>(reinterpret_cast<void *>(map_address),
++			// (A segment of nothing but zeros has no part of the file.)
++			if(backed_map_size && mlibc::sysdep<VmMap>(reinterpret_cast<void *>(map_address),
+ 					backed_map_size, initial_prot,
+ 					MAP_PRIVATE | MAP_FIXED, fd, phdr->p_offset - misalign, &map_pointer))
+ 				__ensure(!"sys_vm_map failed");
+@@ -1425,6 +1426,9 @@ Tcb *allocateTcb() {
  
  	Tcb *tcb_ptr = new ((char *)tcbAddress) Tcb;
  	tcb_ptr->selfPointer = tcb_ptr;
@@ -565,7 +575,7 @@ index 8e9c9a88..b599bbd1 100644
  
  	tcb_ptr->stackCanary = __stack_chk_guard;
  	tcb_ptr->cancelBits = tcbCancelEnableBit;
-@@ -1450,6 +1453,20 @@ Tcb *allocateTcb() {
+@@ -1450,6 +1454,20 @@ Tcb *allocateTcb() {
  	return tcb_ptr;
  }
  

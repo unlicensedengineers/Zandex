@@ -991,7 +991,9 @@ uint64_t doGetparam(uint64_t arg, uint32_t size) {
         case I915_PARAM_HAS_EXEC_FENCE_ARRAY:
             value = 1;
             break;
-        case I915_PARAM_HAS_BSD:
+        case I915_PARAM_HAS_BSD:                   // VCS0; GT2 has no second video engine
+            value = 1;
+            break;
         case I915_PARAM_HAS_BSD2:
         case I915_PARAM_HAS_VEBOX:
         case I915_PARAM_HAS_EXEC_CONSTANTS:
@@ -1021,7 +1023,8 @@ uint64_t doGetparam(uint64_t arg, uint32_t size) {
             value = 2;   // engine resets
             break;
         case I915_PARAM_HAS_CONTEXT_ISOLATION:
-            value = (1 << I915_ENGINE_CLASS_RENDER) | (1 << I915_ENGINE_CLASS_COPY);
+            value = (1 << I915_ENGINE_CLASS_RENDER) | (1 << I915_ENGINE_CLASS_COPY) |
+                    (1 << I915_ENGINE_CLASS_VIDEO);
             break;
         case I915_PARAM_MMAP_VERSION:
             value = 1;
@@ -1225,7 +1228,8 @@ int64_t setContextParam(DrmFile* file, DrmContext* context, const drm_i915_gem_c
                 const bool none = map[i].engine_class == I915_ENGINE_CLASS_INVALID_NONE &&
                                   map[i].engine_instance == I915_ENGINE_CLASS_INVALID_NONE;
                 const bool known = map[i].engine_instance == 0 && (map[i].engine_class == I915_ENGINE_CLASS_RENDER ||
-                                                                   map[i].engine_class == I915_ENGINE_CLASS_COPY);
+                                                                   map[i].engine_class == I915_ENGINE_CLASS_COPY ||
+                                                                   map[i].engine_class == I915_ENGINE_CLASS_VIDEO);
                 if (!none && !known) {
                     return -kENOENT;   // no such engine
                 }
@@ -1556,6 +1560,10 @@ bool pickEngine(const DrmContext* context, uint64_t ring, EngineId* engine) {
             *engine = EngineId::Blitter;
             return true;
         }
+        if (engineClass == I915_ENGINE_CLASS_VIDEO) {
+            *engine = EngineId::Video;
+            return true;
+        }
         return false;   // an empty slot
     }
     if (ring == I915_EXEC_DEFAULT || ring == I915_EXEC_RENDER) {
@@ -1564,6 +1572,10 @@ bool pickEngine(const DrmContext* context, uint64_t ring, EngineId* engine) {
     }
     if (ring == I915_EXEC_BLT) {
         *engine = EngineId::Blitter;
+        return true;
+    }
+    if (ring == I915_EXEC_BSD) {
+        *engine = EngineId::Video;
         return true;
     }
     return false;
@@ -1615,7 +1627,7 @@ uint64_t doExecbuffer(DrmFile* file, uint64_t arg, uint32_t size, bool canWriteB
         return err(kENODEV);
     }
     const uint64_t ring = exec.flags & I915_EXEC_RING_MASK;
-    const uint64_t knownFlags = I915_EXEC_RING_MASK | I915_EXEC_NO_RELOC | I915_EXEC_HANDLE_LUT |
+    const uint64_t knownFlags = I915_EXEC_RING_MASK | I915_EXEC_BSD_MASK | I915_EXEC_NO_RELOC | I915_EXEC_HANDLE_LUT |
                                 I915_EXEC_BATCH_FIRST | I915_EXEC_FENCE_ARRAY | I915_EXEC_FENCE_IN |
                                 I915_EXEC_FENCE_OUT | I915_EXEC_USE_EXTENSIONS;
     const bool fenceArray = (exec.flags & I915_EXEC_FENCE_ARRAY) != 0;
@@ -1630,6 +1642,13 @@ uint64_t doExecbuffer(DrmFile* file, uint64_t arg, uint32_t size, bool canWriteB
         (fenceArray && exec.num_cliprects > kMaxExecFences) || (fenceArray && useExtensions) ||
         (fenceOut && !canWriteBack) || !pickEngine(file->contexts[contextId], ring, &engine)) {
         return err(kEINVAL);   // FENCE_OUT needs EXECBUFFER2_WR, which hands rsvd2 back
+    }
+    // The BSD selector names a video engine: only with I915_EXEC_BSD and an
+    // engine map-less context, and there is no second one (i915's checks).
+    const uint64_t bsd = exec.flags & I915_EXEC_BSD_MASK;
+    if (bsd != 0 && (file->contexts[contextId]->engineMapCount != 0 || ring != I915_EXEC_BSD ||
+                     bsd > I915_EXEC_BSD_RING1)) {
+        return err(kEINVAL);
     }
     drm_i915_gem_execbuffer_ext_timeline_fences timeline = {};
     bool haveTimeline = false;
@@ -1757,7 +1776,7 @@ uint64_t doExecbuffer(DrmFile* file, uint64_t arg, uint32_t size, bool canWriteB
         } else if (context->banned) {
             result = err(kEIO);
         } else {
-            engineIndex = engine == EngineId::Blitter ? 1 : 0;
+            engineIndex = static_cast<uint32_t>(engine);
             const uint32_t slot = context->engineMapCount != 0 ? static_cast<uint32_t>(ring) : engineIndex;
             hw = &context->engines[slot];
             if (!hw->image && !gpu.createHwContext(engine, *hw)) {
@@ -2722,7 +2741,7 @@ int32_t checkQueryHeader(const drm_i915_query_item& item, uint32_t bytes) {
 }
 
 int32_t queryEngines(const drm_i915_query_item& item) {
-    constexpr uint32_t kEngines = 2;
+    constexpr uint32_t kEngines = 3;
     const uint32_t bytes = sizeof(drm_i915_query_engine_info) + kEngines * sizeof(drm_i915_engine_info);
     const int32_t checked = checkQueryHeader<drm_i915_query_engine_info>(item, bytes);
     if (checked != 0) {
@@ -2732,7 +2751,7 @@ int32_t queryEngines(const drm_i915_query_item& item) {
     auto* header = reinterpret_cast<drm_i915_query_engine_info*>(data);
     auto* engines = reinterpret_cast<drm_i915_engine_info*>(data + sizeof(*header));
     header->num_engines = kEngines;
-    const uint16_t classes[kEngines] = {I915_ENGINE_CLASS_RENDER, I915_ENGINE_CLASS_COPY};
+    const uint16_t classes[kEngines] = {I915_ENGINE_CLASS_RENDER, I915_ENGINE_CLASS_COPY, I915_ENGINE_CLASS_VIDEO};
     for (uint32_t i = 0; i < kEngines; ++i) {
         engines[i].engine.engine_class = classes[i];
         engines[i].engine.engine_instance = 0;

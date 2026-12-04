@@ -128,6 +128,7 @@ struct ProcessSharedState;
 inline int64_t g_liveSharedStates = 0;
 
 class Process;
+class MmLock;
 
 struct ThreadObject {
   uint32_t tid;
@@ -168,7 +169,12 @@ public:
   // but children, wait and the parent are the process's.
   uint32_t getGroupPID() const { return groupPID; }
   ProcessState getState() const { return state; }
-  void setState(ProcessState s) { state = s; }
+  void setState(ProcessState s) {
+    // Blocking ends a burst (see burstCycles): what it ran stays a quarter,
+    // so a thread that blocks often keeps a short one.
+    if (s == ProcessState::Blocked && state != ProcessState::Blocked) burstCycles >>= 2;
+    state = s;
+  }
 
   ProcessContext *getContext() { return &context; }
   FPUState *getFPUState() { return fpuState; }
@@ -199,7 +205,8 @@ public:
   uint32_t getSessionID() const { return sessionID; }
   void setSessionID(uint32_t sid) { sessionID = sid; }
 
-  bool isPrivileged() const { return uid == ROOT_UID; }
+  // root, or an administrator's account (cpu/user/user.hpp).
+  bool isPrivileged() const;
 
   int getExitCode() const { return exitCode; }
   void setExitCode(int code) { exitCode = code; }
@@ -237,18 +244,64 @@ public:
   // (Scheduler::wakeAllBlockedProcesses) may end early, unlike a plain sleep.
   void sleepUntil(uint64_t deadlineMs, bool wakesOnEvents = false) {
     sleepDeadlineMs = deadlineMs;
+    sleepDeadlineNs = deadlineMs > UINT64_MAX / 1000000 ? UINT64_MAX : deadlineMs * 1000000;
     sleeping = true;
     sleepWakesOnEvents = wakesOnEvents;
   }
+  // The same to the nanosecond (nanosleep, futex timeouts): the boot CPU's
+  // tick looks every millisecond, so a sleeper is late by half a tick on
+  // average instead of a millisecond and a half.
+  void sleepUntilNs(uint64_t deadlineNs) {
+    sleepDeadlineNs = deadlineNs;
+    sleepDeadlineMs = deadlineNs / 1000000 + (deadlineNs % 1000000 ? 1 : 0);
+    sleeping = true;
+    sleepWakesOnEvents = false;
+  }
   void clearSleep() {
     sleepDeadlineMs = 0;
+    sleepDeadlineNs = 0;
     sleeping = false;
     sleepWakesOnEvents = false;
   }
   bool wakesOnEvents() const { return sleepWakesOnEvents; }
-  bool sleepDeadlineReached(uint64_t nowMs) const {
-    return sleeping && nowMs >= sleepDeadlineMs;
+
+  // What a blocked wait is for, so an event wakes only the threads that wait
+  // for it (Scheduler::wakeChannel): the kernel objects (a socket, a pipe) whose
+  // changes end it. A wait that names none, or more than fit, is woken by every
+  // event, as all were before. Set between beginWaitChannels() and the block,
+  // undone by endWaitChannels() once woken.
+  static constexpr int kMaxWaitChannels = 16;
+  void beginWaitChannels() { waitChannelCount = 0; waitAnyChannel = false; }
+  void addWaitChannel(const void* channel) {
+    if (!channel || waitChannelCount == kMaxWaitChannels) {
+      waitAnyChannel = true;
+      return;
+    }
+    for (int i = 0; i < waitChannelCount; ++i) {
+      if (waitChannels[i] == channel) return;
+    }
+    waitChannels[waitChannelCount++] = channel;
   }
+  void endWaitChannels() { waitAnyChannel = true; waitChannelCount = 0; }
+  bool waitsOn(const void* a, const void* b) const {
+    if (waitAnyChannel) return true;
+    for (int i = 0; i < waitChannelCount; ++i) {
+      if (waitChannels[i] == a || (b && waitChannels[i] == b)) return true;
+    }
+    return false;
+  }
+  bool sleepDeadlineReached(uint64_t nowNs) const {
+    return sleeping && nowNs >= sleepDeadlineNs;
+  }
+
+  // CPU time since it last blocked (TSC cycles; Stats::account charges it,
+  // blocking quarters it). A long one is a CPU hog (a compiler), which the
+  // scheduler queues below the threads that sleep and wake (a player, the
+  // desktop): Scheduler::effectivePriority.
+  uint64_t burstCycles = 0;
+  // The ready queue it is in (-1: none) and since when (aging).
+  int8_t queuedIn = -1;
+  uint64_t queuedAtMs = 0;
 
   SignalHandler *getSignalHandler() { return &signalHandler; }
   // `info` null: sent by the kernel (SI_KERNEL).
@@ -268,6 +321,7 @@ public:
   // ITIMER_REAL (setitimer/alarm): SIGALRM at alarmDeadlineMs (0 = off),
   // then every alarmIntervalMs if nonzero. Checked by the boot CPU's tick.
   uint64_t alarmDeadlineMs = 0;
+  uint64_t alarmRequestMs = 0;   // what the countdown began with (getitimer shows no more)
   uint64_t alarmIntervalMs = 0;
   // Acts on the pending signals before the return to user mode: runs a
   // handler (a frame on the user stack, the context moved to the handler) or
@@ -336,9 +390,37 @@ public:
   // overlaps [start, start+length) to its backing file (msync / pre-munmap
   // flush). No-op for anonymous and read-only/private regions.
   void mmapSyncRange(uint64_t start, uint64_t length);
-  bool mmapRegionCovers(uint64_t addr) const;   // an accessible region contains addr?
+  bool mmapRegionCovers(uint64_t addr) const;
+  // What is mapped at a program address, for the profiler: the file and the
+  // offset in it, or "[exe] NAME"/"[ld.so]"/"[anon]" with the offset from its base.
+  void describeAddress(uint64_t addr, const char** file, uint64_t* offset) const;
+  // One "[hang]" line block for this thread: its state, the syscall it is in
+  // and for how long, its user rip/rsp, and the return addresses into program
+  // files found on its user stack (no frame pointers in -O3 code, so a scan).
+  // Called when another process kills this one (Ladybird ends a helper that
+  // did not answer in 30 s): nothing else says what it was stuck in.
+  void logStuckState(uint64_t nowMs);
+  // Blocked in poll with a descriptor that is ready now (its wake-up was lost):
+  // the first such one, else false. Reads the poll array from its memory.
+  bool pollHasReadyFd(int64_t* fd, int16_t* revents);
+  // Tells the profiler what this address space maps (it is about to go).
+  void profileNoteMaps() const;   // an accessible region contains addr?
   uint64_t mmapRegionCount() const;             // leak hunting (exec.cpp [mem] dump)
-  bool handleDemandFault(uint64_t faultAddr);   // populate a lazily-reserved page
+  // madvise(MADV_DONTNEED): `unmap` takes away the pages of the private regions
+  // in [start, start + length) (anonymous memory reads as zeros again, a private
+  // file mapping is read from the file again).
+  void mmapDiscardRange(uint64_t start, uint64_t length, void (*unmap)(PageTable *, uint64_t, size_t));
+  // write: the page is about to be written (it need not be shared first).
+  bool handleDemandFault(uint64_t faultAddr, bool write = false);
+  // A user page fault served without the big kernel lock: a fresh zero page in
+  // anonymous private memory (with fault-around), or a copy-on-write break.
+  // Only above kFastFaultMin (the low half holds the kernel's shared identity
+  // tables and non-PIE images) and only if the address space's lock is free;
+  // false sends the fault the usual way. See MmLock.
+  static constexpr uint64_t kFastFaultMin = 0x0000008000000000ULL;   // 512 GiB
+  bool tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode);
+  // This address space's MmLock (null without one).
+  MmLock* mmLock() const;   // populate a lazily-reserved page
   bool mmapCloneRegionsFrom(const Process* parent);
 
   bool isThread() const { return threadObject != nullptr; }
@@ -350,12 +432,22 @@ public:
   bool sharesStateWith(const Process *other) const {
     return other && sharedState && sharedState == other->sharedState;
   }
+  // The Task Manager's figures (cpu/stats.hpp): TSC cycles run by all the
+  // threads of this process, and the bytes of user pages present in its
+  // address space (walked; call with the big kernel lock).
+  void chargeCpu(uint64_t cycles);
+  uint64_t cpuCycles() const;
+  uint64_t residentBytes() const;
 
   // File descriptor management
   uint64_t allocateFD(FileDescriptor *fd);
   uint64_t allocateFD(FileDescriptor *fd, uint32_t rights);
   uint64_t allocateFD(FileDescriptor *fd, uint32_t rights, bool closeOnExec);
   uint64_t allocateFDAt(int slot, FileDescriptor *fd, uint32_t rights, bool closeOnExec);
+  // A main thread's stack: its pages and the demand-paged reserve below them.
+  static constexpr uint64_t kMainStackBytes = 8ULL * 1024 * 1024;
+  // The table the process's threads share (nullptr without one).
+  HandleTable *getHandleTable();
   FileDescriptor *getFD(uint64_t fileHandle);
   FileDescriptor *getFD(uint64_t fileHandle, uint32_t requiredRights);
   void closeFD(uint64_t fileHandle);
@@ -436,6 +528,18 @@ public:
       len++;
     }
     name[len] = '\0';
+    if (value[0] == '/') setExePath(value);
+  }
+  // The program's file, whole (the name is cut at 63 characters); what
+  // /proc/self/exe is.
+  const char *getExePath() const { return exePath; }
+  void setExePath(const char *value) {
+    size_t len = 0;
+    while (value && value[len] && len < sizeof(exePath) - 1) {
+      exePath[len] = value[len];
+      len++;
+    }
+    exePath[len] = '\0';
   }
 
   Debug::SyscallTrace& getSyscallTrace() { return syscallTrace; }
@@ -445,6 +549,7 @@ private:
   ProcessSharedState *sharedState;
   char cwd[256];
   char name[64];
+  char exePath[256] = {};
   uint32_t sessionID;
   uint32_t uid;
   uint32_t gid;
@@ -470,11 +575,20 @@ private:
   uint64_t userFsBase;
   uint64_t userGsBase;
   uint64_t sleepDeadlineMs;
+  uint64_t sleepDeadlineNs = 0;
   bool sleeping;
-  bool terminationHandled = false;
+
+  const void* waitChannels[kMaxWaitChannels] = {};
+  uint8_t waitChannelCount = 0;
+  bool waitAnyChannel = true;  bool terminationHandled = false;
   bool exitRequested = false;   // see requestExit()
   bool sleepWakesOnEvents = false;   // see sleepUntil()
   uint32_t storageUnlockDepth = 0;
+
+public:
+  bool storageMaySleep = true;   // see StorageLock::AllowUnlocked
+
+private:
   uint64_t cpuAffinity = ~0ULL;
   SignalHandler signalHandler;
   Debug::SyscallTrace syscallTrace;

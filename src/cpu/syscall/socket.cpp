@@ -74,6 +74,7 @@ enum class TcpState : uint8_t {
 
 // TCP tuning constants.
 constexpr uint32_t kTcpMss = 1460;                 // our MSS: a 1500-byte MTU less headers
+constexpr uint32_t kTcpIpHeaders = 40;                // IPv4 and TCP without options
 constexpr uint32_t kTcpDefaultSendMss = 536;       // RFC 1122, when the peer sends no MSS
 constexpr uint32_t kTcpReceiveBuffer = 256 * 1024; // receive queue + out-of-order bytes
 constexpr uint8_t kTcpWindowScale = 3;             // 65535 << 3 covers the buffer
@@ -519,7 +520,7 @@ bool ensureDatagramBound(SocketObject* socket) {
     uint8_t address[kMaxSocketAddressSize] {};
     uint16_t family = static_cast<uint16_t>(socket->domain);
     memcpy(address, &family, sizeof(family));
-    uint64_t length = 8;
+    uint64_t length = 16;   // a whole sockaddr_in (getsockname, accept report it)
     if (!allocateEphemeralPort(socket, address, length)) {
         return false;
     }
@@ -557,7 +558,7 @@ uint64_t enqueueDatagram(SocketObject* target, SocketObject* source, uint64_t bu
         target->datagramHead = datagram;
     }
     target->datagramTail = datagram;
-    Scheduler::get().wakeAllBlockedProcesses();
+    Scheduler::get().wakeChannel(target);
     return length;
 }
 
@@ -621,7 +622,7 @@ bool copyIntOptionFromUser(uint64_t optionValue, uint64_t optionLength, int* val
 }
 
 uint64_t socketDeadline(uint64_t timeoutMs) {
-    return timeoutMs == 0 ? 0 : time_get_uptime_ms() + timeoutMs;
+    return timeoutMs == 0 ? 0 : time_deadline_after_ms(timeoutMs);
 }
 
 // Sleep until the network stack reports a change (every socket state change
@@ -643,9 +644,12 @@ uint64_t waitForSocketEvent(SocketObject* socket, uint64_t deadlineMs) {
         current->sleepUntil(deadlineMs, true);
     }
     retainSocketHandle(socket);
+    current->beginWaitChannels();
+    current->addWaitChannel(socketWaitChannel(socket, 0));
     current->setState(ProcessState::Blocked);
     Scheduler::get().scheduleFromSyscall();
     current->clearSleep();
+    current->endWaitChannels();
     const bool closed = socket->refs == 1;
     releaseSocketHandle(socket);
     if (closed) {
@@ -707,7 +711,7 @@ bool queueKernelDatagram(SocketObject* socket, const uint8_t* data, uint64_t len
     }
     socket->datagramTail = datagram;
     // A blocked reader is invisible to the scheduler until re-readied.
-    Scheduler::get().wakeAllBlockedProcesses();
+    Scheduler::get().wakeChannel(socket);
     return true;
 }
 
@@ -806,6 +810,18 @@ uint64_t sendDatagram(SocketObject* socket, const uint8_t* destination, uint64_t
 
 uint64_t netStartTcpConnect(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength);
 uint64_t netSendTcpPayload(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint32_t seq, uint32_t ack, uint64_t buffer, uint64_t length);
+
+// What a poll on this socket waits for (Process::addWaitChannel): the socket,
+// for a TCP connection to another host (every segment for it wakes it, see
+// socketProcessTcpSegment) and a datagram socket (each datagram for it does);
+// nothing nameable for the local streams and listeners, which any event wakes.
+const void* socketWaitChannel(void* object, int16_t) {
+    auto* socket = reinterpret_cast<SocketObject*>(object);
+    if (!socket || socket->listening) {
+        return nullptr;
+    }
+    return socket->remoteTcp || socket->type == kSockDgram ? socket : nullptr;
+}
 
 int16_t pollSocketHandle(void* object, uint32_t rights, int16_t events) {
     auto* socket = reinterpret_cast<SocketObject*>(object);
@@ -988,6 +1004,9 @@ uint64_t Syscall::sys_connect(uint64_t socketHandle, uint64_t address, uint64_t 
         SocketObject* listener = socketAddressIsLocalDestination(copiedAddress, copiedLength)
             ? findListeningStreamPeer(socket, copiedAddress, copiedLength)
             : nullptr;
+        if (!listener && socketAddressIsLocalDestination(copiedAddress, copiedLength)) {
+            return syscall_error(SysErrConnectionRefused);   // nothing listens on that port here
+        }
         if (!listener) {
             if (netLocalAddressNetworkOrder() == 0) {
                 return syscall_error(SysErrNetUnreachable);   // no address yet
@@ -1039,10 +1058,19 @@ uint64_t Syscall::sys_connect(uint64_t socketHandle, uint64_t address, uint64_t 
         if (!accepted) {
             return syscall_error(SysErrNoMemory);
         }
+        // The address both ends use is the one connected to, as Linux reports
+        // it, not the wildcard either socket may have been bound to.
+        const uint32_t destinationIp = socketAddressIp(copiedAddress, copiedLength);
+        if (socket->localAddressLength >= 8 && socketAddressIp(socket->localAddress, socket->localAddressLength) == 0) {
+            memcpy(socket->localAddress + 4, &destinationIp, sizeof(destinationIp));
+        }
         accepted->bound = true;
         accepted->connected = true;
         memcpy(accepted->localAddress, listener->localAddress, listener->localAddressLength);
         accepted->localAddressLength = listener->localAddressLength;
+        if (accepted->localAddressLength >= 8 && socketAddressIp(accepted->localAddress, accepted->localAddressLength) == 0) {
+            memcpy(accepted->localAddress + 4, &destinationIp, sizeof(destinationIp));
+        }
         memcpy(accepted->peerAddress, socket->localAddress, socket->localAddressLength);
         accepted->peerAddressLength = socket->localAddressLength;
         accepted->peer = socket;
@@ -1061,6 +1089,10 @@ uint64_t Syscall::sys_connect(uint64_t socketHandle, uint64_t address, uint64_t 
 
     if (!socketAddressIsLocalDestination(copiedAddress, copiedLength) && netLocalAddressNetworkOrder() == 0) {
         return syscall_error(SysErrNetUnreachable);
+    }
+    // It has a local port from here on (getsockname right after, as QUIC does).
+    if (!ensureSocketBound(socket)) {
+        return syscall_error(SysErrAddressInUse);
     }
     socket->error = 0;
     socket->connected = true;
@@ -1372,6 +1404,14 @@ uint32_t tcpSegmentEnd(const TcpSendSegment* seg) {
     return seg->seq + tcpSegmentSpan(seg);
 }
 
+uint32_t tcpPeerIp(const SocketObject* socket) {
+    uint32_t ip = 0;
+    if (socket->peerAddressLength >= 8) {
+        memcpy(&ip, socket->peerAddress + 4, sizeof(ip));
+    }
+    return ip;
+}
+
 // A fresh connection: ISN, timers and congestion state.
 void tcpInitConnection(SocketObject* socket, uint32_t isn) {
     socket->tcpSendSeq = isn;
@@ -1406,12 +1446,99 @@ void tcpInitConnection(SocketObject* socket, uint32_t isn) {
     socket->tcpPeerFinSeen = false;
 }
 
+// Path MTUs that routers have told us, or that timeouts suggest, for a while
+// (Linux keeps them 10 minutes too).
+struct PathMtu {
+    uint32_t ipNetworkOrder;
+    uint16_t mtu;
+    uint64_t expiresMs;
+};
+constexpr uint32_t kPathMtuEntries = 32;
+constexpr uint64_t kPathMtuKeepMs = 10 * 60 * 1000;
+constexpr uint16_t kMinPathMtu = 552;   // Linux's floor: the most a forged ICMP may do
+PathMtu gPathMtu[kPathMtuEntries];
+
+uint32_t pathMtu(uint32_t ipNetworkOrder) {
+    const uint64_t now = time_get_uptime_ms();
+    for (const PathMtu& entry : gPathMtu) {
+        if (entry.ipNetworkOrder == ipNetworkOrder && now < entry.expiresMs) {
+            return entry.mtu;
+        }
+    }
+    const uint32_t link = netLinkMtu(ipNetworkOrder);
+    return link < kTcpMss + kTcpIpHeaders ? link : kTcpMss + kTcpIpHeaders;
+}
+
+void rememberPathMtu(uint32_t ipNetworkOrder, uint16_t mtu) {
+    if (mtu < kMinPathMtu) {
+        mtu = kMinPathMtu;
+    }
+    if (mtu >= pathMtu(ipNetworkOrder)) {
+        return;
+    }
+    PathMtu* use = &gPathMtu[0];
+    for (PathMtu& entry : gPathMtu) {
+        if (entry.ipNetworkOrder == ipNetworkOrder) {
+            use = &entry;
+            break;
+        }
+        if (entry.expiresMs < use->expiresMs) {
+            use = &entry;
+        }
+    }
+    use->ipNetworkOrder = ipNetworkOrder;
+    use->mtu = mtu;
+    use->expiresMs = time_get_uptime_ms() + kPathMtuKeepMs;
+}
+
+// Bring the connection's segments down to its path's MTU, the queued ones too.
+// Returns true if that made them smaller.
+bool tcpApplyPathMtu(SocketObject* socket) {
+    const uint32_t mss = pathMtu(tcpPeerIp(socket)) - kTcpIpHeaders;
+    if (mss >= socket->tcpSendMss || socket->tcpState == TcpState::SynSent ||
+        socket->tcpState == TcpState::SynReceived) {
+        return false;
+    }
+    socket->tcpSendMss = mss;
+    for (TcpSendSegment* seg = socket->tcpSendHead; seg; seg = seg->next) {
+        if (seg->length <= mss) {
+            continue;
+        }
+        auto* rest = new TcpSendSegment {};
+        if (!rest) {
+            break;
+        }
+        rest->length = seg->length - mss;
+        rest->data = new uint8_t[rest->length];
+        if (!rest->data) {
+            delete rest;
+            break;
+        }
+        memcpy(rest->data, seg->data + mss, rest->length);
+        rest->seq = seg->seq + mss;
+        rest->flags = seg->flags;
+        rest->lastSentMs = seg->lastSentMs;
+        rest->transmissions = seg->transmissions;
+        rest->next = seg->next;
+        seg->flags &= static_cast<uint8_t>(~kTcpFin);   // it comes after the last byte
+        seg->length = mss;
+        seg->next = rest;
+        if (socket->tcpSendTail == seg) {
+            socket->tcpSendTail = rest;
+        }
+    }
+    return true;
+}
+
 // Handshake done: the MSS and window scale are settled, so is the initial
 // congestion window.
 void tcpEstablish(SocketObject* socket, const TcpOptions& peer) {
     socket->tcpSendMss = peer.mss != 0 ? (peer.mss < kTcpMss ? peer.mss : kTcpMss) : kTcpDefaultSendMss;
     if (socket->tcpSendMss < 64) {
         socket->tcpSendMss = 64;
+    }
+    if (const uint32_t known = pathMtu(tcpPeerIp(socket)) - kTcpIpHeaders; known < socket->tcpSendMss) {
+        socket->tcpSendMss = known;
     }
     if (socket->tcpOfferedScale && peer.hasWindowScale) {
         socket->tcpSendScale = peer.windowScale;
@@ -1489,7 +1616,11 @@ void tcpTransmit(SocketObject* socket, uint32_t seq, uint8_t flags, const uint8_
     TcpOptions options {};
     const bool syn = (flags & kTcpSyn) != 0;
     if (syn) {
-        options.mss = kTcpMss;
+        // What arrives has the same way to come.
+        options.mss = static_cast<uint16_t>(netLinkMtu(tcpPeerIp(socket)) - kTcpIpHeaders);
+        if (options.mss > kTcpMss) {
+            options.mss = kTcpMss;
+        }
         options.hasWindowScale = socket->tcpOfferedScale;
         options.windowScale = kTcpWindowScale;
     }
@@ -1642,8 +1773,10 @@ uint64_t tcpAckSendQueue(SocketObject* socket, uint32_t ackNum, uint64_t now) {
     return sample;
 }
 
-// The ACK field of an incoming segment (any synchronized state).
-void tcpProcessAck(SocketObject* socket, const TcpSegmentInfo& seg, uint64_t now) {
+// The ACK field of an incoming segment (any synchronized state). A probe or
+// keepalive (`mayBeDuplicate` false) repeats SND.UNA without saying that
+// anything left the network, so it never counts towards fast retransmit.
+void tcpProcessAck(SocketObject* socket, const TcpSegmentInfo& seg, uint64_t now, bool mayBeDuplicate = true) {
     const uint32_t ack = seg.ack;
     if (seqGt(ack, socket->tcpSendMax)) {
         tcpSendControl(socket, kTcpAck);   // acknowledges what we never sent
@@ -1693,7 +1826,7 @@ void tcpProcessAck(SocketObject* socket, const TcpSegmentInfo& seg, uint64_t now
     if (socket->tcpPeerWindow == 0) {
         socket->tcpBackoff = 0;   // the peer answers our probes: it is alive
     }
-    const bool duplicate = seg.payloadLength == 0 && (seg.flags & (kTcpSyn | kTcpFin)) == 0 &&
+    const bool duplicate = mayBeDuplicate && seg.payloadLength == 0 && (seg.flags & (kTcpSyn | kTcpFin)) == 0 &&
                            socket->tcpPeerWindow == oldWindow && socket->tcpSendUnacked != socket->tcpSendMax;
     if (!duplicate) {
         return;
@@ -1893,7 +2026,63 @@ void tcpStartClose(SocketObject* socket) {
     tcpQueueSegment(socket, kTcpFin | kTcpAck, nullptr, 0);
 }
 
+// "[tcp] t=MS 1.2.3.4:443 WHAT N (unacked U, peer window W, cwnd C, unread R, heard H ms ago)":
+// what goes wrong on a connection, for the PC (Discord's and YouTube's
+// connections stalled there and nothing said why). At most 40 lines per 10 s.
+void tcpLogEvent(const SocketObject* socket, const char* what, int64_t value) {
+    static uint64_t windowStart = 0;
+    static uint32_t lines = 0;
+    const uint64_t now = time_get_uptime_ms();
+    if (now - windowStart >= 10000) {
+        windowStart = now;
+        lines = 0;
+    }
+    if (++lines > 40) return;
+    char buf[200];
+    size_t n = 0;
+    auto put = [&](const char* s) { while (*s && n + 1 < sizeof buf) buf[n++] = *s++; };
+    auto num = [&](uint64_t v) {
+        char t[24];
+        int k = 0;
+        do { t[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 24);
+        while (k && n + 1 < sizeof buf) buf[n++] = t[--k];
+    };
+    const uint32_t ip = tcpPeerIp(socket);   // network order
+    const uint16_t port = socketAddressPort(socket->peerAddress, socket->peerAddressLength);
+    put("[tcp] t=");
+    num(now);
+    put(" ");
+    for (int i = 0; i < 4; i++) {
+        num((ip >> (8 * i)) & 0xff);
+        put(i < 3 ? "." : ":");
+    }
+    num(static_cast<uint16_t>((port >> 8) | (port << 8)));
+    put(" ");
+    put(what);
+    put(" ");
+    if (value < 0) { put("-"); value = -value; }
+    num(static_cast<uint64_t>(value));
+    put(" (unacked ");
+    num(socket->tcpSendMax - socket->tcpSendUnacked);
+    put(", peer window ");
+    num(socket->tcpPeerWindow);
+    put(", cwnd ");
+    num(socket->tcpCwnd);
+    put(", unread ");
+    num(socket->tcpRecvQueued);
+    put(", heard ");
+    num(socket->tcpLastDataRecvMs && now >= socket->tcpLastDataRecvMs ? now - socket->tcpLastDataRecvMs : 0);
+    put(" ms ago");
+    put(")\n");
+    buf[n] = 0;
+    Cereal::get().write(buf);
+}
+
 void tcpAbort(SocketObject* socket, int error) {
+    if (socket->tcpState != TcpState::Closed && socket->tcpState != TcpState::SynSent &&
+        socket->tcpState != TcpState::TimeWait) {
+        tcpLogEvent(socket, "aborted, error", error);
+    }
     socket->error = error;
     socket->readClosed = true;
     socket->writeClosed = true;
@@ -1958,7 +2147,14 @@ void tcpRefuseSegment(const TcpSegmentInfo& seg) {
 }  // namespace
 
 void socketProcessTcpSegment(const TcpSegmentInfo& seg) {
+    // A segment for a connection concerns only that connection's waiters. One
+    // for none (a SYN to a listener, a stray) may concern anybody.
+    SocketObject* connection = findTcpConnection(seg.dstPort, seg.srcPort, seg.srcIpNetworkOrder);
     processTcpSegment(seg);
+    if (connection) {
+        Scheduler::get().wakeChannel(connection);   // only compared: it may be gone
+        return;
+    }
     // A connection state change, new data, FIN (EOF), reset or error may make
     // a process blocked in connect()/recv()/accept()/poll() runnable. Wake them
     // so they re-scan (a Blocked process is invisible to the scheduler until
@@ -1975,8 +2171,15 @@ void socketProcessIcmpError(const IcmpErrorInfo& info) {
         if (!socket || info.tcpSeq - socket->tcpSendUnacked > socket->tcpSendMax - socket->tcpSendUnacked) {
             return;
         }
-        // "Fragmentation needed" is path MTU business, not a failure.
-        if (info.error == SysErrMessageSize) {
+        // "Fragmentation needed": smaller segments from here on, starting with
+        // those that did not fit.
+        if (info.mtu != 0) {
+            rememberPathMtu(info.remoteIpNetworkOrder, info.mtu);
+            if (tcpApplyPathMtu(socket)) {
+                socket->tcpSendNext = socket->tcpSendUnacked;
+                socket->tcpRtxDeadline = 0;
+                tcpOutput(socket);
+            }
             return;
         }
         if (socket->tcpState == TcpState::SynSent || socket->tcpState == TcpState::SynReceived) {
@@ -2073,6 +2276,7 @@ void processTcpSegment(const TcpSegmentInfo& seg) {
         if (seqLt(seg.seq, socket->tcpRecvNext) || seqGe(seg.seq, socket->tcpRecvNext + window)) {
             return;
         }
+        tcpLogEvent(socket, "reset by the peer, state", static_cast<int64_t>(socket->tcpState));
         tcpAbort(socket, SysErrConnectionReset);
         return;
     }
@@ -2125,9 +2329,22 @@ void processTcpSegment(const TcpSegmentInfo& seg) {
         return;   // every segment after the handshake carries an ACK
     }
 
-    tcpProcessAck(socket, seg, now);
+    // An empty segment from before RCV.NXT is a zero-window probe or a
+    // keepalive: Linux sends both with SEG.SEQ = RCV.NXT - 1 and no data, so
+    // only an ACK in reply says we are alive and how large our window is now
+    // (RFC 9293 3.10.7.4: an unacceptable segment is answered with an ACK).
+    // Unanswered, a window update of ours that got lost left the sender
+    // probing a window it believed shut until it gave the connection up: an
+    // HTTP/2 connection to Cloudflare stalled and failed all its streams.
+    const bool stale = seg.payloadLength == 0 && (seg.flags & kTcpFin) == 0 &&
+                       seqLt(seg.seq, socket->tcpRecvNext) && socket->tcpState != TcpState::SynReceived;
+
+    tcpProcessAck(socket, seg, now, !stale);
     if (socket->tcpState == TcpState::Closed) {
         return;
+    }
+    if (stale) {
+        tcpSendControl(socket, kTcpAck);
     }
     // Our SYN-ACK acknowledged: a passive open is complete.
     if (socket->tcpState == TcpState::SynReceived && socket->tcpSendUnacked == socket->tcpSendMax) {
@@ -2228,6 +2445,10 @@ void tcpTimers(SocketObject* socket, uint64_t now) {
         return;
     }
     socket->tcpBackoff++;
+    if (socket->tcpBackoff >= 2 && socket->tcpState != TcpState::SynSent &&
+        socket->tcpState != TcpState::SynReceived) {
+        tcpLogEvent(socket, socket->tcpSendUnacked == socket->tcpSendMax ? "zero-window probe" : "timeout", socket->tcpBackoff);
+    }
     if (socket->tcpSendUnacked == socket->tcpSendMax) {
         // Nothing in flight, data held back by a zero window: probe it with
         // the next segment, which also restarts the timer.
@@ -2237,6 +2458,16 @@ void tcpTimers(SocketObject* socket, uint64_t now) {
         socket->tcpSendMax = socket->tcpSendNext;
         socket->tcpRtxDeadline = now + tcpCurrentRto(socket);
         return;
+    }
+    // Large segments that keep getting lost may be too large for the path, where
+    // a firewall drops the ICMP errors that would say so: try smaller ones.
+    if (socket->tcpState != TcpState::SynSent && socket->tcpState != TcpState::SynReceived) {
+        const uint16_t guess = socket->tcpBackoff == 2 ? 1400 : socket->tcpBackoff == 3 ? 1280
+            : socket->tcpBackoff == 5 ? 576 : 0;
+        if (guess != 0 && socket->tcpSendHead->length > guess - kTcpIpHeaders) {
+            rememberPathMtu(tcpPeerIp(socket), guess);
+            tcpApplyPathMtu(socket);
+        }
     }
     // Timeout: collapse the window and go back to the oldest unacknowledged
     // byte (RFC 5681 3.1, RFC 6298 5.4-5.6).
@@ -2366,7 +2597,7 @@ void fillTcpInfo(const SocketObject* socket, TcpInfo* info) {
     info->lastDataSent = static_cast<uint32_t>(now - socket->tcpLastDataSentMs);
     info->lastDataRecv = static_cast<uint32_t>(now - socket->tcpLastDataRecvMs);
     info->lastAckRecv = static_cast<uint32_t>(now - socket->tcpLastAckRecvMs);
-    info->pmtu = 1500;
+    info->pmtu = pathMtu(tcpPeerIp(socket));
     info->rcvSsthresh = kTcpReceiveBuffer;
     info->rtt = static_cast<uint32_t>(socket->tcpSrttUs);
     info->rttvar = static_cast<uint32_t>(socket->tcpRttvarUs);
@@ -2790,6 +3021,13 @@ uint64_t Syscall::sys_getsockname(uint64_t socketHandle, uint64_t addrPtr, uint6
     // address is the one in use, as Linux reports it.
     uint8_t name[kMaxSocketAddressSize];
     memcpy(name, socket->localAddress, sizeof(name));
+    if (!socket->bound) {
+        // No address yet: the family and zeros.
+        uint8_t none[kSockaddrInSize] {};
+        const uint16_t family = static_cast<uint16_t>(socket->domain);
+        memcpy(none, &family, sizeof(family));
+        return copySocketNameToUser(none, sizeof(none), addrPtr, addrLenPtr);
+    }
     const bool remote = socket->remoteTcp ||
         (socket->type == kSockDgram && socket->connected &&
          !socketAddressIsLocalDestination(socket->peerAddress, socket->peerAddressLength));

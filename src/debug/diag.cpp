@@ -1,3 +1,4 @@
+#include <boot/splash.hpp>
 #include <debug/diag.hpp>
 
 #include <common/string.hpp>
@@ -8,6 +9,7 @@
 #include <graphics/console.hpp>
 #include <graphics/intel_gen9.hpp>
 #include <memory/heap.hpp>
+#include <time/tsc_timer.hpp>
 
 namespace {
 
@@ -174,6 +176,7 @@ void initializeKernelSymbols() {
 }
 
 void takeScreenForReport() {
+    BootSplash::finish();
     intel_gen9::IntelGen9Driver::get().showFirmwareSurfaceUnlocked();
     Console::get().setFramebufferOutputEnabled(true);
 }
@@ -256,8 +259,24 @@ const char* lookupSymbol(uint64_t address, uint64_t* symbolAddress) {
 
 void printAddressSymbol(uint64_t address) {
     uint64_t symbolAddress = 0;
-    const char* symbol = lookupSymbol(address, &symbolAddress);
+    const char* symbol = address >= 0x0000800000000000ULL || address < 0x400000000000ULL
+                             ? lookupSymbol(address, &symbolAddress) : nullptr;
     if (!symbol) {
+        // A user address: the file mapped there and the offset in it, which
+        // the library's symbols (llvm-symbolizer, addr2line) turn into a name.
+        Process* current = Scheduler::get().getCurrentProcess();
+        if (current && address >= 0x400000000000ULL && address < 0x0000800000000000ULL) {
+            const char* file = nullptr;
+            uint64_t offset = 0;
+            current->describeAddress(address, &file, &offset);
+            if (file && file[0]) {
+                Console::get().drawText(" <");
+                Console::get().drawText(file);
+                Console::get().drawText("+");
+                Console::get().drawHex(offset);
+                Console::get().drawText(">");
+            }
+        }
         return;
     }
 
@@ -285,6 +304,66 @@ void printCurrentProcessSummary() {
 const char* syscallName(uint64_t number) {
     switch (static_cast<SyscallNumber>(number)) {
         case SyscallNumber::OSInfo: return "OSInfo";
+        case SyscallNumber::Clipboard: return "Clipboard";
+        case SyscallNumber::Accounts: return "Accounts";
+        case SyscallNumber::EfiVariable: return "EfiVariable";
+        case SyscallNumber::SleepNs: return "SleepNs";
+        case SyscallNumber::PartitionInfo: return "PartitionInfo";
+        case SyscallNumber::Pipe2: return "Pipe2";
+        case SyscallNumber::Fsync: return "Fsync";
+        case SyscallNumber::MmapFile: return "MmapFile";
+        case SyscallNumber::Msync: return "Msync";
+        case SyscallNumber::FdPath: return "FdPath";
+        case SyscallNumber::FdTableStash: return "FdTableStash";
+        case SyscallNumber::FdTableFetch: return "FdTableFetch";
+        case SyscallNumber::ThreadClone: return "ThreadClone";
+        case SyscallNumber::SchedSetAffinity: return "SchedSetAffinity";
+        case SyscallNumber::SchedGetAffinity: return "SchedGetAffinity";
+        case SyscallNumber::GetCpu: return "GetCpu";
+        case SyscallNumber::CpuInfo: return "CpuInfo";
+        case SyscallNumber::NetGetConfig: return "NetGetConfig";
+        case SyscallNumber::NetSetConfig: return "NetSetConfig";
+        case SyscallNumber::SendTo: return "SendTo";
+        case SyscallNumber::RecvFrom: return "RecvFrom";
+        case SyscallNumber::GetTimeNs: return "GetTimeNs";
+        case SyscallNumber::SetItimer: return "SetItimer";
+        case SyscallNumber::GetItimer: return "GetItimer";
+        case SyscallNumber::GetUnixTimeNs: return "GetUnixTimeNs";
+        case SyscallNumber::SetUnixTime: return "SetUnixTime";
+        case SyscallNumber::WindowPostEvent: return "WindowPostEvent";
+        case SyscallNumber::KernelLog: return "KernelLog";
+        case SyscallNumber::GpuTest: return "GpuTest";
+        case SyscallNumber::Reboot: return "Reboot";
+        case SyscallNumber::Display: return "Display";
+        case SyscallNumber::SocketPair: return "SocketPair";
+        case SyscallNumber::SocketSendMsg: return "SocketSendMsg";
+        case SyscallNumber::SocketRecvMsg: return "SocketRecvMsg";
+        case SyscallNumber::SurfaceFromBuffer: return "SurfaceFromBuffer";
+        case SyscallNumber::SurfaceWaitIdle: return "SurfaceWaitIdle";
+        case SyscallNumber::SurfaceExportBuffer: return "SurfaceExportBuffer";
+        case SyscallNumber::StorageSync: return "StorageSync";
+        case SyscallNumber::MemBench: return "MemBench";
+        case SyscallNumber::ModuleList: return "ModuleList";
+        case SyscallNumber::ModuleLoad: return "ModuleLoad";
+        case SyscallNumber::PartitionList: return "PartitionList";
+        case SyscallNumber::PartitionSetType: return "PartitionSetType";
+        case SyscallNumber::PartitionMount: return "PartitionMount";
+        case SyscallNumber::FutexWait: return "FutexWait";
+        case SyscallNumber::FutexWake: return "FutexWake";
+        case SyscallNumber::GetTgid: return "GetTgid";
+        case SyscallNumber::ThreadExitNotify: return "ThreadExitNotify";
+        case SyscallNumber::MemfdCreate: return "MemfdCreate";
+        case SyscallNumber::Sigsuspend: return "Sigsuspend";
+        case SyscallNumber::Sigpending: return "Sigpending";
+        case SyscallNumber::Sigtimedwait: return "Sigtimedwait";
+        case SyscallNumber::Tgkill: return "Tgkill";
+        case SyscallNumber::GetRlimit: return "GetRlimit";
+        case SyscallNumber::SetRlimit: return "SetRlimit";
+        case SyscallNumber::Madvise: return "Madvise";
+        case SyscallNumber::Profile: return "Profile";
+        case SyscallNumber::AudioTest: return "AudioTest";
+        case SyscallNumber::Audio: return "Audio";
+        case SyscallNumber::SharedGrant: return "SharedGrant";
         case SyscallNumber::ProcInfo: return "ProcInfo";
         case SyscallNumber::Exit: return "Exit";
         case SyscallNumber::Write: return "Write";
@@ -434,6 +513,7 @@ const char* handleTypeName(HandleType type) {
         case HandleType::Font: return "Font";
         case HandleType::Pipe: return "Pipe";
         case HandleType::Socket: return "Socket";
+        case HandleType::Audio: return "Audio";
     }
 
     return "Unknown";
@@ -501,6 +581,7 @@ void beginSyscallTrace(Process* process, uint64_t syscallNumber, uint64_t arg1, 
     trace.arg3 = arg3;
     trace.arg4 = arg4;
     trace.arg5 = arg5;
+    trace.startMs = time_get_uptime_ms();
 }
 
 void endSyscallTrace(Process* process) {
