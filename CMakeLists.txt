@@ -627,20 +627,26 @@ foreach(bundle "Terminal terminal terminal terminal"
     list(APPEND APP_BUNDLE_DEPENDS ${bundle_json})
 endforeach()
 
-# The theme files (plans/aster.md): Aster's source is the UI library's
-# compiled-in copy, so the two cannot drift; the file is what users read.
-set(ASTER_THEME_SOURCE ${CMAKE_SOURCE_DIR}/outside/iUserApps/outside/ilibcxx/src/ui/theme_aster.inc)
-set(ASTER_THEME_FILE ${CMAKE_BINARY_DIR}/themes/Aster.json)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ASTER_THEME_SOURCE})
-file(READ ${ASTER_THEME_SOURCE} ASTER_THEME_TEXT)
-# Between the first line, R"aster(, and the last, )aster".
-string(FIND "${ASTER_THEME_TEXT}" "\n" ASTER_THEME_START)
-string(FIND "${ASTER_THEME_TEXT}" ")aster\"" ASTER_THEME_END REVERSE)
-math(EXPR ASTER_THEME_START "${ASTER_THEME_START} + 1")
-math(EXPR ASTER_THEME_LENGTH "${ASTER_THEME_END} - ${ASTER_THEME_START}")
-string(SUBSTRING "${ASTER_THEME_TEXT}" ${ASTER_THEME_START} ${ASTER_THEME_LENGTH} ASTER_THEME_TEXT)
-file(WRITE ${ASTER_THEME_FILE}.new "${ASTER_THEME_TEXT}")
-file(COPY_FILE ${ASTER_THEME_FILE}.new ${ASTER_THEME_FILE} ONLY_IF_DIFFERENT)
+# The theme files: each one's source is a compiled-in copy in the UI library
+# (Zandex is the default the library falls back to), so the two cannot
+# drift; the file is what users read.
+function(instantos_theme_file name tag out_var)
+    set(source ${CMAKE_SOURCE_DIR}/outside/iUserApps/outside/ilibcxx/src/ui/theme_${tag}.inc)
+    set(file ${CMAKE_BINARY_DIR}/themes/${name}.json)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
+    file(READ ${source} text)
+    # Between the first line, R"tag(, and the last, )tag".
+    string(FIND "${text}" "\n" first)
+    string(FIND "${text}" ")${tag}\"" last REVERSE)
+    math(EXPR first "${first} + 1")
+    math(EXPR length "${last} - ${first}")
+    string(SUBSTRING "${text}" ${first} ${length} text)
+    file(WRITE ${file}.new "${text}")
+    file(COPY_FILE ${file}.new ${file} ONLY_IF_DIFFERENT)
+    set(${out_var} ${file} PARENT_SCOPE)
+endfunction()
+instantos_theme_file(Zandex zandex ZANDEX_THEME_FILE)
+instantos_theme_file(Aster aster ASTER_THEME_FILE)
 
 # What an installed system boots with (the installer copies these to the EFI
 # system partition's \EFI\InstantOS): iboot, the kernel and a small INITRD
@@ -700,6 +706,7 @@ set(INSTANTOS_INITRD_ENTRIES
         System/Assets/fonts/Inter-Regular.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf
         System/Assets/fonts/Inter-Medium.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf
         System/Assets/fonts/Inter-SemiBold.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf
+        System/Themes/Zandex.json:${ZANDEX_THEME_FILE}
         System/Themes/Aster.json:${ASTER_THEME_FILE}
         System/Assets/fonts/StackSansNotch-Bold.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf
         System/Assets/fonts/StackSansNotch-SemiBold.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf
@@ -710,12 +717,18 @@ set(INSTANTOS_INITRD_ENTRIES
         System/Assets/fonts/StackSansText-SemiBold.ttf:${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf
         System/Assets/cursors/default.png:${CMAKE_SOURCE_DIR}/assets/cursors/default.png
         System/Assets/images/InstantOS_sapph.png:${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png
-        System/Assets/backgrounds/instantos_1.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1.png
-        System/Assets/backgrounds/instantos_1_mono.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1_mono.png
-        System/Assets/backgrounds/instantos_2.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2.png
-        System/Assets/backgrounds/instantos_2_mono.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2_mono.png
-        System/Assets/backgrounds/instantos_3_color.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_color.png
-        System/Assets/backgrounds/instantos_3_mono.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_mono.png
+        System/Assets/backgrounds/zandex-orbit-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-light.png
+        System/Assets/backgrounds/zandex-orbit-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-dark.png
+        System/Assets/backgrounds/zandex-tide-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-light.png
+        System/Assets/backgrounds/zandex-tide-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-dark.png
+        System/Assets/backgrounds/zandex-horizon-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-light.png
+        System/Assets/backgrounds/zandex-horizon-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-dark.png
+        System/Assets/backgrounds/zandex-stack-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-light.png
+        System/Assets/backgrounds/zandex-stack-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-dark.png
+        System/Assets/backgrounds/zandex-arcs-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-light.png
+        System/Assets/backgrounds/zandex-arcs-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-dark.png
+        System/Assets/backgrounds/zandex-pebbles-light.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-light.png
+        System/Assets/backgrounds/zandex-pebbles-dark.png:${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-dark.png
         bin/kernel.map:${CMAKE_BINARY_DIR}/kernel.map
         System/Boot/iboot.efi:${CMAKE_BINARY_DIR}/BOOTX64.EFI
         System/Boot/kernel.efi:${CMAKE_BINARY_DIR}/INSTANTOS.EFI
@@ -737,7 +750,7 @@ add_custom_command(
     COMMAND ${MKINITRD_EXE}
         ${INITRD_IMG}
         ${INSTANTOS_INITRD_ENTRIES}
-    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} cube tiles ui-demo notepad task-manager settings store installer input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_color.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_mono.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
+    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} cube tiles ui-demo notepad task-manager settings store installer input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ZANDEX_THEME_FILE} ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-dark.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
     VERBATIM
 )
 

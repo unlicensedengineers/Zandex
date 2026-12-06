@@ -893,7 +893,7 @@ bool dhcpSend(NetDevice& net, uint8_t messageType) {
     *opt++ = 2;
     *opt++ = static_cast<uint8_t>(576 >> 8);
     *opt++ = static_cast<uint8_t>(576 & 0xFF);
-    static const char kHostName[] = "instantos";
+    static const char kHostName[] = "zandex";
     *opt++ = kOptHostName;
     *opt++ = sizeof(kHostName) - 1;
     memcpy(opt, kHostName, sizeof(kHostName) - 1);

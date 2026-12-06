@@ -173,7 +173,7 @@ uint64_t Syscall::sys_osinfo(uint64_t info_ptr) {
         brand[sizeof(brand)-1] = '\0';
     }
 
-    strncpy(info.osname, "InstantOS", sizeof(info.osname) - 1);
+    strncpy(info.osname, "Zandex", sizeof(info.osname) - 1);
 
     const char* loggedOnUser = "root";
     Process* current = Scheduler::get().getCurrentProcess();
