@@ -609,10 +609,10 @@ foreach(bundle "Terminal terminal terminal terminal"
                "Wallpapers wallpapers background-switcher image"
                "Cube cube cube cube"
                "Tiles tiles tiles tiles"
-               "Notepad notepad notepad notepad"
+               "Notepad notepad notepad file-text"
                "TaskManager taskmgr task-manager activity"
                "Settings settings settings settings"
-               "Store store store store"
+               "Store store store package"
                "Installer installer installer download")
     separate_arguments(bundle)
     list(GET bundle 0 bundle_name)
