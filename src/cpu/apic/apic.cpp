@@ -121,15 +121,17 @@ void LAPIC::sendEOI() { write(LAPIC_EOI, 0); }
 
 void LAPIC::sendIPI(uint32_t lapicId, uint32_t vector, uint32_t deliveryMode,
                     uint32_t level, uint32_t trigger) {
+  // The previous IPI from this CPU must have left before the ICR is written
+  // again (delivery status, bit 12). Waited for here rather than after each
+  // send, as Linux does: usually it has long gone, and every LAPIC read is a
+  // VM exit under a hypervisor.
+  while (read(LAPIC_ICR_LOW) & (1 << 12))
+    asm volatile("pause");
   write(LAPIC_ICR_HIGH, lapicId << 24);
 
   uint32_t icrLow =
       vector | (deliveryMode << 8) | (level << 14) | (trigger << 15);
   write(LAPIC_ICR_LOW, icrLow);
-
-  // Wait for delivery status bit (bit 12) to clear
-  while (read(LAPIC_ICR_LOW) & (1 << 12))
-    ;
 }
 
 void LAPIC::sendInitIPI(uint32_t lapicId) {

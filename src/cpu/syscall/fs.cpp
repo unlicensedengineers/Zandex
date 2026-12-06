@@ -52,7 +52,7 @@ struct FileChunk {
         VNode* node = fd ? fd->getNode() : nullptr;
         if (count <= 512 || !node || node->getType() != FileType::Regular) return;
         size = count < kMax ? count : kMax;
-        data = static_cast<char*>(kmalloc(size));
+        data = static_cast<char*>(kmalloc_raw(size));
         if (!data) size = 0;
     }
     ~FileChunk() { if (data) kfree(data); }
@@ -129,6 +129,9 @@ enum class PathCopyStatus {
     TooLong,
 };
 
+// A pipe's state is under its own lock: reads and writes run without the big
+// kernel lock (sys_read/sys_write), opens and closes with both. Nothing that
+// can fault or sleep happens under it (the bytes go through kernel buffers).
 struct PipeObject {
     char buffer[kPipeBufferSize];
     uint64_t head;
@@ -137,6 +140,7 @@ struct PipeObject {
     uint32_t refs;
     uint32_t readOpen;
     uint32_t writeOpen;
+    Spinlock lock{"pipe"};
 };
 
 struct PipeEndpoint {
@@ -583,6 +587,16 @@ PipeEndpoint* pipeEndpoint(VNode* node) {
     return node ? reinterpret_cast<PipeEndpoint*>(node->getData()) : nullptr;
 }
 
+extern VNodeOps pipeOps;
+
+// read()/write() of these run without the big kernel lock once the handle is
+// found and pinned: anonymous pipes and FIFOs, and eventfds (their objects
+// have locks of their own).
+bool runsWithoutBkl(FileDescriptor* fd) {
+    VNode* node = fd ? fd->getNode() : nullptr;
+    return node && (node->ops == &pipeOps || evt::isCounterNode(node));
+}
+
 // Resolve a process handle to its pipe/FIFO endpoint, or nullptr if the handle
 // is not a pipe. Used by fcntl(F_GETFL/F_SETFL) to read and toggle O_NONBLOCK.
 PipeEndpoint* pipeEndpointFromHandle(Process* current, uint64_t handle) {
@@ -748,6 +762,7 @@ int pipeClose(VNode* node) {
 
     PipeObject* pipe = endpoint->pipe;
     if (pipe) {
+        pipe->lock.lock();
         if (endpoint->writeEnd || endpoint->readWrite) {
             if (pipe->writeOpen > 0) {
                 pipe->writeOpen--;
@@ -760,7 +775,10 @@ int pipeClose(VNode* node) {
         if (pipe->refs > 0) {
             pipe->refs--;
         }
-        if (pipe->refs == 0) {
+        const bool last = pipe->refs == 0;
+        pipe->lock.unlock();
+        // The last endpoint: nobody else can be inside it.
+        if (last) {
             fifoForget(pipe);  // no-op for anonymous pipes (not registered)
             delete pipe;
         }
@@ -782,36 +800,48 @@ int64_t pipeRead(VNode* node, void* buffer, uint64_t size, uint64_t) {
     }
 
     PipeObject* pipe = endpoint->pipe;
-    if (!pipe) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!pipe || !current) {
         return -1;
     }
 
-    while (pipe->size == 0) {
-        if (pipe->writeOpen == 0) {
-            return 0;   // EOF: no writers remain and the buffer is drained
+    for (;;) {
+        // Named before looking (see Process::addWaitChannel).
+        current->beginWaitChannels();
+        current->addWaitChannel(pipe);
+        pipe->lock.lock();
+        if (pipe->size > 0) {
+            break;
         }
-        // O_NONBLOCK: a would-be-blocking read on an empty pipe with live
-        // writers returns EAGAIN instead of sleeping.
-        if (endpoint->nonBlock) {
-            return kPipeErrAgain;
+        const bool eof = pipe->writeOpen == 0;
+        pipe->lock.unlock();
+        if (eof || endpoint->nonBlock) {
+            current->endWaitChannels();
+            // EOF: no writers remain and the buffer is drained. O_NONBLOCK: a
+            // would-be-blocking read on an empty pipe with live writers
+            // returns EAGAIN instead of sleeping.
+            return eof ? 0 : kPipeErrAgain;
         }
-        if (!blockCurrentForPipe(pipe)) {
-            return -1;
+        if (Scheduler::get().blockForChannels(current)) {
+            Scheduler::get().scheduleFromSyscall();
         }
+        current->endWaitChannels();
         // A signal to act on: EINTR (or the read starts again, SA_RESTART).
-        Process* waiter = Scheduler::get().getCurrentProcess();
-        if (waiter && waiter->hasDeliverableSignal()) {
+        if (current->hasDeliverableSignal() || current->killPending()) {
             return kPipeErrIntr;
         }
     }
 
-    uint64_t copied = 0;
+    // The lock is held.
+    uint64_t copied = size < pipe->size ? size : pipe->size;
     char* out = reinterpret_cast<char*>(buffer);
-    while (copied < size && pipe->size > 0) {
-        out[copied++] = pipe->buffer[pipe->tail];
-        pipe->tail = (pipe->tail + 1) % kPipeBufferSize;
-        pipe->size--;
-    }
+    const uint64_t first = copied < kPipeBufferSize - pipe->tail ? copied : kPipeBufferSize - pipe->tail;
+    memcpy(out, pipe->buffer + pipe->tail, first);
+    memcpy(out + first, pipe->buffer, copied - first);
+    pipe->tail = (pipe->tail + copied) % kPipeBufferSize;
+    pipe->size -= copied;
+    pipe->lock.unlock();
+    current->endWaitChannels();
 
     wakePipeWaiters(pipe);
     return static_cast<int64_t>(copied);
@@ -827,55 +857,66 @@ int64_t pipeWrite(VNode* node, const void* buffer, uint64_t size, uint64_t) {
     }
 
     PipeObject* pipe = endpoint->pipe;
-    if (!pipe) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!pipe || !current) {
         return -1;
     }
 
     // Writing to a pipe whose read end is fully closed is a broken pipe: POSIX
     // requires SIGPIPE to be raised on the writer and, if the signal is caught
     // or ignored, write() to fail with EPIPE. Raise it once here (on the calling
-    // process) and let the caller translate the sentinel into -EPIPE.
+    // process, with the big kernel lock: this may run without it) and let the
+    // caller translate the sentinel into -EPIPE.
     auto brokenPipe = [&](uint64_t alreadyWritten) -> int64_t {
         if (alreadyWritten > 0) {
             return static_cast<int64_t>(alreadyWritten);
         }
-        if (Process* current = Scheduler::get().getCurrentProcess()) {
-            current->sendSignal(SIGPIPE);
-        }
+        KernelLock::enter(KernelLock::kSiteOther);
+        current->sendSignal(SIGPIPE);
+        KernelLock::leave();
         return kPipeErrPipe;
     };
 
     uint64_t written = 0;
     const char* in = reinterpret_cast<const char*>(buffer);
     while (written < size) {
+        current->beginWaitChannels();
+        current->addWaitChannel(pipe);
+        pipe->lock.lock();
         if (pipe->readOpen == 0) {
+            pipe->lock.unlock();
+            current->endWaitChannels();
             return brokenPipe(written);
         }
-
-        while (pipe->size == kPipeBufferSize) {
-            if (pipe->readOpen == 0) {
-                return brokenPipe(written);
-            }
+        if (pipe->size == kPipeBufferSize) {
+            pipe->lock.unlock();
             // O_NONBLOCK: never sleep. If nothing has been written yet the call
             // fails with EAGAIN; otherwise return the partial count so the caller
             // can retry the remainder.
             if (endpoint->nonBlock) {
+                current->endWaitChannels();
                 return written > 0 ? static_cast<int64_t>(written) : kPipeErrAgain;
             }
-            if (!blockCurrentForPipe(pipe)) {
-                return written > 0 ? static_cast<int64_t>(written) : -1;
+            if (Scheduler::get().blockForChannels(current)) {
+                Scheduler::get().scheduleFromSyscall();
             }
-            Process* waiter = Scheduler::get().getCurrentProcess();
-            if (waiter && waiter->hasDeliverableSignal()) {
+            current->endWaitChannels();
+            if (current->hasDeliverableSignal() || current->killPending()) {
                 return written > 0 ? static_cast<int64_t>(written) : kPipeErrIntr;
             }
+            continue;
         }
 
-        while (written < size && pipe->size < kPipeBufferSize) {
-            pipe->buffer[pipe->head] = in[written++];
-            pipe->head = (pipe->head + 1) % kPipeBufferSize;
-            pipe->size++;
-        }
+        const uint64_t room = kPipeBufferSize - pipe->size;
+        const uint64_t n = size - written < room ? size - written : room;
+        const uint64_t first = n < kPipeBufferSize - pipe->head ? n : kPipeBufferSize - pipe->head;
+        memcpy(pipe->buffer + pipe->head, in + written, first);
+        memcpy(pipe->buffer, in + written + first, n - first);
+        pipe->head = (pipe->head + n) % kPipeBufferSize;
+        pipe->size += n;
+        written += n;
+        pipe->lock.unlock();
+        current->endWaitChannels();
         wakePipeWaiters(pipe);
     }
 
@@ -1094,9 +1135,11 @@ uint64_t openFifo(Process* current, VNode* fifoNode, uint64_t flags) {
     node->setData(endpoint);
 
     // Account this open against the shared pipe.
+    pipe->lock.lock();
     pipe->refs++;
     if (wantRead) pipe->readOpen++;
     if (wantWrite) pipe->writeOpen++;
+    pipe->lock.unlock();
     wakePipeWaiters();  // a new peer may unblock the other side's open()
 
     // POSIX rendezvous: a read-only open blocks until a writer exists; a
@@ -1152,7 +1195,7 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     if (fileHandle == 1 || fileHandle == 2) {
         if (count == 0) return count;
         if (!isValidUserPointer(buf, count)) return syscall_error(SysErrInvalid);
-        
+
         char chunk[256];
         uint64_t total = 0;
         while (total < count) {
@@ -1182,17 +1225,17 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
             }
             total += toCopy;
         }
-        
+
         return count;
     }
-    
+
     if (!isValidUserPointer(buf, count)) {
         return syscall_error(SysErrInvalid);
     }
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
-    
+
     // write() on a socket is send() with no flags, as on Linux.
     if (HandleEntry* entry = current->getHandle(fileHandle); entry && entry->type == HandleType::Socket) {
         return sys_send(fileHandle, buf, count, 0);
@@ -1200,7 +1243,9 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightWrite);
     if (!fileFd) return syscall_error(SysErrBadFile);
     PinnedFd pin(fileFd);
-    
+    // Ended before the pin, which needs the lock.
+    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
+
     char stackChunk[512];
     FileChunk big(fileFd, count);
     char* chunk = big.data ? big.data : stackChunk;
@@ -1247,7 +1292,7 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
             break;
         }
     }
-    
+
     return total;
 }
 
@@ -1371,14 +1416,14 @@ uint64_t Syscall::sys_read(uint64_t fileHandle, uint64_t buf, uint64_t count) {
         traceStr("\n");
         return bytesRead;
     }
-    
+
     if (!isValidUserPointer(buf, count)) {
         return syscall_error(SysErrInvalid);
     }
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
-    
+
     // read() on a socket is recv() with no flags.
     if (HandleEntry* entry = current->getHandle(fileHandle); entry && entry->type == HandleType::Socket) {
         return sys_recv(fileHandle, buf, count, 0);
@@ -1386,7 +1431,8 @@ uint64_t Syscall::sys_read(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightRead);
     if (!fileFd) return syscall_error(SysErrBadFile);
     PinnedFd pin(fileFd);
-    
+    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
+
     char stackChunk[512];
     FileChunk big(fileFd, count);
     char* chunk = big.data ? big.data : stackChunk;
@@ -1424,7 +1470,7 @@ uint64_t Syscall::sys_read(uint64_t fileHandle, uint64_t buf, uint64_t count) {
             break;
         }
     }
-    
+
     return total;
 }
 
@@ -1462,7 +1508,7 @@ uint64_t Syscall::sys_open(uint64_t path, uint64_t flags, uint64_t mode) {
     if (!copyUserPathOrError(path, pathname, error, &requiresDirectory)) {
         return error;
     }
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
 
@@ -1556,10 +1602,10 @@ uint64_t Syscall::sys_open(uint64_t path, uint64_t flags, uint64_t mode) {
             return syscall_error(SysErrAccess);
         }
     }
-    
+
     FileDescriptor* fd = nullptr;
     int result = VFS::get().open(pathname, flags, &fd, static_cast<uint32_t>(mode ? mode : 0666));
-    
+
     if (result != 0 || !fd) {
         if (result == -static_cast<int>(SysErrExists)) {
             return syscall_error(SysErrExists);   // lost a create race (VFS::open)
@@ -1578,13 +1624,13 @@ uint64_t Syscall::sys_open(uint64_t path, uint64_t flags, uint64_t mode) {
         VFS::get().close(fd);
         return syscall_error(SysErrNoMemory);
     }
-    
+
     return fileHandle;
 }
 
 uint64_t Syscall::sys_close(uint64_t handle) {
     if (handle < 3) return syscall_error(SysErrBadFile);
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
 
@@ -1602,7 +1648,7 @@ uint64_t Syscall::sys_chdir(uint64_t path) {
     if (!copyUserPathOrError(path, pathname, error)) {
         return error;
     }
-    
+
     if (pathParentDeniesSearch(pathname)) {
         return syscall_error(SysErrAccess);
     }
@@ -1624,10 +1670,10 @@ uint64_t Syscall::sys_chdir(uint64_t path) {
     if ((stats.mode & kModeExecBits) == 0) {
         return syscall_error(SysErrAccess);
     }
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
-    
+
     current->setCwd(pathname);
     return 0;
 }
@@ -1636,22 +1682,22 @@ uint64_t Syscall::sys_getcwd(uint64_t buf, uint64_t size) {
     if (!isValidUserPointer(buf, size)) {
         return syscall_error(SysErrInvalid);
     }
-    
+
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
-    
+
     const char* cwd = current->getCwd();
     size_t cwdLen = 0;
     while (cwd[cwdLen]) cwdLen++;
-    
+
     if (cwdLen + 1 > size) {
         return syscall_error(SysErrRange);
     }
-    
+
     if (!copyToUser(buf, cwd, cwdLen + 1)) {
         return syscall_error(SysErrInvalid);
     }
-    
+
     return buf;
 }
 
@@ -1687,7 +1733,7 @@ uint64_t Syscall::sys_mkdir(uint64_t path, uint64_t mode) {
             return syscall_error(SysErrNotDirectory);
         }
     }
-    
+
     int result = VFS::get().mkdir(pathname, mode);
     return result == 0 ? 0 : syscall_error(SysErrNoEntry);
 }
@@ -1733,7 +1779,7 @@ uint64_t Syscall::sys_rmdir(uint64_t path) {
             }
         }
     }
-    
+
     int result = VFS::get().rmdir(pathname);
     return result == 0 ? 0 : syscall_error(SysErrNoEntry);
 }
@@ -1769,7 +1815,7 @@ uint64_t Syscall::sys_unlink(uint64_t path) {
     if (stats.type == FileType::Directory) {
         return syscall_error(SysErrIsDirectory);
     }
-    
+
     int result = VFS::get().unlink(pathname);
     return result == 0 ? 0 : syscall_error(SysErrNoEntry);
 }
@@ -1915,7 +1961,7 @@ uint64_t Syscall::sys_stat(uint64_t path, uint64_t statbuf) {
     if (!copyUserPathOrError(path, pathname, error, &requiresDirectory)) {
         return error;
     }
-    
+
     if (!isValidUserPointer(statbuf, sizeof(Stat))) {
         return syscall_error(SysErrInvalid);
     }
@@ -1923,7 +1969,7 @@ uint64_t Syscall::sys_stat(uint64_t path, uint64_t statbuf) {
     if (pathParentDeniesSearch(pathname)) {
         return syscall_error(SysErrAccess);
     }
-    
+
     FileStats fileStats {};
     if (VFS::get().stat(pathname, &fileStats) != 0) {
         if (VFS::get().getLastError() == SysErrLoop) {
@@ -2588,11 +2634,13 @@ uint64_t Syscall::sys_poll(uint64_t fds, uint64_t nfds, uint64_t timeoutMs) {
             }
 
             for (uint64_t i = 0; i < batch; ++i) {
+                // Named before it is looked at (see Process::addWaitChannel).
+                if (naming && local[i].fd >= 0) {
+                    current->addWaitChannel(pollChannel(current, local[i]));
+                }
                 local[i].revents = pollHandle(current, local[i]);
                 if (local[i].revents != 0) {
                     ready++;
-                } else if (naming && local[i].fd >= 0) {
-                    current->addWaitChannel(pollChannel(current, local[i]));
                 }
             }
 
@@ -2643,8 +2691,11 @@ uint64_t Syscall::sys_poll(uint64_t fds, uint64_t nfds, uint64_t timeoutMs) {
             // for another descriptor just loops back to the re-scan above.
             current->sleepUntil(deadline, true);
         }
-        current->setState(ProcessState::Blocked);
-        Scheduler::get().scheduleFromSyscall();
+        // Not if a descriptor's object changed since it was looked at (its
+        // waker may hold no big kernel lock): then the scan runs again.
+        if (Scheduler::get().blockForChannels(current)) {
+            Scheduler::get().scheduleFromSyscall();
+        }
         current->clearSleep();
         current->endWaitChannels();
         if (current->hasDeliverableSignal()) {
@@ -3103,7 +3154,7 @@ uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
     if ((stats.mode & kModeReadBits) == 0) {
         return syscall_error(SysErrAccess);
     }
-    
+
     if (count > (~0ULL / sizeof(DirEntry))) {
         return syscall_error(SysErrRange);
     }
@@ -3111,15 +3162,15 @@ uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
     if (!isValidUserPointer(entries, count * sizeof(DirEntry))) {
         return syscall_error(SysErrInvalid);
     }
-    
+
     ::DirEntry* vfsEntries = new ::DirEntry[count];
     if (!vfsEntries) {
         return syscall_error(SysErrNoMemory);
     }
-    
+
     uint64_t readCount = 0;
     int result = VFS::get().readdir(pathname, vfsEntries, count, &readCount);
-    
+
     if (result != 0) {
         delete[] vfsEntries;
         return syscall_error(SysErrNoEntry);
@@ -3129,7 +3180,7 @@ uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
         delete[] vfsEntries;
         return 0;
     }
-    
+
     DirEntry* outEntries = new DirEntry[readCount];
     if (!outEntries) {
         delete[] vfsEntries;
@@ -3143,11 +3194,11 @@ uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
             j++;
         }
         outEntries[i].name[j] = '\0';
-        
+
         outEntries[i].inode = vfsEntries[i].inode;
         outEntries[i].type = vfsEntries[i].type;
     }
-    
+
     bool copied = copyToUser(entries, outEntries, readCount * sizeof(DirEntry));
     delete[] outEntries;
     delete[] vfsEntries;

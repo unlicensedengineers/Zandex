@@ -160,8 +160,17 @@ void futexForget(Process *process);
 // every one: a change into or out of Blocked, a sleep or alarm deadline set,
 // a process terminated.
 void schedBlockedChanged(Process *process, bool blocked);
+// Sets a process's state and, into or out of Blocked, its places on those
+// lists, as one step under the scheduler's lock: a waker without the big
+// kernel lock may otherwise make it Ready between the two, and it would then
+// sit on the wait lists while Ready, and be linked onto them twice when it
+// next blocks (a cycle, which a wake then walked forever).
+void schedSetState(Process *process, ProcessState s, ProcessState &field);
 void schedNoteDeadline(uint64_t deadlineNs);
 void schedNoteTerminated();
+// Scheduler::channelGeneration, and a count of every wake of any channel.
+uint64_t schedChannelGeneration(const void *channel);
+uint64_t schedAllWakes();
 
 // A blocked process's place on one of those lists.
 struct WaitLink {
@@ -190,9 +199,7 @@ public:
     // so a thread that blocks often keeps a short one.
     if (s == ProcessState::Blocked && state != ProcessState::Blocked) burstCycles >>= 2;
     if (s == ProcessState::Terminated && state != ProcessState::Terminated) schedNoteTerminated();
-    const bool wasBlocked = state == ProcessState::Blocked;
-    state = s;
-    if (wasBlocked != (s == ProcessState::Blocked)) schedBlockedChanged(this, !wasBlocked);
+    schedSetState(this, s, state);
   }
 
   ProcessContext *getContext() { return &context; }
@@ -295,7 +302,16 @@ public:
   // event, as all were before. Set between beginWaitChannels() and the block,
   // undone by endWaitChannels() once woken.
   static constexpr int kMaxWaitChannels = 16;
-  void beginWaitChannels() { waitChannelCount = 0; waitAnyChannel = false; }
+  //
+  // Each channel's generation is noted as it is added, before the caller
+  // looks at the object, so Scheduler::blockForChannels can tell a wake that
+  // came between the look and the block (a waker that runs without the big
+  // kernel lock: a pipe, an eventfd) and not sleep through it.
+  void beginWaitChannels() {
+    waitChannelCount = 0;
+    waitAnyChannel = false;
+    waitAllWakesSeen = schedAllWakes();
+  }
   void addWaitChannel(const void* channel) {
     if (!channel || waitChannelCount == kMaxWaitChannels) {
       waitAnyChannel = true;
@@ -304,7 +320,17 @@ public:
     for (int i = 0; i < waitChannelCount; ++i) {
       if (waitChannels[i] == channel) return;
     }
+    waitChannelSeen[waitChannelCount] = schedChannelGeneration(channel);
     waitChannels[waitChannelCount++] = channel;
+  }
+  // Whether one of the channels (any, for a wait on every event) was woken
+  // since it was added.
+  bool waitChannelsWoken() const {
+    if (waitAnyChannel) return schedAllWakes() != waitAllWakesSeen;
+    for (int i = 0; i < waitChannelCount; ++i) {
+      if (schedChannelGeneration(waitChannels[i]) != waitChannelSeen[i]) return true;
+    }
+    return false;
   }
   void endWaitChannels() { waitAnyChannel = true; waitChannelCount = 0; }
   bool waitsOnAnyChannel() const { return waitAnyChannel; }
@@ -432,6 +458,9 @@ public:
   bool mmapRegionCovers(uint64_t addr) const;
   // The protection of the mmap region holding addr (false: no region does).
   bool mmapRegionProt(uint64_t addr, uint64_t* prot) const;
+  // Both, and where the region ends, under the address space's lock (a
+  // syscall without the big kernel lock asks too).
+  bool mmapRegionAt(uint64_t addr, uint64_t* prot, uint64_t* end) const;
   // What is mapped at a program address, for the profiler: the file and the
   // offset in it, or "[exe] NAME"/"[ld.so]"/"[anon]" with the offset from its base.
   void describeAddress(uint64_t addr, const char** file, uint64_t* offset) const;
@@ -621,6 +650,8 @@ private:
   bool sleeping;
 
   const void* waitChannels[kMaxWaitChannels] = {};
+  uint64_t waitChannelSeen[kMaxWaitChannels] = {};
+  uint64_t waitAllWakesSeen = 0;
   uint8_t waitChannelCount = 0;
   bool waitAnyChannel = true;  bool terminationHandled = false;
   bool exitRequested = false;   // see requestExit()

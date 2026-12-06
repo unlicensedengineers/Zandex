@@ -24,6 +24,7 @@ uint64_t sysEventFd(uint64_t initial, uint64_t flags);
 // For poll (fs.cpp): is this node one of ours, what a poll on it reports, and
 // the object whose changes end a wait on it.
 bool isEventNode(VNode* node);
+bool isCounterNode(VNode* node);   // an eventfd (read and written without the big kernel lock)
 int16_t poll(Process* current, VNode* node, int16_t events);
 const void* channel(VNode* node);
 

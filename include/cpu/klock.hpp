@@ -58,6 +58,22 @@ uint32_t debugOwnerSite();
 uint32_t suspend();
 void resume(uint32_t depth);
 
+// For the rest of a syscall's work on an object with a lock of its own (a
+// pipe, an eventfd): drops the big kernel lock when `allow` and the syscall
+// holds it at its own entry's depth while Running, takes it back at the end
+// of the scope. What runs inside may block (the switch copes with a thread
+// that holds nothing) and may take the lock itself for a moment.
+class Released {
+public:
+    explicit Released(bool allow);
+    ~Released();
+    Released(const Released&) = delete;
+    Released& operator=(const Released&) = delete;
+
+private:
+    uint32_t savedDepth = 0;
+};
+
 } // namespace KernelLock
 
 // For the asm user-entry trampolines.

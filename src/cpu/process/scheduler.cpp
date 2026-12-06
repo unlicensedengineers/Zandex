@@ -632,6 +632,9 @@ void Scheduler::removeProcess(uint32_t pid) {
         if (current() == toDelete) current() = nullptr;
 
         purgeFromQueues(toDelete);
+        // Off every wait list whatever its state says: a wake must never
+        // reach a freed process.
+        schedBlockedChanged(toDelete, false);
     }
     SchedLock::unlock();
     // Freed without the scheduler's lock (it unmaps: TLB shootdowns).
@@ -657,7 +660,15 @@ int16_t bucketOf(const void* channel) {
     return static_cast<int16_t>(h >> 56);
 }
 
+void unlink(WaitLink& link);
+
 void linkInto(WaitLink& link, Process* owner, int16_t list) {
+    // Never on two lists (or twice on one): that made a cycle a wake walked
+    // forever. Logged, since it means a state change escaped the lock.
+    if (link.list >= 0) {
+        Cereal::get().write("[sched] wait link relinked\n");
+        unlink(link);
+    }
     link.owner = owner;
     link.list = list;
     link.prev = nullptr;
@@ -697,6 +708,13 @@ void schedBlockedChanged(Process* process, bool blocked) {
     for (int i = 0; i < process->waitChannelCountNow(); ++i) {
         linkInto(process->waitLinks[i], process, bucketOf(process->waitChannelAt(i)));
     }
+}
+
+void schedSetState(Process* process, ProcessState s, ProcessState& field) {
+    SchedLock::Guard guard;
+    const bool wasBlocked = field == ProcessState::Blocked;
+    field = s;
+    if (wasBlocked != (s == ProcessState::Blocked)) schedBlockedChanged(process, !wasBlocked);
 }
 
 void schedNoteDeadline(uint64_t deadlineNs) {
@@ -1258,21 +1276,52 @@ namespace {
 constexpr uint32_t kGenerationSlots = 1024;
 uint64_t gChannelGenerations[kGenerationSlots];
 uint64_t gEveryChannelGeneration;
+uint64_t gAllWakes;   // every wakeChannel
 uint32_t generationSlot(const void* channel) {
     return static_cast<uint32_t>((reinterpret_cast<uint64_t>(channel) >> 4) % kGenerationSlots);
 }
 }  // namespace
 
 uint64_t Scheduler::channelGeneration(const void* channel) {
-    return gChannelGenerations[generationSlot(channel)] + gEveryChannelGeneration;
+    return __atomic_load_n(&gChannelGenerations[generationSlot(channel)], __ATOMIC_SEQ_CST) +
+           __atomic_load_n(&gEveryChannelGeneration, __ATOMIC_SEQ_CST);
+}
+
+uint64_t schedChannelGeneration(const void* channel) {
+    return Scheduler::channelGeneration(channel);
+}
+
+uint64_t schedAllWakes() {
+    return __atomic_load_n(&gAllWakes, __ATOMIC_SEQ_CST);
+}
+
+bool Scheduler::blockForChannels(Process* process) {
+    SchedLock::Guard guard;
+    // A waker counts before it takes this lock: either the count shows here,
+    // or the waker comes after the block and finds it Blocked.
+    if (process->waitChannelsWoken()) {
+        return false;
+    }
+    process->setState(ProcessState::Blocked);
+    // A sender that saw it not yet Blocked only set the signal pending
+    // (Process::sendSignal, a locked or: a full fence there too).
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (process->hasDeliverableSignal() || process->killPending()) {
+        process->setState(ProcessState::Running);   // nobody could wake it: the lock is held
+        return false;
+    }
+    return true;
 }
 
 void Scheduler::wakeChannel(const void* a, const void* b) {
+    // Counted first, then the lock (see blockForChannels); locked adds, so
+    // what the waker changed before is seen by whoever sees the count.
+    __atomic_add_fetch(&gAllWakes, 1, __ATOMIC_SEQ_CST);
     if (!a) {
-        gEveryChannelGeneration++;
+        __atomic_add_fetch(&gEveryChannelGeneration, 1, __ATOMIC_SEQ_CST);
     } else {
-        gChannelGenerations[generationSlot(a)]++;
-        if (b) gChannelGenerations[generationSlot(b)]++;
+        __atomic_add_fetch(&gChannelGenerations[generationSlot(a)], 1, __ATOMIC_SEQ_CST);
+        if (b) __atomic_add_fetch(&gChannelGenerations[generationSlot(b)], 1, __ATOMIC_SEQ_CST);
     }
     // Only the lists that can hold a waiter for it: the channels' buckets and
     // the any-event list (every blocked process for a wake of all).

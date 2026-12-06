@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory/mapped_object.hpp>
+#include <common/spinlock.hpp>
 #include <stdint.h>
 
 // Memory several processes map at once: page frames by index, made and zeroed
@@ -8,7 +9,8 @@
 // write() on a file that holds it, is seen by all. It backs RamFS files (so
 // /tmp and /dev/shm, shm_open's), memfds, and MAP_SHARED|MAP_ANONYMOUS. Its
 // pages are mapped kSharedFrame, which also makes futexes in them work between
-// processes. Under the big kernel lock.
+// processes. Under the big kernel lock, except for its frame table, which
+// has a lock of its own so page faults can make pages without the big lock.
 //
 // Two kinds of references keep it alive: files (retainFile) and mappings
 // (MappedObject's). While something maps it no frame is given back, so a
@@ -29,6 +31,7 @@ public:
     // The frame of the page at `offset`, made if there is none; 0 if memory is
     // short or the offset is out of range.
     uint64_t faultPage(uint64_t offset) override;
+    bool faultsWithoutBkl() const override { return true; }
 
     uint64_t size() const { return bytes; }
     bool mapped() const { return mappings != 0; }
@@ -57,4 +60,6 @@ private:
     uint32_t mappings = 0;
     uint64_t** chunks = nullptr;   // each kPerChunk frame addresses, or nullptr
     uint64_t chunkCount = 0;
+    // chunks, chunkCount and frames: faults change them without the big lock.
+    Spinlock tableLock{"shared-pages"};
 };

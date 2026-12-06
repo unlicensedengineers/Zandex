@@ -18,6 +18,10 @@ struct MappedObject {
         (void)offset;
         return 0;
     }
+    // Whether faultPage may be called without the big kernel lock (from the
+    // page-fault handler's fast path, under the address space's MmLock): the
+    // object locks what it changes itself.
+    virtual bool faultsWithoutBkl() const { return false; }
 
 protected:
     ~MappedObject() = default;

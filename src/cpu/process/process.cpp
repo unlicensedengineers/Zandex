@@ -1054,29 +1054,44 @@ void Process::mmapSyncRange(uint64_t start, uint64_t length) {
     }
 }
 
-bool Process::mmapRegionCovers(uint64_t addr) const {
+bool Process::mmapRegionAt(uint64_t addr, uint64_t* prot, uint64_t* end) const {
     if (!sharedState) {
         return false;
     }
-    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
-        if (addr >= r->start && addr < r->end) {
-            return (r->prot & MemoryProtNone) == 0;   // covered by a reserved region; will fault in on access
+    MmLockGuard mm(&sharedState->mmLock);
+    // The list is sorted by start; the last one found is tried first.
+    VmaRegion* hint = sharedState->vmaHint;
+    VmaRegion* found = nullptr;
+    if (hint && addr >= hint->start && addr < hint->end) {
+        found = hint;
+    } else {
+        for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
+            if (addr >= r->start && addr < r->end) {
+                found = r;
+                break;
+            }
+            if (r->start > addr) {
+                break;
+            }
         }
     }
-    return false;
+    if (!found) {
+        return false;
+    }
+    sharedState->vmaHint = found;
+    if (prot) *prot = found->prot;
+    if (end) *end = found->end;
+    return true;
+}
+
+bool Process::mmapRegionCovers(uint64_t addr) const {
+    uint64_t prot = 0;
+    // covered by a reserved region; will fault in on access
+    return mmapRegionAt(addr, &prot, nullptr) && (prot & MemoryProtNone) == 0;
 }
 
 bool Process::mmapRegionProt(uint64_t addr, uint64_t* prot) const {
-    if (!sharedState) {
-        return false;
-    }
-    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
-        if (addr >= r->start && addr < r->end) {
-            *prot = r->prot;
-            return true;
-        }
-    }
-    return false;
+    return mmapRegionAt(addr, prot, nullptr);
 }
 
 void Process::profileNoteMaps() const {
@@ -1402,6 +1417,49 @@ bool mapAnonymous(ProcessSharedState* state, VmaRegion* region, uint64_t va) {
 }
 }  // namespace
 
+namespace {
+// Maps `frame`, a cached page of a file mapped privately by `region` (a
+// reference from FileCache::get, which this takes over), at va: read-only and
+// shared, copy-on-write where the mapping is writable, or a copy at once for a
+// write; a read-only mapping gets the cached neighbours of the page too.
+// Under the address space's MmLock.
+bool mapCachedFilePage(PageTable* pageTable, VmaRegion* region, uint64_t va, bool write, VNode* node,
+                       uint64_t page, uint64_t frame) {
+    const uint64_t mappedEnd = region->fileOffset + region->fileLength;
+    const uint64_t flags = vmaPageFlags(region->prot);
+    const bool writable = (flags & ReadWrite) != 0;
+    if (writable && write) {
+        const uint64_t own = PMM::AllocFrame();
+        if (!own) {
+            PMM::FreeFrame(frame);
+            return false;
+        }
+        memcpy(reinterpret_cast<void*>(VMM::PhysToVirt(own)),
+               reinterpret_cast<const void*>(VMM::PhysToVirt(frame)), PAGE_SIZE);
+        PMM::FreeFrame(frame);
+        VMM::MapPageInto(pageTable, va, own, flags);
+        return true;
+    }
+    // (The upper tables stay writable, as fork's: a copy-on-write
+    // leaf becomes writable in place.)
+    const uint64_t shared = writable ? (flags & ~static_cast<uint64_t>(ReadWrite)) | kCowPage : flags;
+    VMM::MapPageInto(pageTable, va, frame, shared);
+    if (!writable) {
+        const uint64_t first = page - page % FileCache::kClusterPages;
+        for (uint64_t p = first; p < first + FileCache::kClusterPages; p++) {
+            const uint64_t pos = p * PAGE_SIZE;
+            if (p == page || pos < region->fileOffset || pos >= mappedEnd) continue;
+            const uint64_t at = region->start + (pos - region->fileOffset);
+            if (at >= region->end || VMM::VirtualToPhysicalIn(pageTable, at)) continue;
+            if (const uint64_t other = FileCache::get(node, p)) {
+                VMM::MapPageInto(pageTable, at, other, shared);
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
 bool Process::tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode) {
     constexpr uint64_t kErrPresent = 1, kErrWrite = 2, kErrReserved = 8, kErrProtKey = 32;
     if (!sharedState || !sharedState->pageTable || (errCode & (kErrReserved | kErrProtKey))) {
@@ -1423,9 +1481,32 @@ bool Process::tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode) {
             handled = VMM::HandleCowFault(sharedState->pageTable, faultAddr);
         }
     } else if (VmaRegion* region = findRegion(sharedState, va)) {
-        if (!region->file && !region->object && !(region->prot & MemoryProtNone)) {
-            handled = VMM::VirtualToPhysicalIn(sharedState->pageTable, va) != 0 ||
-                      mapAnonymous(sharedState, region, va);
+        PageTable* pageTable = sharedState->pageTable;
+        if (region->prot & MemoryProtNone) {
+            // a guard page or a reservation: the usual way
+        } else if (VMM::VirtualToPhysicalIn(pageTable, va)) {
+            handled = true;   // another thread's fault mapped it
+        } else if (!region->file && !region->object) {
+            handled = mapAnonymous(sharedState, region, va);
+        } else if (region->object) {
+            // Shared memory (memfd, /dev/shm, MAP_SHARED|MAP_ANONYMOUS).
+            if (region->object->faultsWithoutBkl()) {
+                if (const uint64_t frame = region->object->faultPage(region->fileOffset + (va - region->start))) {
+                    VMM::MapPageInto(pageTable, va, frame, vmaPageFlags(region->prot) | kSharedFrame);
+                    handled = true;
+                }
+            }
+        } else if (!region->shared && FileCache::caches(region->file->getNode())) {
+            // A page of a file mapped privately that is in memory already
+            // (shared libraries, programs); a miss reads the disk, locked.
+            VNode* node = region->file->getNode();
+            const uint64_t filePos = region->fileOffset + (va - region->start);
+            if (filePos < region->fileOffset + region->fileLength) {
+                const uint64_t page = filePos / PAGE_SIZE;
+                if (const uint64_t frame = FileCache::get(node, page)) {
+                    handled = mapCachedFilePage(pageTable, region, va, (errCode & kErrWrite) != 0, node, page, frame);
+                }
+            }
         }
     }
     lock.unlock();
@@ -1493,37 +1574,7 @@ again:
                 goto again;
             }
             if (frame) {
-                const uint64_t flags = vmaPageFlags(region->prot);
-                const bool writable = (flags & ReadWrite) != 0;
-                if (writable && write) {
-                    const uint64_t own = PMM::AllocFrame();
-                    if (!own) {
-                        PMM::FreeFrame(frame);
-                        return false;
-                    }
-                    memcpy(reinterpret_cast<void*>(VMM::PhysToVirt(own)),
-                           reinterpret_cast<const void*>(VMM::PhysToVirt(frame)), PAGE_SIZE);
-                    PMM::FreeFrame(frame);
-                    VMM::MapPageInto(sharedState->pageTable, va, own, flags);
-                    return true;
-                }
-                // (The upper tables stay writable, as fork's: a copy-on-write
-                // leaf becomes writable in place.)
-                const uint64_t shared = writable ? (flags & ~static_cast<uint64_t>(ReadWrite)) | kCowPage : flags;
-                VMM::MapPageInto(sharedState->pageTable, va, frame, shared);
-                if (!writable) {
-                    const uint64_t first = page - page % FileCache::kClusterPages;
-                    for (uint64_t p = first; p < first + FileCache::kClusterPages; p++) {
-                        const uint64_t pos = p * PAGE_SIZE;
-                        if (p == page || pos < region->fileOffset || pos >= mappedEnd) continue;
-                        const uint64_t at = region->start + (pos - region->fileOffset);
-                        if (at >= region->end || VMM::VirtualToPhysicalIn(sharedState->pageTable, at)) continue;
-                        if (const uint64_t other = FileCache::get(node, p)) {
-                            VMM::MapPageInto(sharedState->pageTable, at, other, shared);
-                        }
-                    }
-                }
-                return true;
+                return mapCachedFilePage(sharedState->pageTable, region, va, write, node, page, frame);
             }
         }
     }

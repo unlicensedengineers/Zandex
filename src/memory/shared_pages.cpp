@@ -79,20 +79,35 @@ uint64_t SharedPages::faultPage(uint64_t offset) {
     if (offset >= kMaxSize) {
         return 0;
     }
-    uint64_t* frame = slot(offset / kPage, true);
-    if (!frame) {
+    const uint64_t index = offset / kPage;
+    tableLock.lock();
+    if (uint64_t* frame = slot(index, false); frame && *frame) {
+        const uint64_t found = *frame;
+        tableLock.unlock();
+        return found;
+    }
+    tableLock.unlock();
+    // Made and zeroed outside the lock; another fault may get there first.
+    const uint64_t fresh = PMM::AllocFrame();
+    if (!fresh) {
         return 0;
     }
-    if (!*frame) {
-        const uint64_t fresh = PMM::AllocFrame();
-        if (!fresh) {
-            return 0;
-        }
-        memset(frameBytes(fresh), 0, kPage);
+    memset(frameBytes(fresh), 0, kPage);
+    tableLock.lock();
+    uint64_t* frame = slot(index, true);
+    uint64_t result = 0;
+    if (frame && !*frame) {
         *frame = fresh;
         frames++;
+        result = fresh;
+    } else if (frame) {
+        result = *frame;
     }
-    return *frame;
+    tableLock.unlock();
+    if (result != fresh) {
+        PMM::FreeFrame(fresh);
+    }
+    return result;
 }
 
 int64_t SharedPages::read(void* buffer, uint64_t count, uint64_t offset) {
@@ -103,6 +118,8 @@ int64_t SharedPages::read(void* buffer, uint64_t count, uint64_t offset) {
         count = bytes - offset;
     }
     auto* out = static_cast<uint8_t*>(buffer);
+    // A kernel buffer (read() bounces through one): nothing here faults.
+    SpinlockGuard guard(tableLock);
     for (uint64_t done = 0; done < count;) {
         const uint64_t within = (offset + done) % kPage;
         uint64_t n = kPage - within;
@@ -146,6 +163,7 @@ int SharedPages::resize(uint64_t size) {
     if (size > kMaxSize) {
         return -kEFBIG;
     }
+    SpinlockGuard guard(tableLock);
     if (size < bytes) {
         // Growing again must find zeros.
         if (const uint64_t within = size % kPage) {

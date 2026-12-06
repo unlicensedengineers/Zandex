@@ -2,6 +2,7 @@
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/percpu.hpp>
 #include <cpu/process/scheduler.hpp>
+#include <cpu/process/process.hpp>
 #include <cpu/tlb.hpp>
 #include <cpu/process/sched_lock.hpp>
 
@@ -131,8 +132,6 @@ void dumpProfile() {
 #endif
 
 void unlock() {
-    // Still the owner: the queues are stable while it looks.
-    Scheduler::get().flushKicks();
 #ifdef KLOCK_PROFILE
     if (s_holdSite < KernelLock::kSiteCount) {
         s_stats[s_holdSite].holdCycles += rdtsc() - s_holdStart;
@@ -141,6 +140,10 @@ void unlock() {
     __atomic_store_n(&s_owner, 0, __ATOMIC_RELAXED);
     s_depth = 0;
     __atomic_clear(&s_locked, __ATOMIC_RELEASE);
+    // The wake-ups after the lock is free: the queues are the scheduler's
+    // lock's, and an IPI is a slow LAPIC write (a VM exit under KVM) that
+    // every CPU waiting for this lock used to wait for too.
+    Scheduler::get().flushKicks();
 }
 
 } // namespace
@@ -277,6 +280,23 @@ void resume(uint32_t savedDepth) {
     }
     enter(kSiteResume);
     s_depth = savedDepth;
+}
+
+Released::Released(bool allow) {
+    if (!allow || depth() != 1) {
+        return;   // not a syscall's own level (or not held)
+    }
+    Process* running = getPerCPU()->currentProcess;
+    // Only while Running: one already marked Blocked could be woken and
+    // switched to by another CPU while this one is still on its stack.
+    if (!running || running->getState() != ProcessState::Running) {
+        return;
+    }
+    savedDepth = suspend();
+}
+
+Released::~Released() {
+    resume(savedDepth);
 }
 
 } // namespace KernelLock

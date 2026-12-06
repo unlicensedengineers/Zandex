@@ -142,6 +142,9 @@ static FPUState* deliverOnReturnToUser(InterruptFrame* frame, FPUState* fpuSave)
     return current ? current->userFpuState : fpuSave;
 }
 
+extern "C" char user_copy_fault;
+extern "C" char user_copy_fixup;
+
 static void handleException(InterruptFrame* frame) {
     // Copy-on-write fast path: a write to a *present* page (err bits P|W set)
     // that lands on a COW-marked leaf is resolved by handing the faulting
@@ -222,6 +225,15 @@ static void handleException(InterruptFrame* frame) {
                 return;
             }
         }
+    }
+
+    // A copy to or from a program's memory that the program unmapped meanwhile
+    // (another of its threads, while a syscall ran without the big kernel
+    // lock): the copy fails (EFAULT) instead of the kernel.
+    if (frame->interrupt == 0x0E && (frame->cs & 3) == 0 &&
+        frame->rip == reinterpret_cast<uint64_t>(&user_copy_fault)) {
+        frame->rip = reinterpret_cast<uint64_t>(&user_copy_fixup);
+        return;
     }
 
     const char* exception_names[] = {

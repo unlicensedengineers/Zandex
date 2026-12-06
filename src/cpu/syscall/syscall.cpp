@@ -562,6 +562,8 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
     }
 }
 
+extern "C" uint64_t user_copy(void* dst, const void* src, uint64_t n);
+
 bool Syscall::isValidUserPointer(uint64_t ptr, size_t size) {
     if (size == 0) {
         return ptr < 0x0000800000000000ULL;
@@ -584,18 +586,24 @@ bool Syscall::isValidUserPointer(uint64_t ptr, size_t size) {
 
     uint64_t firstPage = ptr & ~0xFFFULL;
     uint64_t lastPage = (ptr + size - 1) & ~0xFFFULL;
-    for (uint64_t page = firstPage;; page += PAGE_SIZE) {
-        // A page is acceptable if it is already mapped, or it falls inside a
-        // demand-paged mmap region (which will be populated on first access by
-        // the page-fault handler). This lets syscalls accept lazily-reserved
-        // buffers without pre-faulting every page here.
-        if (!VMM::IsUserMapped(page) &&
-            !(current && current->mmapRegionCovers(page))) {
+    for (uint64_t page = firstPage; page <= lastPage;) {
+        // A page is acceptable if it falls inside a mmap region (populated on
+        // first access by the page-fault handler, so syscalls accept
+        // lazily-reserved buffers without pre-faulting every page here), or is
+        // mapped without one (the program's image, its stack). A region is
+        // looked at once, not once per page.
+        uint64_t prot = 0, end = 0;
+        if (current && current->mmapRegionAt(page, &prot, &end)) {
+            if (prot & MemoryProtNone) {
+                return false;
+            }
+            page = end;
+            continue;
+        }
+        if (!VMM::IsUserMapped(page)) {
             return false;
         }
-        if (page == lastPage) {
-            break;
-        }
+        page += PAGE_SIZE;
     }
 
     return true;
@@ -612,17 +620,20 @@ bool Syscall::isWritableUserRange(uint64_t ptr, size_t size) {
     if (!current || size == 0) return true;
     PageTable* pml4 = current->getPageTable();
     const uint64_t lastPage = (ptr + size - 1) & ~0xFFFULL;
-    for (uint64_t page = ptr & ~0xFFFULL;; page += PAGE_SIZE) {
-        uint64_t prot = 0;
-        if (current->mmapRegionProt(page, &prot)) {
+    for (uint64_t page = ptr & ~0xFFFULL; page <= lastPage;) {
+        uint64_t prot = 0, end = 0;
+        if (current->mmapRegionAt(page, &prot, &end)) {
             if (prot & MemoryProtNone) return false;
             const uint64_t access = prot & (MemoryProtRead | MemoryProtWrite | MemoryProtExecute);
             if (access != 0 && !(access & MemoryProtWrite)) return false;
-        } else if (pml4) {
+            page = end;   // the whole region at once
+            continue;
+        }
+        if (pml4) {
             const uint64_t leaf = VMM::LeafEntryIn(pml4, page);
             if ((leaf & Present) && !(leaf & ReadWrite) && !(leaf & kCowPage)) return false;
         }
-        if (page == lastPage) break;
+        page += PAGE_SIZE;
     }
     return true;
 }
@@ -634,13 +645,9 @@ bool Syscall::copyFromUser(void* dest, uint64_t src, size_t size) {
     if (!dest || !isValidUserPointer(src, size)) {
         return false;
     }
-
-    auto* out = reinterpret_cast<uint8_t*>(dest);
-    const auto* in = reinterpret_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < size; i++) {
-        out[i] = in[i];
-    }
-    return true;
+    // Fails instead of faulting in the kernel if the program unmaps the
+    // memory meanwhile (user_copy.asm).
+    return user_copy(dest, reinterpret_cast<const void*>(src), size) == 0;
 }
 
 bool Syscall::copyToUser(uint64_t dest, const void* src, size_t size) {
@@ -650,13 +657,7 @@ bool Syscall::copyToUser(uint64_t dest, const void* src, size_t size) {
     if (!src || !isValidUserPointer(dest, size) || !isWritableUserRange(dest, size)) {
         return false;
     }
-
-    auto* out = reinterpret_cast<uint8_t*>(dest);
-    const auto* in = reinterpret_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < size; i++) {
-        out[i] = in[i];
-    }
-    return true;
+    return user_copy(reinterpret_cast<void*>(dest), src, size) == 0;
 }
 
 bool Syscall::copyStringFromUser(uint64_t ptr, char* dest, size_t destSize) {

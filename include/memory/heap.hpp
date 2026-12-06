@@ -11,6 +11,8 @@ struct HeapStats {
 
 void heap_init(void* base, size_t size);
 void* kmalloc(size_t size);
+// Not poisoned (see heap.cpp); for buffers always written before read.
+void* kmalloc_raw(size_t size);
 void* kmalloc_aligned(size_t size, size_t align);
 void kfree(void* ptr);
 void* krealloc(void* ptr, size_t new_size);

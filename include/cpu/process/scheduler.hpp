@@ -51,6 +51,12 @@ public:
     // Changes whenever `channel` has been woken (or everything was): how
     // epoll's edge-triggered interests see that something happened since.
     static uint64_t channelGeneration(const void* channel);
+    // Marks `process` (the running one, whose wait channels are set) Blocked,
+    // unless one of its channels was woken since it named it or a signal is
+    // to be acted on; then it stays Running and the caller looks again. For
+    // waits whose wakers do not hold the big kernel lock: checked and blocked
+    // under the scheduler's lock, which every wake takes after counting.
+    bool blockForChannels(Process* process);
     // exec: sends SIGKILL to every other thread sharing proc's address space
     // and kicks the CPUs running them. True while any such thread has not
     // been reaped yet (its teardown still unmaps from the shared space).

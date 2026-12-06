@@ -1,5 +1,6 @@
 #include <debug/diag.hpp>
 #include <memory/heap.hpp>
+#include <common/string.hpp>
 #include <cpu/cereal/cereal.hpp>
 extern "C" char __ImageBase;
 #include <memory/pmm.hpp>
@@ -30,6 +31,7 @@ struct alignas(16) BlockHeader {
     uint64_t magic;
     uint16_t order;
     bool is_free;
+    bool raw;   // kmalloc_raw: never poisoned
     size_t user_size;
     uintptr_t caller;   // who allocated it (heap_dump_callers)
     uintptr_t freer[2]; // who last freed this block, and its caller (kept across allocations)
@@ -165,15 +167,17 @@ static bool grow_locked(size_t need) {
     return false;
 }
 
+// Whole objects (a stale pointer into a freed one reads the poison, never
+// old values that look valid), but only the start of a big buffer: filling
+// all of it made every 64 KiB read()/write() bounce buffer cost 128 KiB of
+// stores, under the big kernel lock.
 static void poisonRange(void* ptr, size_t size, uint8_t value) {
+    constexpr size_t kWholeUpTo = 16 * 1024;
+    constexpr size_t kBigPrefix = 4096;
     if (!ptr || size == 0) {
         return;
     }
-
-    uint8_t* bytes = reinterpret_cast<uint8_t*>(ptr);
-    for (size_t i = 0; i < size; ++i) {
-        bytes[i] = value;
-    }
+    memset(ptr, value, size <= kWholeUpTo ? size : kBigPrefix);
 }
 
 static inline void kernel_panic(const char* reason) {
@@ -197,7 +201,7 @@ void heap_init(void* base, size_t size) {
 
 // Satisfy an allocation of the given order from the free-lists. Caller holds
 // heap_lock. Returns the user pointer, or nullptr if no block is available.
-static void* alloc_locked(int order, size_t size, size_t align, uintptr_t caller) {
+static void* alloc_locked(int order, size_t size, size_t align, uintptr_t caller, bool raw) {
     int found_order = order;
     while (found_order <= MAX_ORDER && !free_lists[found_order]) {
         found_order++;
@@ -240,6 +244,7 @@ static void* alloc_locked(int order, size_t size, size_t align, uintptr_t caller
     hdr->is_free = false;
     hdr->user_size = size;
     hdr->caller = caller;
+    hdr->raw = raw;
 
     size_t block_size = 1ULL << order;
     BlockFooter* ftr = (BlockFooter*)(current + block_size - sizeof(BlockFooter));
@@ -254,12 +259,12 @@ static void* alloc_locked(int order, size_t size, size_t align, uintptr_t caller
     uintptr_t p = (base_p + align - 1) & ~(align - 1);
 
     *((BlockHeader**)(p - sizeof(BlockHeader*))) = hdr;
-    poisonRange(reinterpret_cast<void*>(p), size, ALLOC_POISON);
+    if (!raw) poisonRange(reinterpret_cast<void*>(p), size, ALLOC_POISON);
 
     return (void*)p;
 }
 
-static void* kmalloc_from(size_t size, size_t align, uintptr_t caller) {
+static void* kmalloc_from(size_t size, size_t align, uintptr_t caller, bool raw = false) {
     if (size == 0) return nullptr;
     if (align < 16) align = 16;
     
@@ -280,12 +285,12 @@ static void* kmalloc_from(size_t size, size_t align, uintptr_t caller) {
 
     const uint64_t heapFlags = heap_lock.lock();
 
-    void* result = alloc_locked(order, size, align, caller);
+    void* result = alloc_locked(order, size, align, caller, raw);
     if (!result) {
         // Out of free blocks at/above this order: grow the heap from the PMM
         // and retry once.
         if (grow_locked(1ULL << order)) {
-            result = alloc_locked(order, size, align, caller);
+            result = alloc_locked(order, size, align, caller, raw);
         }
     }
 
@@ -301,6 +306,13 @@ void* kmalloc_aligned(size_t size, size_t align) {
 
 void* kmalloc(size_t size) {
     return kmalloc_from(size, 16, CALLER);
+}
+
+// For buffers that are written before every read (I/O bounce buffers): no
+// poison on allocation or free, which for read()/write()'s 64 KiB chunk was
+// the biggest cost of a write under the big kernel lock.
+void* kmalloc_raw(size_t size) {
+    return kmalloc_from(size, 16, CALLER, true);
 }
 
 namespace {
@@ -379,7 +391,8 @@ void kfree(void* ptr) {
 static void finishFree(void* ptr, BlockHeader* hdr, uintptr_t arena_base, size_t arena_size, uint64_t heapFlags) {
     
     stats.total_allocated -= hdr->user_size;
-    poisonRange(ptr, hdr->user_size, FREE_POISON);
+    if (!hdr->raw) poisonRange(ptr, hdr->user_size, FREE_POISON);
+    hdr->raw = false;
     hdr->user_size = 0;
     
     uintptr_t current = (uintptr_t)hdr;

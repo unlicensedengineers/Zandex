@@ -12,6 +12,7 @@
 // (Scheduler::channelGeneration): never an edge missed, sometimes one too many,
 // which a reader that reads until EAGAIN does not notice. An object poll
 // cannot name is level-triggered.
+#include <common/spinlock.hpp>
 #include <common/string.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/epoll.hpp>
@@ -53,12 +54,13 @@ struct Epoll {
     bool closed;
 };
 
-struct Counter {       // an eventfd
+struct Counter {       // an eventfd: read and written without the big kernel lock
     uint64_t value;
     bool semaphore;
     bool nonBlock;
     uint32_t users;
     bool closed;
+    Spinlock lock{"eventfd"};
 };
 
 int gPollDepth = 0;    // an epoll watching an epoll
@@ -67,12 +69,12 @@ int gPollDepth = 0;    // an epoll watching an epoll
 bool blockOn(const void* channel) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return false;
-    current->beginWaitChannels();
-    current->addWaitChannel(channel);
-    current->setState(ProcessState::Blocked);
-    Scheduler::get().scheduleFromSyscall();
+    if (Scheduler::get().blockForChannels(current)) {
+        Scheduler::get().scheduleFromSyscall();
+    }
     current->endWaitChannels();
-    return !current->hasDeliverableSignal();
+    (void)channel;
+    return !current->hasDeliverableSignal() && !current->killPending();
 }
 
 // ---- eventfd -------------------------------------------------------------
@@ -81,31 +83,74 @@ int counterClose(VNode* node) {
     auto* counter = reinterpret_cast<Counter*>(node->getData());
     node->setData(nullptr);
     if (!counter) return 0;
+    counter->lock.lock();
     counter->closed = true;
+    const bool unused = counter->users == 0;
+    counter->lock.unlock();
     Scheduler::get().wakeChannel(counter);
-    if (counter->users == 0) delete counter;
+    if (unused) delete counter;
     return 0;
 }
 
+// Under the counter's lock, which it lets go.
 void counterLeave(Counter* counter) {
-    if (--counter->users == 0 && counter->closed) delete counter;
+    const bool gone = --counter->users == 0 && counter->closed;
+    counter->lock.unlock();
+    if (gone) delete counter;
+}
+
+// Waits for the counter to change; its lock is held on entry and on return.
+// false: a signal (kErrIntr) or the counter closed (-1), in *error.
+bool counterWait(Counter* counter, int64_t* error) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    counter->lock.unlock();
+    const bool go = current && blockOn(counter);
+    counter->lock.lock();
+    if (counter->closed) {
+        *error = -1;
+        return false;
+    }
+    if (!go) {
+        *error = kErrIntr;
+        return false;
+    }
+    return true;
+}
+
+// Named before the counter is looked at (see Process::addWaitChannel).
+void counterName(Counter* counter) {
+    if (Process* current = Scheduler::get().getCurrentProcess()) {
+        current->beginWaitChannels();
+        current->addWaitChannel(counter);
+    }
+}
+
+void counterUnname() {
+    if (Process* current = Scheduler::get().getCurrentProcess()) {
+        current->endWaitChannels();
+    }
 }
 
 int64_t counterRead(VNode* node, void* buffer, uint64_t size, uint64_t) {
     auto* counter = reinterpret_cast<Counter*>(node->getData());
     if (!counter || !buffer || size < sizeof(uint64_t)) return -1;
+    counterName(counter);
+    counter->lock.lock();
     counter->users++;
     while (counter->value == 0) {
-        if (counter->nonBlock) { counterLeave(counter); return kErrAgain; }
-        const bool go = blockOn(counter);
-        if (counter->closed) { counterLeave(counter); return -1; }
-        if (!go) { counterLeave(counter); return kErrIntr; }
+        int64_t error = 0;
+        if (counter->nonBlock) { counterLeave(counter); counterUnname(); return kErrAgain; }
+        if (!counterWait(counter, &error)) { counterLeave(counter); counterUnname(); return error; }
+        counter->lock.unlock();
+        counterName(counter);
+        counter->lock.lock();
     }
     const uint64_t out = counter->semaphore ? 1 : counter->value;
     counter->value -= out;
     memcpy(buffer, &out, sizeof(out));
-    Scheduler::get().wakeChannel(counter);
     counterLeave(counter);
+    counterUnname();
+    Scheduler::get().wakeChannel(counter);
     return sizeof(uint64_t);
 }
 
@@ -115,16 +160,21 @@ int64_t counterWrite(VNode* node, const void* buffer, uint64_t size, uint64_t) {
     uint64_t add = 0;
     memcpy(&add, buffer, sizeof(add));
     if (add == ~0ull) return -1;
+    counterName(counter);
+    counter->lock.lock();
     counter->users++;
     while (counter->value + add < counter->value || counter->value + add == ~0ull) {
-        if (counter->nonBlock) { counterLeave(counter); return kErrAgain; }
-        const bool go = blockOn(counter);
-        if (counter->closed) { counterLeave(counter); return -1; }
-        if (!go) { counterLeave(counter); return kErrIntr; }
+        int64_t error = 0;
+        if (counter->nonBlock) { counterLeave(counter); counterUnname(); return kErrAgain; }
+        if (!counterWait(counter, &error)) { counterLeave(counter); counterUnname(); return error; }
+        counter->lock.unlock();
+        counterName(counter);
+        counter->lock.lock();
     }
     counter->value += add;
-    Scheduler::get().wakeChannel(counter);
     counterLeave(counter);
+    counterUnname();
+    Scheduler::get().wakeChannel(counter);
     return sizeof(uint64_t);
 }
 
@@ -191,18 +241,19 @@ uint32_t scan(Process* current, Epoll* ep, UserEvent* out, uint32_t max, bool na
         if (it.disabled) continue;
 
         const int16_t asked = static_cast<int16_t>(it.events & (kIn | kPri | kOut));
+        // Named, and its generation taken, before it is looked at: a change
+        // after the look is then never missed (Process::addWaitChannel).
+        const void* waitsOn = pollChannelFor(current, static_cast<int64_t>(it.handle), asked);
+        const uint64_t generation = waitsOn ? Scheduler::channelGeneration(waitsOn) : 0;
+        if (naming) current->addWaitChannel(waitsOn);
         const uint32_t now = static_cast<uint16_t>(pollHandleFor(current, static_cast<int64_t>(it.handle), asked));
         uint32_t ready = now & (asked | kErr | kHup);
         if ((now & kHup) && (it.events & kRdHup)) ready |= kRdHup;
-        const void* waitsOn = pollChannelFor(current, static_cast<int64_t>(it.handle), asked);
         if (!ready) {
             it.wasReady = false;
-            if (naming) current->addWaitChannel(waitsOn);
             continue;
         }
-        const uint64_t generation = waitsOn ? Scheduler::channelGeneration(waitsOn) : 0;
         if ((it.events & kEdge) && waitsOn && it.wasReady && generation == it.seenGeneration) {
-            if (naming) current->addWaitChannel(waitsOn);
             continue;
         }
         if (found == max) continue;
@@ -347,8 +398,9 @@ uint64_t epollWait(uint64_t epHandle, uint64_t eventsPtr, uint64_t max, uint64_t
             }
             current->sleepUntil(deadline, true);
         }
-        current->setState(ProcessState::Blocked);
-        Scheduler::get().scheduleFromSyscall();
+        if (Scheduler::get().blockForChannels(current)) {
+            Scheduler::get().scheduleFromSyscall();
+        }
         current->clearSleep();
         current->endWaitChannels();
         if (ep->closed) {
@@ -412,6 +464,10 @@ uint64_t sysEventFd(uint64_t initial, uint64_t flags) {
 
 bool isEventNode(VNode* node) {
     return node && (node->ops == &gEpollOps || node->ops == &gCounterOps);
+}
+
+bool isCounterNode(VNode* node) {
+    return node && node->ops == &gCounterOps;
 }
 
 int16_t poll(Process* current, VNode* node, int16_t events) {
