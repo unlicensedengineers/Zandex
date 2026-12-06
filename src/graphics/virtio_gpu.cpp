@@ -10,6 +10,7 @@
 #include <interrupts/timer.hpp>
 #include <common/string.hpp>
 #include <graphics/console.hpp>
+#include <boot/boot_config.hpp>
 
 namespace {
 constexpr uint16_t PCI_VENDOR_ID_REG = 0x00;
@@ -31,6 +32,37 @@ constexpr uint64_t kCommandTimeout = 20000000ULL;  // pause spins, without a cal
 constexpr uint64_t kCommandTimeoutMs = 2000;
 constexpr uint32_t kPreferredFramebufferWidth = 1280;
 constexpr uint32_t kPreferredFramebufferHeight = 720;
+
+// The mode to start in: video=WxH from the boot configuration (iboot.cfg)
+// when it is a sane size, else 1280x720.
+void preferred_mode(uint32_t* width, uint32_t* height) {
+    *width = kPreferredFramebufferWidth;
+    *height = kPreferredFramebufferHeight;
+    char value[24] = {};
+    if (!BootConfig::get("video", value, sizeof(value))) {
+        return;
+    }
+    uint32_t w = 0;
+    uint32_t h = 0;
+    size_t i = 0;
+    while (value[i] >= '0' && value[i] <= '9' && w < 100000) {
+        w = w * 10 + static_cast<uint32_t>(value[i] - '0');
+        ++i;
+    }
+    if (value[i] != 'x') {
+        return;
+    }
+    ++i;
+    while (value[i] >= '0' && value[i] <= '9' && h < 100000) {
+        h = h * 10 + static_cast<uint32_t>(value[i] - '0');
+        ++i;
+    }
+    if (value[i] != 0 || w < 640 || h < 480 || w > 3840 || h > 2160) {
+        return;
+    }
+    *width = w;
+    *height = h;
+}
 
 static void virtio_barrier() {
     asm volatile("" ::: "memory");
@@ -298,10 +330,9 @@ bool VirtIOGPUDriver::initialize() {
     if (!getDisplayInfo()) {
         if (fallbackWidth != 0 && fallbackHeight != 0) {
             Console::get().drawText("[VGPU:init] getDisplayInfo failed, forcing boot fallback\n");
-            maxWidth = kPreferredFramebufferWidth;
-            maxHeight = kPreferredFramebufferHeight;
-            currentWidth = kPreferredFramebufferWidth;
-            currentHeight = kPreferredFramebufferHeight;
+            preferred_mode(&currentWidth, &currentHeight);
+            maxWidth = currentWidth;
+            maxHeight = currentHeight;
         } else {
             Console::get().drawText("[VGPU:init] getDisplayInfo failed\n");
             return false;
@@ -608,8 +639,7 @@ bool VirtIOGPUDriver::getDisplayInfo() {
         if (mode.enabled && mode.r.width > 0 && mode.r.height > 0) {
             maxWidth = mode.r.width;
             maxHeight = mode.r.height;
-            currentWidth = kPreferredFramebufferWidth;
-            currentHeight = kPreferredFramebufferHeight;
+            preferred_mode(&currentWidth, &currentHeight);
             if (maxWidth < currentWidth) {
                 maxWidth = currentWidth;
             }
@@ -624,8 +654,7 @@ bool VirtIOGPUDriver::getDisplayInfo() {
         Console::get().drawText("[VGPU:init] using pmodes fallback\n");
         maxWidth = pmodeFallbackWidth;
         maxHeight = pmodeFallbackHeight;
-        currentWidth = kPreferredFramebufferWidth;
-        currentHeight = kPreferredFramebufferHeight;
+        preferred_mode(&currentWidth, &currentHeight);
         if (maxWidth < currentWidth) {
             maxWidth = currentWidth;
         }
@@ -637,10 +666,9 @@ bool VirtIOGPUDriver::getDisplayInfo() {
 
     if (fallbackWidth != 0 && fallbackHeight != 0) {
         Console::get().drawText("[VGPU:init] using boot fallback mode\n");
-        maxWidth = kPreferredFramebufferWidth;
-        maxHeight = kPreferredFramebufferHeight;
-        currentWidth = kPreferredFramebufferWidth;
-        currentHeight = kPreferredFramebufferHeight;
+        preferred_mode(&currentWidth, &currentHeight);
+        maxWidth = currentWidth;
+        maxHeight = currentHeight;
         return true;
     }
 
