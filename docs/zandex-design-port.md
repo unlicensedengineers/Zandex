@@ -50,7 +50,7 @@ Status: done (matches the frame), partial (what is missing is listed), todo.
 | 08 Snap layouts | done | opens at once on the maximize button (no delay in the design) |
 | 09 Context menus | done | desktop icons (System, ~/Desktop, Trash) and both menus; Share is off until there is something to share with |
 | 10 Power dialog | done | the unsaved-work list needs apps to report unsaved work; the update note needs updates; Sleep needs suspend |
-| 11 Volume overlay & low battery | todo | new |
+| 11 Volume overlay & low battery | done | banners for every new notification; the low-battery one itself needs a battery driver |
 
 ### Settings
 01 Home, 02 System · Display, 03 System · Sound, 04 Network · Wi-Fi,
