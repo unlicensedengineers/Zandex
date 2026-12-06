@@ -1852,7 +1852,6 @@ void VirtIOGPUDriver::drainControlQueueLocked() {
         if (matched->ownerPID != 0 && KernelLock::heldByThisCpu()) {
             Process* owner = Scheduler::get().getProcessByPID(matched->ownerPID);
             if (owner && owner->getState() == ProcessState::Blocked) {
-                owner->setState(ProcessState::Ready);
                 Scheduler::get().wakeProcess(owner);
             }
         }

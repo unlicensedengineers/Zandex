@@ -241,7 +241,7 @@ def run_terminal(args, mode, request_log, trace):
             return
         time.sleep(8)
         vm.qmp.keys("meta_l", "t")
-        if not check(vm.wait(lambda: re.search(r"window id=\d+ .*title=Terminal", vm.log()), 60),
+        if not check(vm.wait(lambda: re.search(r"window id=\d+ [^\n]*\n?[^\n]*title=Terminal", vm.log()), 60),
                      "%s terminal: Super+T opens the terminal" % mode):
             return
         time.sleep(6)

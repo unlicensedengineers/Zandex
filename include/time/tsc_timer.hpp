@@ -25,6 +25,11 @@ void timer_schedule_next_tick();
 // (input polling, waking sleepers, EOI) and needs the lock.
 void timer_account_tick();
 void timer_interrupt_handler();
+// Whether this tick has a duty to run (an event in a USB ring, a key to
+// repeat, a sleeper's deadline passed, the network's 10 ms timers, ...), from
+// what can be read without the lock. When not, the tick takes no lock at all
+// (only notes that it ran, for the APs' stand-in).
+bool timer_tick_needs_lock();
 // The tick's duties (input polling, key repeat, waking sleepers, the network
 // timers) normally run on the boot CPU. When it has not run them for
 // kTickDutiesOverdueMs (it is stuck with interrupts off, e.g. polling a disk

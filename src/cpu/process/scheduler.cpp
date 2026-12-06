@@ -11,6 +11,7 @@
 #include <cpu/percpu.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/klock.hpp>
+#include <cpu/process/sched_lock.hpp>
 #include <fs/storage/storage_lock.hpp>
 #include <cpu/smp.hpp>
 #include <common/ports.hpp>
@@ -188,13 +189,13 @@ Scheduler& Scheduler::get() {
 
 void Scheduler::initialize() {
     if (initialized) return;
-    
+
     current() = nullptr;
     allProcessesHead = nullptr;
     for (int i = 0; i < 4; i++) {
         readyQueues[i] = nullptr;
     }
-    
+
     nextPID = 1;
 
     // The boot CPU's idle process. Idle processes are not in allProcessesHead
@@ -237,6 +238,14 @@ void Scheduler::runIdleOnThisCpu() {
 
 void Scheduler::onKernelEntry() {
     PerCPUData* cpu = getPerCPU();
+    if (!cpu->deferredProcess) return;
+    // Not while this CPU is still on the parked process's stack: an entry on
+    // the way out of the interrupt that parked it (taking the big kernel lock
+    // to deliver a signal after a switch made without it).
+    uint64_t sp;
+    asm volatile("mov %%rsp, %0" : "=r"(sp));
+    if (cpu->deferredProcess->kernelStackHolds(sp)) return;
+    SchedLock::Guard guard;
     Process* parked = cpu->deferredProcess;
     if (!parked) return;
     cpu->deferredProcess = nullptr;
@@ -270,7 +279,29 @@ bool Scheduler::tickIsNoop(InterruptFrame* frame) {
     return running->getState() == ProcessState::Running;
 }
 
+bool Scheduler::mayScheduleUnlocked(InterruptFrame* frame) {
+    PerCPUData* cpu = getPerCPU();
+    Process* running = cpu->currentProcess;
+    if (!initialized || !running) return false;
+    // A parked process that died is handed to its parent by onKernelEntry,
+    // which needs the big kernel lock then.
+    if (cpu->deferredProcess && cpu->deferredProcess->getState() == ProcessState::Terminated) {
+        return false;
+    }
+    if (running == cpu->idleProcess) return true;
+    // Only user code is switched away from on a tick; the rest is the locked
+    // path's (a kill or a signal to act on, a process that blocked or died).
+    return frame->cs == kUserCodeSelector && running->getState() == ProcessState::Running &&
+           !running->killPending() && !running->signalMayBeDeliverable();
+}
+
 void Scheduler::deferUntilNextEntry(Process* proc) {
+    // Only the process whose kernel stack this CPU is on waits. A second
+    // switch on the same frame (its new process died on the way out) leaves
+    // a process whose stack is not in use: it stays queued.
+    uint64_t sp;
+    asm volatile("mov %%rsp, %0" : "=r"(sp));
+    if (!proc->kernelStackHolds(sp)) return;
     onKernelEntry();   // never more than one parked process per CPU
     removeFromReadyQueue(proc);
     getPerCPU()->deferredProcess = proc;
@@ -302,6 +333,7 @@ void Scheduler::flushKicks() {
     if (!self->kickPending) return;
     self->kickPending = 0;
     if (!SMP::schedulingActive()) return;
+    SchedLock::Guard guard;
     // An idle CPU for each queued process (one that may run it), until no
     // idle CPU is left.
     Process* waiting = nullptr;
@@ -358,6 +390,13 @@ void Scheduler::switchTo(Process* oldProcess, Process* nextProcess) {
     if (nextProcess == idle()) {
         resetIdleContext(nextProcess);
     }
+    // Called with the scheduler's lock held, which goes with the switch: the
+    // context that resumes on this CPU lets it go (below, the user-entry
+    // trampolines, the idle loop). Until then no CPU can pick oldProcess,
+    // whose stack this one is still on. The big kernel lock does not go with
+    // it: a context that held it takes it again once resumed.
+    const uint32_t lockDepth = KernelLock::depth();
+    if (lockDepth) KernelLock::suspend();
     if (!oldProcess || oldProcess == idle()) {
         // Nothing to come back to: idle restarts fresh, and the boot path
         // never resumes.
@@ -365,10 +404,10 @@ void Scheduler::switchTo(Process* oldProcess, Process* nextProcess) {
         return;
     }
 
-    const uint32_t lockDepth = KernelLock::depth();
     switchContext(oldProcess->getContext(), nextProcess->getContext());
-    // Resumed, possibly on another CPU, by a context that holds the BKL.
-    KernelLock::setDepth(lockDepth);
+    // Resumed, possibly on another CPU, holding that CPU's scheduler lock.
+    SchedLock::unlockAll();
+    if (lockDepth) KernelLock::resume(lockDepth);
 }
 
 namespace {
@@ -486,13 +525,13 @@ void Scheduler::addToReadyQueueFront(Process* proc) {
 
 void Scheduler::removeFromReadyQueue(Process* proc) {
     if (!proc) return;
-    
+
     int prio = proc->queuedIn;
     if (prio < 0 || prio > 3) return;
     proc->queuedIn = -1;
-    
+
     if (!readyQueues[prio]) return;
-    
+
     if (readyQueues[prio] == proc) {
         readyQueues[prio] = proc->next;
     } else {
@@ -510,13 +549,14 @@ void Scheduler::removeFromReadyQueue(Process* proc) {
 
 void Scheduler::addProcess(Process* proc) {
     if (!proc) return;
-    
+
     // Add to all processes list
     proc->allNext = allProcessesHead;
     allProcessesHead = proc;
-    
+
     // If it's ready, add to ready queue
     if (proc->getState() == ProcessState::Ready) {
+        SchedLock::Guard guard;
         addToReadyQueue(proc);
     }
 }
@@ -525,6 +565,7 @@ void Scheduler::addProcess(Process* proc) {
 // priority says (a freed process left in a queue made addToReadyQueue follow
 // freed memory: a GP fault with 0xaa poison in the registers).
 void Scheduler::purgeFromQueues(Process* proc) {
+    SchedLock::Guard guard;
     for (int prio = 0; prio < 4; ++prio) {
         Process* previous = nullptr;
         for (Process* it = readyQueues[prio]; it; previous = it, it = it->next) {
@@ -557,12 +598,16 @@ void Scheduler::removeProcess(uint32_t pid) {
 
     // Never free a process some CPU still runs or sits on the stack of; wait()
     // only gets here for children findChild() reported as fully off-CPU.
+    SchedLock::lock();
     if (Process* target = getProcessByPID(pid)) {
-        if (target != current() && isBusyOnAnyCpu(target)) return;
+        if (target != current() && isBusyOnAnyCpu(target)) {
+            SchedLock::unlock();
+            return;
+        }
     }
 
     Process* toDelete = nullptr;
-    
+
     // Remove from all processes list
     if (allProcessesHead->getPID() == pid) {
         toDelete = allProcessesHead;
@@ -578,20 +623,104 @@ void Scheduler::removeProcess(uint32_t pid) {
             current = current->allNext;
         }
     }
-    
+
     if (toDelete) {
         // Remove from ready queue if present
         removeFromReadyQueue(toDelete);
-        
+
         // SessionManager::get().onProcessExit(pid);
         if (current() == toDelete) current() = nullptr;
 
         purgeFromQueues(toDelete);
-        delete toDelete;
+    }
+    SchedLock::unlock();
+    // Freed without the scheduler's lock (it unmaps: TLB shootdowns).
+    delete toDelete;
+}
+
+// The scheduler's indexes of waiting processes (see process.hpp). Every list
+// is changed under the scheduler's lock (sched_lock.hpp).
+namespace {
+constexpr int16_t kWaitBuckets = 256;
+constexpr int16_t kAnyList = kWaitBuckets;        // blocked, woken by any event
+constexpr int16_t kBlockedList = kWaitBuckets + 1; // every blocked process
+WaitLink* gWaitLists[kWaitBuckets + 2];
+// The earliest sleep or alarm deadline that may be pending: the tick looks
+// at the processes only once it has passed (wakeExpiredSleepers).
+uint64_t gNextDeadlineNs = 0;
+// A terminated process may be reapable (reapTerminated).
+bool gReapWanted = true;
+
+int16_t bucketOf(const void* channel) {
+    uint64_t h = reinterpret_cast<uint64_t>(channel) >> 4;
+    h *= 0x9E3779B97F4A7C15ULL;
+    return static_cast<int16_t>(h >> 56);
+}
+
+void linkInto(WaitLink& link, Process* owner, int16_t list) {
+    link.owner = owner;
+    link.list = list;
+    link.prev = nullptr;
+    link.next = gWaitLists[list];
+    if (link.next) link.next->prev = &link;
+    gWaitLists[list] = &link;
+}
+
+void unlink(WaitLink& link) {
+    if (link.list < 0) return;
+    if (link.prev) {
+        link.prev->next = link.next;
+    } else {
+        gWaitLists[link.list] = link.next;
+    }
+    if (link.next) link.next->prev = link.prev;
+    link.prev = link.next = nullptr;
+    link.list = -1;
+}
+}  // namespace
+
+void schedBlockedChanged(Process* process, bool blocked) {
+    SchedLock::Guard guard;
+    if (!blocked) {
+        unlink(process->blockedLink);
+        for (WaitLink& link : process->waitLinks) unlink(link);
+        return;
+    }
+    linkInto(process->blockedLink, process, kBlockedList);
+    // Classified as it blocks: what it waits for is set before (the channels,
+    // a sleep, a futex queue) and stays until it is woken.
+    if (process->ignoresChannelWakes()) return;
+    if (process->waitsOnAnyChannel()) {
+        linkInto(process->waitLinks[Process::kMaxWaitChannels], process, kAnyList);
+        return;
+    }
+    for (int i = 0; i < process->waitChannelCountNow(); ++i) {
+        linkInto(process->waitLinks[i], process, bucketOf(process->waitChannelAt(i)));
     }
 }
 
+void schedNoteDeadline(uint64_t deadlineNs) {
+    // From any CPU (a futex wait runs without the big kernel lock): a minimum
+    // no other note or rescan can lose.
+    uint64_t seen = __atomic_load_n(&gNextDeadlineNs, __ATOMIC_RELAXED);
+    while (deadlineNs < seen &&
+           !__atomic_compare_exchange_n(&gNextDeadlineNs, &seen, deadlineNs, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+bool Scheduler::sleeperDeadlinePassed(uint64_t nowNs) {
+    return nowNs >= __atomic_load_n(&gNextDeadlineNs, __ATOMIC_RELAXED);
+}
+
+void schedNoteTerminated() {
+    gReapWanted = true;
+}
+
 void Scheduler::reapTerminated() {
+    // Nothing died, and nothing a CPU was still on, since the last look.
+    if (!gReapWanted) return;
+    gReapWanted = false;
     // Freeing a process closes its files, and a storage operation may give up
     // the big kernel lock while it waits when the running syscall allows that
     // (a read). Here it must not: this runs inside schedule(), where the
@@ -612,10 +741,18 @@ void Scheduler::reapTerminated() {
         // parent stays a zombie until the parent reaps it via sys_wait(). A
         // process some CPU still runs or sits on the kernel stack of is never
         // freed out from under it.
-        const bool reapable =
-            !isBusyOnAnyCpu(process) &&
-            process->getState() == ProcessState::Terminated &&
-            (process->isThread() || process->getParentPID() == 0);
+        const bool dead = process->getState() == ProcessState::Terminated &&
+                          (process->isThread() || process->getParentPID() == 0);
+        bool reapable = false;
+        if (dead) {
+            SchedLock::Guard guard;
+            reapable = !isBusyOnAnyCpu(process);
+            if (reapable) {
+                removeFromReadyQueue(process);
+                purgeFromQueues(process);
+            }
+        }
+        if (dead && !reapable) gReapWanted = true;   // a CPU is still on it
 
         if (reapable) {
             if (previous) {
@@ -624,8 +761,6 @@ void Scheduler::reapTerminated() {
                 allProcessesHead = next;
             }
 
-            removeFromReadyQueue(process);
-            purgeFromQueues(process);
             Process* leader = nullptr;
             if (process->isThread()) {
                 for (Process* p = allProcessesHead; p; p = p->allNext) {
@@ -647,6 +782,19 @@ void Scheduler::reapTerminated() {
 
         process = next;
     }
+}
+
+namespace {
+// Woken without the big kernel lock (a futex wake), a process may be queued
+// while its CPU is still on its way into the scheduler: left until it is off.
+bool runningElsewhere(Process* proc, uint32_t self) {
+    for (uint32_t i = 0; i < SMP::kMaxCPUs; ++i) {
+        if (i == self) continue;
+        PerCPUData* cpu = SMP::cpu(i);
+        if (cpu && cpu->currentProcess == proc) return true;
+    }
+    return false;
+}
 }
 
 Process* Scheduler::getNextProcess() {
@@ -673,6 +821,7 @@ Process* Scheduler::getNextProcess() {
         Process* previous = nullptr;
         for (Process* next = readyQueues[i]; next; previous = next, next = next->next) {
             if (!next->mayRunOn(cpu)) continue;   // left for another CPU
+            if (runningElsewhere(next, cpu)) continue;
             // Round robin within the same priority level: move it to the tail.
             if (next->next) {
                 if (previous) {
@@ -691,7 +840,7 @@ Process* Scheduler::getNextProcess() {
             return next;
         }
     }
-    
+
     // If no user processes are ready, return the idle process
     return idle();
 }
@@ -699,9 +848,12 @@ Process* Scheduler::getNextProcess() {
 void Scheduler::schedule() {
     if (!initialized) return;
 
-    reapTerminated();
-    
-    if (current()) {
+    // A syscall without the big kernel lock (a futex wait) comes here only
+    // alive and unkilled (it checks first); what follows needs the lock.
+    const bool bkl = KernelLock::heldByThisCpu();
+    if (bkl) reapTerminated();
+
+    if (bkl && current()) {
         // Only SIGKILL here. This runs inside a syscall, and a handler frame
         // built into the saved context now is overwritten when the syscall
         // resumes after the switch (restoreSyscallState rebuilds the context
@@ -710,25 +862,36 @@ void Scheduler::schedule() {
         // quiet after two SIGALRMs). Both syscall exits deliver signals.
         current()->terminateIfKilled();
 
-        if (current() != idle()) {
-            if (current()->getState() == ProcessState::Terminated) {
-                // The current process just died here (e.g. a fatal signal
-                // delivered by handlePendingSignals, or a sys_exit that landed
-                // us in schedule()). Notify its parent before we switch away;
-                // the actual free happens later via reapTerminated()/sys_wait().
-                onProcessTerminated(current());
-            } else if (current()->getState() == ProcessState::Running) {
-                // Still runnable: put it back in the ready queue.
-                current()->setState(ProcessState::Ready);
-                addToReadyQueue(current());
-            }
+        if (current() != idle() && current()->getState() == ProcessState::Terminated) {
+            // The current process just died here (e.g. a fatal signal
+            // delivered by handlePendingSignals, or a sys_exit that landed
+            // us in schedule()). Notify its parent before we switch away;
+            // the actual free happens later via reapTerminated()/sys_wait().
+            onProcessTerminated(current());
         }
     }
-    
+
+    SchedLock::lock();
+    if (current() && current() != idle() && current()->getState() == ProcessState::Running) {
+        // Still runnable: put it back in the ready queue.
+        current()->setState(ProcessState::Ready);
+        addToReadyQueue(current());
+    }
+
     Process* nextProcess = getNextProcess();
-    if (!nextProcess) return;
+    if (!nextProcess) {
+        SchedLock::unlock();
+        return;
+    }
 
     Process* oldProcess = current();
+    if (nextProcess == oldProcess) {
+        // Nothing else to run (or it was woken before it got here).
+        if (oldProcess != idle()) removeFromReadyQueue(oldProcess);
+        oldProcess->setState(ProcessState::Running);
+        SchedLock::unlock();
+        return;
+    }
     checkNotElsewhere(nextProcess, __LINE__);
     Stats::account();   // the time so far to the one leaving
     current() = nextProcess;
@@ -747,7 +910,7 @@ void Scheduler::schedule() {
 
     Syscall::get().setKernelStack(nextProcess->getKernelStack());
     traceSwitchInvariant("syscall", oldProcess, nextProcess);
-    
+
     asm volatile("cli");
 
     if (oldProcess) {
@@ -782,8 +945,9 @@ extern "C" void processTrampoline();
 void Scheduler::schedule(InterruptFrame* frame) {
     if (!initialized || !frame) return;
 
-    reapTerminated();
-    
+    const bool bkl = KernelLock::heldByThisCpu();
+    if (bkl) reapTerminated();
+
     Process* oldProcess = current();
     const bool interruptedUser = frame->cs == kUserCodeSelector;
 
@@ -793,11 +957,11 @@ void Scheduler::schedule(InterruptFrame* frame) {
 
     // Killed while running user code (e.g. a sibling thread of an exec): it
     // would otherwise only notice at its next syscall.
-    if (oldProcess && oldProcess != idle() && interruptedUser) {
+    if (bkl && oldProcess && oldProcess != idle() && interruptedUser) {
         oldProcess->terminateIfKilled();
     }
 
-    if (oldProcess && oldProcess->getState() == ProcessState::Terminated) {
+    if (bkl && oldProcess && oldProcess->getState() == ProcessState::Terminated) {
         onProcessTerminated(oldProcess);
     }
 
@@ -821,27 +985,27 @@ void Scheduler::schedule(InterruptFrame* frame) {
         oldProcess->getContext()->r13 = frame->r13;
         oldProcess->getContext()->r14 = frame->r14;
         oldProcess->getContext()->r15 = frame->r15;
-        
+
         oldProcess->setValidUserState(true);
-        
-        if (oldProcess->getState() == ProcessState::Running) {
-            oldProcess->setState(ProcessState::Ready);
-            if (oldProcess != idle()) addToReadyQueue(oldProcess);
-        }
-    } else if (oldProcess) {
-        if (oldProcess->getState() == ProcessState::Running) {
-            oldProcess->setState(ProcessState::Ready);
-            if (oldProcess != idle()) addToReadyQueue(oldProcess);
-        }
     }
-    
+
+    SchedLock::lock();
+    if (oldProcess && oldProcess->getState() == ProcessState::Running) {
+        oldProcess->setState(ProcessState::Ready);
+        if (oldProcess != idle()) addToReadyQueue(oldProcess);
+    }
+
     Process* nextProcess = getNextProcess();
-    if (!nextProcess) return;
+    if (!nextProcess) {
+        SchedLock::unlock();
+        return;
+    }
 
     // Idle and still nothing to run (the common idle tick): keep idling rather
     // than restarting the idle loop.
     if (nextProcess == oldProcess && oldProcess == idle()) {
         oldProcess->setState(ProcessState::Running);
+        SchedLock::unlock();
         return;
     }
 
@@ -860,6 +1024,7 @@ void Scheduler::schedule(InterruptFrame* frame) {
             oldProcess->setState(ProcessState::Running);
             current() = oldProcess;
         }
+        SchedLock::unlock();
         return;
     }
 
@@ -876,13 +1041,14 @@ void Scheduler::schedule(InterruptFrame* frame) {
             oldProcess->setState(ProcessState::Running);
             current() = oldProcess;
         }
+        SchedLock::unlock();
         return;
     }
-    
+
     if (nextProcess != idle()) {
         removeFromReadyQueue(nextProcess);
     }
-    
+
     checkNotElsewhere(nextProcess, __LINE__);
     Stats::account();   // the time so far to the one leaving
     current() = nextProcess;
@@ -894,7 +1060,7 @@ void Scheduler::schedule(InterruptFrame* frame) {
     if (nextProcess->getFPUState()) {
         CPU::restoreExtendedState(nextProcess->getFPUState());
     }
-    
+
     if (nextProcess->hasValidUserState()) {
         frame->rip = nextProcess->getContext()->rip;
         frame->rsp = nextProcess->getContext()->rsp;
@@ -914,9 +1080,9 @@ void Scheduler::schedule(InterruptFrame* frame) {
         frame->r13 = nextProcess->getContext()->r13;
         frame->r14 = nextProcess->getContext()->r14;
         frame->r15 = nextProcess->getContext()->r15;
-        
+
         Syscall::get().setKernelStack(nextProcess->getKernelStack());
-        
+
         uint64_t newCR3 = nextProcess->getContext()->cr3;
         traceSwitchInvariant("irq", oldProcess, nextProcess);
         asm volatile("mov %0, %%cr3" :: "r"(newCR3) : "memory");
@@ -925,18 +1091,19 @@ void Scheduler::schedule(InterruptFrame* frame) {
         }
 
         // This CPU returns to nextProcess from the IRQ frame on oldProcess's
-        // kernel stack, and only after irqHandler drops the BKL. Until then no
-        // other CPU may run (or free) oldProcess on that stack.
+        // kernel stack. Until its next kernel entry no other CPU may run (or
+        // free) oldProcess on that stack.
         if (oldProcess && oldProcess != nextProcess && oldProcess != idle()) {
             deferUntilNextEntry(oldProcess);
         }
+        SchedLock::unlock();
     } else {
         // Special case for newly created processes that haven't run yet
         Syscall::get().setKernelStack(nextProcess->getKernelStack());
         traceSwitchInvariant("irq-kernel", oldProcess, nextProcess);
-        
+
         asm volatile("cli");
-        
+
         if (oldProcess) {
             oldProcess->getContext()->cr3 = processCR3(oldProcess);
             oldProcess->setValidUserState(false);
@@ -963,6 +1130,7 @@ void Scheduler::wakeProcess(Process* process) {
     if (!process || process == idle()) {
         return;
     }
+    SchedLock::Guard guard;
 
     if (process->getState() == ProcessState::Ready) {
         addToReadyQueueFront(process);
@@ -1030,6 +1198,7 @@ void Scheduler::onProcessTerminated(Process* process) {
     for (Process* child = allProcessesHead; child; child = child->allNext) {
         if (child != process && !child->isThread() && child->getParentPID() == deadPid) {
             child->setParentPID(0);
+            gReapWanted = true;
         }
     }
 
@@ -1053,6 +1222,11 @@ void Scheduler::onProcessTerminated(Process* process) {
 
 void Scheduler::wakeExpiredSleepers(uint64_t nowMs) {
     const uint64_t nowNs = time_get_uptime_ns();
+    if (nowNs < __atomic_load_n(&gNextDeadlineNs, __ATOMIC_RELAXED)) return;
+    SchedLock::Guard guard;
+    // Recomputed from what is left; a deadline set meanwhile lowers it again.
+    __atomic_store_n(&gNextDeadlineNs, UINT64_MAX, __ATOMIC_SEQ_CST);
+    uint64_t next = UINT64_MAX;
     Process* process = allProcessesHead;
     while (process) {
         if (process->alarmDeadlineMs != 0 && nowMs >= process->alarmDeadlineMs) {
@@ -1060,13 +1234,20 @@ void Scheduler::wakeExpiredSleepers(uint64_t nowMs) {
             process->alarmRequestMs = process->alarmIntervalMs;
             process->sendSignal(SIGALRM);
         }
+        if (process->alarmDeadlineMs != 0) {
+            const uint64_t at = process->alarmDeadlineMs * 1000000;
+            if (at < next) next = at;
+        }
         if (process->getState() == ProcessState::Blocked && process->sleepDeadlineReached(nowNs)) {
             process->clearSleep();
             process->setState(ProcessState::Ready);
             addToReadyQueueFront(process);
+        } else if (process->isSleeping() && process->getSleepDeadlineNs() < next) {
+            next = process->getSleepDeadlineNs();
         }
         process = process->allNext;
     }
+    schedNoteDeadline(next);
 }
 
 void Scheduler::wakeAllBlockedProcesses() {
@@ -1093,28 +1274,47 @@ void Scheduler::wakeChannel(const void* a, const void* b) {
         gChannelGenerations[generationSlot(a)]++;
         if (b) gChannelGenerations[generationSlot(b)]++;
     }
-    const uint64_t nowMs = time_get_uptime_ms();
-    Process* process = allProcessesHead;
-    while (process) {
-        if (process->getState() == ProcessState::Blocked && (!a || process->waitsOn(a, b))) {
+    // Only the lists that can hold a waiter for it: the channels' buckets and
+    // the any-event list (every blocked process for a wake of all).
+    SchedLock::Guard guard;
+    const uint64_t nowNs = time_get_uptime_ns();
+    auto wakeList = [&](int16_t list) {
+        WaitLink* link = gWaitLists[list];
+        while (link) {
+            Process* process = link->owner;
+            // Its other links on this list go with it when it wakes.
+            WaitLink* next = link->next;
+            while (next && next->owner == process) next = next->next;
             // A plain sleep, or a futex wait (which may have no deadline), is
             // not for I/O to end.
-            if ((process->isSleeping() || process->futex.queued) && !process->wakesOnEvents() &&
-                !process->sleepDeadlineReached(nowMs)) {
-                process = process->allNext;
-                continue;
+            if (process->getState() == ProcessState::Blocked && (!a || process->waitsOn(a, b)) &&
+                !(process->ignoresChannelWakes() && !process->sleepDeadlineReached(nowNs))) {
+                process->clearSleep();
+                process->setState(ProcessState::Ready);
+                addToReadyQueue(process);
             }
-
-            process->clearSleep();
-            process->setState(ProcessState::Ready);
-            addToReadyQueue(process);
+            link = next;
         }
-        process = process->allNext;
+    };
+    if (!a) {
+        wakeList(kBlockedList);
+        return;
     }
+    wakeList(bucketOf(a));
+    if (b && bucketOf(b) != bucketOf(a)) wakeList(bucketOf(b));
+    wakeList(kAnyList);
+}
+
+namespace {
+uint64_t gLastLostWakeupCheckMs = 0;
+}
+
+bool Scheduler::lostWakeupCheckDue(uint64_t nowMs) {
+    return nowMs - gLastLostWakeupCheckMs >= 2000;
 }
 
 void Scheduler::checkLostWakeups(uint64_t nowMs) {
-    static uint64_t lastCheckMs = 0;
+    uint64_t& lastCheckMs = gLastLostWakeupCheckMs;
     static uint32_t found = 0;
     if (nowMs - lastCheckMs < 2000) return;
     lastCheckMs = nowMs;
@@ -1165,8 +1365,7 @@ void Scheduler::checkLostWakeups(uint64_t nowMs) {
             con.drawText(" so far)\n");
         }
         p->clearSleep();
-        p->setState(ProcessState::Ready);
-        addToReadyQueue(p);
+        wakeProcess(p);
     }
 }
 
@@ -1257,7 +1456,7 @@ uint32_t Scheduler::allocatePID() {
 
 Process* Scheduler::getProcessByPID(uint32_t pid) {
     if (idle() && idle()->getPID() == pid) return idle();
-    
+
     Process* current = allProcessesHead;
     while (current) {
         if (current->getPID() == pid) {

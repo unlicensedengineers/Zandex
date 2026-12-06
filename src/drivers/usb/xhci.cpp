@@ -6196,6 +6196,26 @@ void XHCIController::poll() {
     g_inputActivity = false;
 }
 
+bool XHCIController::needsPoll() const {
+    const uint8_t leds = Keyboard::get().lockLeds();
+    for (uint8_t i = 0; i < initializedControllers; ++i) {
+        const XHCIControllerState& state = g_controllers[i];
+        if (!state.mmioBase || !state.eventRing) continue;
+        if (usbnet_events_waiting(state)) return true;
+        for (uint16_t slot = 0; slot < XHCI_MAX_SLOTS; ++slot) {
+            const XHCISlotState& s = state.slots[slot];
+            if (s.keyboardReady && s.keyboardLedFailures < 3 &&
+                !(s.keyboardLedsKnown && s.keyboardLeds == leds)) {
+                return true;
+            }
+        }
+    }
+    for (const UsbAudioDevice& d : g_usbAudio) {
+        if (d.present && d.running && d.epConfigured) return true;
+    }
+    return false;
+}
+
 bool XHCIController::claimPendingInterrupt() {
     for (uint8_t i = 0; i < initializedControllers; ++i) {
         if (controller_has_pending_interrupt(g_controllers[i])) {

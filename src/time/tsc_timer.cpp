@@ -1,4 +1,5 @@
 #include <time/tsc_timer.hpp>
+#include <cpu/klock.hpp>
 
 #include <common/ports.hpp>
 #include <cpu/apic/irqs.hpp>
@@ -390,6 +391,19 @@ void gpu_timer_tick() {
 
 } // namespace
 
+bool timer_tick_needs_lock() {
+    const uint64_t nowMs = uptime_ms;
+    if (USBInput::get().needsPoll() || Keyboard::get().needsService(nowMs) ||
+        Scheduler::sleeperDeadlinePassed(time_get_uptime_ns()) || netTimerTickDue() ||
+        Scheduler::lostWakeupCheckDue(nowMs) || intel_gen9::IntelGen9Driver::get().isInitialized()) {
+        return true;
+    }
+    // Nothing to do, which counts as having done it (the APs stand in only
+    // for a tick that stopped).
+    s_dutiesMs = nowMs;
+    return false;
+}
+
 bool timer_duties_overdue() {
     const uint64_t last = s_dutiesMs;
     const uint64_t now = time_get_uptime_ms();
@@ -477,18 +491,26 @@ void Timer::initialize() {
 }
 
 void Timer::Run(InterruptFrame* frame) {
-    timer_interrupt_handler();
-
+    // Without the big kernel lock the tick had no duty (timer_tick_needs_lock)
+    // and only switches processes.
+    const bool locked = KernelLock::heldByThisCpu();
+    if (locked) {
+        timer_interrupt_handler();
+    } else {
+        LAPIC::get().sendEOI();
+    }
 
     Process* current = Scheduler::get().getCurrentProcess();
     const bool interruptedUser = frame && frame->cs == kUserCodeSelector;
     const bool runningIdle = current && current->getPriority() == ProcessPriority::Idle;
 
     if (frame && (interruptedUser || runningIdle)) {
-        // Before scheduling, so a process woken by a packet can run now.
-        netTimerTick();
-        gpu_timer_tick();
-        Scheduler::get().checkLostWakeups(time_get_uptime_ms());
+        if (locked) {
+            // Before scheduling, so a process woken by a packet can run now.
+            netTimerTick();
+            gpu_timer_tick();
+            Scheduler::get().checkLostWakeups(time_get_uptime_ms());
+        }
         Scheduler::get().schedule(frame);
     }
 }

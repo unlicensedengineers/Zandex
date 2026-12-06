@@ -108,6 +108,21 @@ static FPUState* deliverOnReturnToUser(InterruptFrame* frame, FPUState* fpuSave)
     if (frame->cs != kUserCodeSelector) {
         return fpuSave;
     }
+    if (!KernelLock::heldByThisCpu()) {
+        // A tick or IPI served without the lock (Scheduler::mayScheduleUnlocked):
+        // the lock only when the process it returns to has a signal to act on.
+        Process* current = Scheduler::get().getCurrentProcess();
+        if (!current || current->getPriority() == ProcessPriority::Idle) {
+            return fpuSave;
+        }
+        if (!current->killPending() && !current->signalMayBeDeliverable()) {
+            return current->userFpuState ? current->userFpuState : fpuSave;
+        }
+        KernelLock::enter(KernelLock::kSiteOther);
+        FPUState* result = deliverOnReturnToUser(frame, fpuSave);
+        KernelLock::leave();
+        return result;
+    }
     for (int guard = 0; guard < 4; ++guard) {
         Process* current = Scheduler::get().getCurrentProcess();
         if (!current || current->getPriority() == ProcessPriority::Idle) {
@@ -477,13 +492,21 @@ static void serialExceptionDump(InterruptFrame* frame, uint64_t runtimeBase) {
 // (ext4's memcpy took xmm0-3; the suite's "page faults keep the program's SSE
 // registers"), or a kernel memcpy whose store faulted. IRQ gates run with IF=0
 // so nesting is normally absent; the depth index keeps this correct even if a
-// handler re-enables interrupts or faults. The scratch pool is shared by all
-// CPUs: IRQ and exception handlers run only under the big kernel lock.
+// handler re-enables interrupts or faults. One pool per CPU: the idle loop's
+// interrupts are served without the big kernel lock.
 namespace {
-constexpr int kMaxKernelIrqFpuDepth = 4;
-alignas(64) FPUState kernelIrqFpuScratch[kMaxKernelIrqFpuDepth];
-int kernelIrqFpuDepth = 0;
+constexpr int kMaxKernelIrqFpuDepth = 2;
+alignas(64) FPUState kernelIrqFpuScratchPool[SMP::kMaxCPUs][kMaxKernelIrqFpuDepth];
+int kernelIrqFpuDepthOf[SMP::kMaxCPUs];
+#define kernelIrqFpuDepth (kernelIrqFpuDepthOf[currentCpuIndex()])
+#define kernelIrqFpuScratch (kernelIrqFpuScratchPool[currentCpuIndex()])
 }  // namespace
+
+// The idle loop starts afresh on an empty stack: no interrupt frame of this
+// CPU is left to return to (one it was switched away from is abandoned).
+void isrResetKernelFpuDepth() {
+    kernelIrqFpuDepth = 0;
+}
 
 extern "C" void exceptionHandler(InterruptFrame* frame) {
     // The watchdog's NMI (cpu/watchdog.hpp): record where this CPU was and go
@@ -546,7 +569,7 @@ extern "C" void exceptionHandler(InterruptFrame* frame) {
     if (fpuSave) {
         CPU::restoreExtendedState(fpuSave);
     }
-    if (!fromUser) {
+    if (!fromUser && kernelIrqFpuDepth > 0) {
         --kernelIrqFpuDepth;
     }
     KernelLock::leave();
@@ -587,11 +610,26 @@ extern "C" void irqHandler(InterruptFrame* frame) {
     // Scheduler ticks are frequent and usually change nothing; taking the lock
     // for each would stall every CPU behind whichever one holds it.
     // Not when the boot CPU's tick duties are overdue: this tick runs them.
-    if ((frame->interrupt == VECTOR_AP_TIMER || frame->interrupt == VECTOR_RESCHEDULE) &&
-        !(frame->interrupt == VECTOR_AP_TIMER && timer_duties_overdue()) &&
-        Scheduler::get().tickIsNoop(frame)) {
-        LAPIC::get().sendEOI();
-        return;
+    if (frame->interrupt == VECTOR_TIMER) timer_account_tick();
+    if (frame->interrupt == VECTOR_AP_TIMER || frame->interrupt == VECTOR_RESCHEDULE ||
+        frame->interrupt == VECTOR_TIMER) {
+        const bool duties = frame->interrupt == VECTOR_TIMER ? timer_tick_needs_lock()
+                          : frame->interrupt == VECTOR_AP_TIMER && timer_duties_overdue();
+        if (!duties) {
+            if (Scheduler::get().tickIsNoop(frame)) {
+                LAPIC::get().sendEOI();
+                return;
+            }
+            // A switch only: the scheduler's own lock covers it.
+            if (Scheduler::get().mayScheduleUnlocked(frame)) {
+                Scheduler::get().onKernelEntry();
+                handleIrq(frame);
+                // What was queued here (the process switched away from, one
+                // released from parking) may wake an idle CPU.
+                Scheduler::get().flushKicks();
+                return;
+            }
+        }
     }
     if (frame->interrupt == VECTOR_TIMER) {
         // The boot CPU's tick keeps time without the lock. The rest (input,
@@ -599,7 +637,6 @@ extern "C" void irqHandler(InterruptFrame* frame) {
         // for at most kMaxSkippedTicks ticks in a row.
         constexpr uint32_t kMaxSkippedTicks = 4;
         static uint32_t skippedTicks = 0;   // only the boot CPU takes this IRQ
-        timer_account_tick();
         if (!KernelLock::tryEnter(site)) {
             if (++skippedTicks < kMaxSkippedTicks) {
                 LAPIC::get().sendEOI();
@@ -649,7 +686,7 @@ static void handleIrq(InterruptFrame* frame) {
     if (fpuSave) {
         CPU::restoreExtendedState(fpuSave);
     }
-    if (!interruptedUser) {
+    if (!interruptedUser && kernelIrqFpuDepth > 0) {
         --kernelIrqFpuDepth;
     }
 }

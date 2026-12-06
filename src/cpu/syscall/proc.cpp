@@ -688,6 +688,7 @@ uint64_t Syscall::sys_setitimer(uint64_t which, uint64_t newValue, uint64_t oldV
     if (newValue != 0) {
         const uint64_t ms = timevalToMs(next.value);
         current->alarmDeadlineMs = ms ? time_deadline_after_ms(ms) : 0;
+        if (current->alarmDeadlineMs) schedNoteDeadline(current->alarmDeadlineMs * 1000000);
         current->alarmRequestMs = ms;
         current->alarmIntervalMs = ms ? timevalToMs(next.interval) : 0;
     }
@@ -1178,14 +1179,28 @@ uint64_t Syscall::sys_set_thread_pointer(uint64_t pointer) {
     return 0;
 }
 
+bool syscallRunsWithoutBkl(uint64_t syscallNum);
+
 // First C code on syscall entry (interrupts are off via SFMASK): take the big
-// kernel lock for the whole syscall. restoreSyscallState() drops it.
+// kernel lock for the whole syscall, which restoreSyscallState() drops; not for
+// the few that run without it (syscall.cpp: syscallRunsWithoutBkl).
 extern "C" void saveSyscallState(uint64_t* stack) {
-    KernelLock::enter(stack[14] < KernelLock::kSiteIrq ? static_cast<uint32_t>(stack[14])
-                                                      : KernelLock::kSiteOther);
+    Process* running = getPerCPU()->currentProcess;
+    PerCPUData* cpu = getPerCPU();
+    const bool parkedDead = cpu->deferredProcess &&
+                            cpu->deferredProcess->getState() == ProcessState::Terminated;
+    if (running && !parkedDead && syscallRunsWithoutBkl(stack[14])) {
+        running->syscallUnlocked = true;
+        // What KernelLock::enter would have done at the outermost entry.
+        Scheduler::get().onKernelEntry();
+    } else {
+        KernelLock::enter(stack[14] < KernelLock::kSiteIrq ? static_cast<uint32_t>(stack[14])
+                                                          : KernelLock::kSiteOther);
+        if (running) running->syscallUnlocked = false;
+    }
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return;
-    
+
     current->getContext()->r15 = stack[0];
     current->getContext()->r14 = stack[1];
     current->getContext()->r13 = stack[2];
@@ -1201,11 +1216,11 @@ extern "C" void saveSyscallState(uint64_t* stack) {
     current->getContext()->rcx = stack[12];
     current->getContext()->rbx = stack[13];
     current->getContext()->rax = stack[14];
-    
+
     current->getContext()->rip = stack[12];
     current->getContext()->rflags = stack[4];
     current->getContext()->rsp = getPerCPU()->userRSP;
-    
+
     current->setValidUserState(true);
 }
 
@@ -1217,6 +1232,14 @@ static uint64_t restoreSyscallStateLocked(uint64_t* stack, uint64_t result);
 // (syscallEntry), with rip and rflags in PerCPUData.
 extern "C" uint64_t restoreSyscallState(uint64_t* stack, uint64_t result) {
     const uint64_t full = restoreSyscallStateLocked(stack, result);
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (current && current->syscallUnlocked) {
+        // Entered without the lock and never took it for good (syscallHandler).
+        current->syscallUnlocked = false;
+        if (KernelLock::heldByThisCpu()) KernelLock::releaseAll();
+        Scheduler::get().flushKicks();
+        return full;
+    }
     KernelLock::leave();
     return full;
 }
@@ -1248,12 +1271,16 @@ static uint64_t restoreSyscallStateLocked(uint64_t* stack, uint64_t result) {
         context->rflags = stack[4];
         context->rsp = getPerCPU()->userRSP;
         current->setValidUserState(true);
-        current->handlePendingSignals();
-        if (current->getState() == ProcessState::Terminated) {
-            // Same hazard as syscallHandler(): a fatal signal terminated us on
-            // the way back to user mode. Do not restore/return; reschedule so
-            // the parent is notified and we never run again. (Never returns.)
-            Scheduler::get().scheduleFromSyscall();
+        // Without the big kernel lock nothing was deliverable (syscallHandler
+        // takes it when something is).
+        if (KernelLock::heldByThisCpu()) {
+            current->handlePendingSignals();
+            if (current->getState() == ProcessState::Terminated) {
+                // Same hazard as syscallHandler(): a fatal signal terminated us on
+                // the way back to user mode. Do not restore/return; reschedule so
+                // the parent is notified and we never run again. (Never returns.)
+                Scheduler::get().scheduleFromSyscall();
+            }
         }
     }
 

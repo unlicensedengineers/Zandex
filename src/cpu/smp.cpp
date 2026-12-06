@@ -1,4 +1,5 @@
 #include <cpu/smp.hpp>
+#include <cpu/klock.hpp>
 #include <cpu/apic/apic.hpp>
 #include <cpu/apic/irqs.hpp>
 #include <cpu/apic/irq_balance.hpp>
@@ -90,8 +91,9 @@ public:
         const bool interruptedUser = frame && frame->cs == 0x23;
         const bool runningIdle = current && current->getPriority() == ProcessPriority::Idle;
         if (frame && (interruptedUser || runningIdle)) {
-            // The boot CPU's tick duties, if it is stuck (tsc_timer.hpp).
-            timer_run_overdue_duties();
+            // The boot CPU's tick duties, if it is stuck (tsc_timer.hpp); only
+            // under the big kernel lock (irqHandler takes it for them).
+            if (KernelLock::heldByThisCpu()) timer_run_overdue_duties();
             Scheduler::get().schedule(frame);
         }
     }

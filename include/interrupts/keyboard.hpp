@@ -139,6 +139,13 @@ public:
         return getKey();
     }
 
+    // Whether servicePendingInput() would do anything now (read without the
+    // lock: the boot CPU's tick skips the big kernel lock when not).
+    bool needsService(uint64_t now) const {
+        return now - lastPortPollMs >= kPortPollMs || now < lastPortPollMs ||
+               (repeatKey != KeyNone && now >= nextRepeatMs) || ps2LedState != LedState::Idle;
+    }
+
     void servicePendingInput() {
         if (!polling_lock.tryLock()) {
             return;

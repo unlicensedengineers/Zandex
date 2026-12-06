@@ -42,6 +42,8 @@ public:
 
     bool initialize();
     void poll();
+    // Whether poll() could do anything (there are I2C HID devices).
+    bool needsPoll() const { return initialized && deviceCount != 0 && controllerCount != 0; }
 
     uint8_t getControllerCount() const { return controllerCount; }
     uint8_t getHidHintCount() const { return hidHintCount; }

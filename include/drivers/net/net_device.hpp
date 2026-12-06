@@ -90,6 +90,8 @@ public:
 // kernel code, since the stack is not reentrant.
 void netEnableTimerPump();
 void netTimerTick();
+// Whether netTimerTick() has work now (a polled NIC, or the timers due).
+bool netTimerTickDue();
 
 struct InterruptFrame;
 // Called by a NIC's receive interrupt handler (with the big kernel lock held,

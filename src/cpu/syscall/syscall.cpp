@@ -1,4 +1,5 @@
 #include <cpu/stats.hpp>
+#include <cpu/klock.hpp>
 #include <cpu/clipboard.hpp>
 #include <cpu/profiler.hpp>
 #include <cpu/syscall/syscall.hpp>
@@ -713,9 +714,24 @@ bool storageMayRunUnlocked(uint64_t syscallNum) {
 }
 } // namespace
 
+// Syscalls that run without the big kernel lock (saveSyscallState). Each
+// touches only what has a lock of its own; one that finds it needs the big
+// lock takes it for that stretch (KernelLock::enter/leave), never while
+// holding another lock.
+bool syscallRunsWithoutBkl(uint64_t syscallNum) {
+    switch (static_cast<SyscallNumber>(syscallNum)) {
+        using enum SyscallNumber;
+        case FutexWait:
+        case FutexWake:
+            return true;
+        default:
+            return false;
+    }
+}
+
 extern "C" uint64_t syscallHandler(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
     Process* current = Scheduler::get().getCurrentProcess();
-    
+
     if (current && current->userFpuState) {
         CPU::saveExtendedState(current->userFpuState);
     }
@@ -734,10 +750,18 @@ extern "C" uint64_t syscallHandler(uint64_t syscall_num, uint64_t arg1, uint64_t
     }
     Debug::endSyscallTrace(current);
 
+    if (current && current->syscallUnlocked &&
+        (current->killPending() || current->signalMayBeDeliverable() ||
+         current->getState() == ProcessState::Terminated)) {
+        // Something to act on before going back: with the lock, as any syscall.
+        KernelLock::enter(KernelLock::kSiteOther);
+        current->syscallUnlocked = false;
+    }
+
     if (current) {
         current->lastSyscall = syscall_num;
         current->getContext()->rax = result;
-        if (current->hasValidUserState()) {
+        if (current->hasValidUserState() && !current->syscallUnlocked) {
             current->handlePendingSignals();
             if (current->getState() == ProcessState::Terminated) {
                 // A fatal signal (e.g. SIGKILL) terminated us while returning

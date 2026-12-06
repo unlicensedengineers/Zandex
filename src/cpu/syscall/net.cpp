@@ -1898,6 +1898,12 @@ uint64_t Syscall::sys_net_process_packets() {
     return netPumpOnce();
 }
 
+bool netTimerTickDue() {
+    NetDevice* netDev = gNetTickDevice;
+    if (!netDev) return false;
+    return !netDev->interruptDriven() || time_get_uptime_ms() - gNetLastTimersMs >= kNetTimerPeriodMs;
+}
+
 void netTimerTick() {
     // Set by netEnableTimerPump once a NIC is up: probing for one from the
     // tick would stall it.

@@ -228,6 +228,11 @@ void USBInput::poll() {
     polling_lock.unlock();
 }
 
+bool USBInput::needsPoll() const {
+    if (xhciActive) return XHCIController::get().needsPoll();
+    return keyboardReady;
+}
+
 bool USBInput::hasKeyboard() const {
     return xhciActive ? XHCIController::get().hasBootKeyboard() : keyboardReady;
 }

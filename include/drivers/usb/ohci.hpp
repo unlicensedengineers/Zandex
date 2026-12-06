@@ -9,6 +9,8 @@ public:
 
     void initialize();
     void poll();
+    // See XHCIController::needsPoll (OHCI polls every tick).
+    bool needsPoll() const;
     bool isInitialized() const { return initialized; }
     bool hasController() const { return controllerReady; }
     bool isXhciActive() const { return xhciActive; }

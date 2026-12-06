@@ -3,6 +3,7 @@
 #include <cpu/percpu.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/tlb.hpp>
+#include <cpu/process/sched_lock.hpp>
 
 // Define to collect per-entry-site lock statistics, printed to serial every
 // kProfileDumpEvery acquisitions by the boot CPU.
@@ -280,6 +281,10 @@ void resume(uint32_t savedDepth) {
 
 } // namespace KernelLock
 
+// The user-entry trampolines: a new context entered by a switch, which lets
+// go of the scheduler's lock it was handed, then of the big kernel lock if
+// this CPU holds it (exec's own jump does).
 extern "C" void kernelLockExitToUser() {
+    SchedLock::unlockAll();
     KernelLock::releaseAll();
 }

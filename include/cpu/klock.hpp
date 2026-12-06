@@ -15,9 +15,10 @@
 //        boot CPU's idle polling, and the boot path before its first yield.
 // Dropped: on the way back to user mode (syscall exit, IRQ exit, the user-entry
 //        trampolines) and when a CPU goes idle (idleLoop).
-// Across a context switch the lock stays held by the switching CPU and passes
-// to the context that resumes; Scheduler::schedule() saves its nesting depth
-// before switchContext() and restores it when it is resumed.
+// A context switch lets it go (Scheduler::switchTo): the switching context
+// saves its nesting depth and takes the lock again once it is resumed, so a
+// thread that blocks holds nothing while it waits. The switch itself is
+// covered by the scheduler's lock (cpu/process/sched_lock.hpp).
 namespace KernelLock {
 
 // Entry-site tags for the optional contention profile (KLOCK_PROFILE in

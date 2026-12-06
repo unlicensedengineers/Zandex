@@ -1288,7 +1288,6 @@ bool IPCManager::completeRequest(uint64_t requestID, const void* data, uint64_t 
 
             Process* owner = Scheduler::get().getProcessByPID(requests[i].ownerPID);
             if (owner && owner->getState() == ProcessState::Blocked) {
-                owner->setState(ProcessState::Ready);
                 Scheduler::get().wakeProcess(owner);
             }
             return true;
@@ -1334,7 +1333,6 @@ bool IPCManager::waitForRequest(Process* owner, uint64_t requestID, void* data, 
 void IPCManager::wakeQueueWaiters() {
     Process* current = Scheduler::get().getCurrentProcess();
     if (current && current->getState() == ProcessState::Blocked) {
-        current->setState(ProcessState::Ready);
         Scheduler::get().wakeProcess(current);
     }
     Scheduler::get().wakeAllBlockedProcesses();

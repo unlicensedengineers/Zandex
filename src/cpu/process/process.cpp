@@ -77,6 +77,13 @@ uint64_t kernelStackTop(void* block) {
     return VMM::PhysToVirt(reinterpret_cast<uint64_t>(block)) + kKernelStackSize;
 }
 
+}  // namespace
+
+bool Process::kernelStackHolds(uint64_t sp) const {
+    return kernelStack && sp <= kernelStack && sp > kernelStack - kKernelStackSize;
+}
+
+namespace {
 void* kernelStackBlock(uint64_t top) {
     const uint64_t base = top - kKernelStackSize;
     const uint64_t dm = VMM::DirectMapBase();
@@ -478,6 +485,7 @@ int Process::openHandleCount() const {
 }
 
 Process::~Process() {
+    if (state == ProcessState::Blocked) schedBlockedChanged(this, false);
     dropFdStash();
     futexForget(this);
     IPCManager::get().cleanupProcess(this);
@@ -1742,7 +1750,7 @@ bool Process::terminateIfKilled() {
     if (state == ProcessState::Terminated || !killPending()) return false;
     signalHandler.pending &= ~(1ULL << SIGKILL);
     closeFilesOnExit();
-    state = ProcessState::Terminated;
+    setState(ProcessState::Terminated);
     if (!exitRequested) {
         exitCode = 128 + SIGKILL;
         termSignal = SIGKILL;

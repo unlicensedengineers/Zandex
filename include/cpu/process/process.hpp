@@ -155,6 +155,22 @@ struct FutexWaiter {
 };
 void futexForget(Process *process);
 
+// The scheduler's indexes of waiting processes (scheduler.cpp), kept so a
+// wake-up or a tick looks only at the processes it may concern instead of
+// every one: a change into or out of Blocked, a sleep or alarm deadline set,
+// a process terminated.
+void schedBlockedChanged(Process *process, bool blocked);
+void schedNoteDeadline(uint64_t deadlineNs);
+void schedNoteTerminated();
+
+// A blocked process's place on one of those lists.
+struct WaitLink {
+  Process *owner = nullptr;
+  WaitLink *prev = nullptr;
+  WaitLink *next = nullptr;
+  int16_t list = -1;   // which list it is on, -1 none
+};
+
 class Process {
 public:
   Process(uint32_t pid);
@@ -173,7 +189,10 @@ public:
     // Blocking ends a burst (see burstCycles): what it ran stays a quarter,
     // so a thread that blocks often keeps a short one.
     if (s == ProcessState::Blocked && state != ProcessState::Blocked) burstCycles >>= 2;
+    if (s == ProcessState::Terminated && state != ProcessState::Terminated) schedNoteTerminated();
+    const bool wasBlocked = state == ProcessState::Blocked;
     state = s;
+    if (wasBlocked != (s == ProcessState::Blocked)) schedBlockedChanged(this, !wasBlocked);
   }
 
   ProcessContext *getContext() { return &context; }
@@ -181,6 +200,8 @@ public:
   PageTable *getPageTable() const;
 
   uint64_t getKernelStack() const { return kernelStack; }
+  // Whether sp lies in this process's kernel stack.
+  bool kernelStackHolds(uint64_t sp) const;
   uint64_t getUserStack() const { return userStack; }
   uint64_t getUserStackBase() const { return userStackBase; }
   uint64_t getUserStackSize() const { return userStackSize; }
@@ -247,6 +268,7 @@ public:
     sleepDeadlineNs = deadlineMs > UINT64_MAX / 1000000 ? UINT64_MAX : deadlineMs * 1000000;
     sleeping = true;
     sleepWakesOnEvents = wakesOnEvents;
+    schedNoteDeadline(sleepDeadlineNs);
   }
   // The same to the nanosecond (nanosleep, futex timeouts): the boot CPU's
   // tick looks every millisecond, so a sleeper is late by half a tick on
@@ -256,7 +278,9 @@ public:
     sleepDeadlineMs = deadlineNs / 1000000 + (deadlineNs % 1000000 ? 1 : 0);
     sleeping = true;
     sleepWakesOnEvents = false;
+    schedNoteDeadline(sleepDeadlineNs);
   }
+  uint64_t getSleepDeadlineNs() const { return sleepDeadlineNs; }
   void clearSleep() {
     sleepDeadlineMs = 0;
     sleepDeadlineNs = 0;
@@ -283,6 +307,18 @@ public:
     waitChannels[waitChannelCount++] = channel;
   }
   void endWaitChannels() { waitAnyChannel = true; waitChannelCount = 0; }
+  bool waitsOnAnyChannel() const { return waitAnyChannel; }
+  int waitChannelCountNow() const { return waitChannelCount; }
+  const void* waitChannelAt(int i) const { return waitChannels[i]; }
+  // Its wait ends only at its deadline or by a direct wake (a sleep, a futex
+  // wait): channel wake-ups pass it by.
+  bool ignoresChannelWakes() const {
+    return (sleeping || futex.queued) && !sleepWakesOnEvents;
+  }
+  // The scheduler's links while it is blocked: one per channel, the any-event
+  // list, and the list of every blocked process.
+  WaitLink waitLinks[kMaxWaitChannels + 1];
+  WaitLink blockedLink;
   bool waitsOn(const void* a, const void* b) const {
     if (waitAnyChannel) return true;
     for (int i = 0; i < waitChannelCount; ++i) {
@@ -317,6 +353,9 @@ public:
   // (which loses rcx and r11).
   bool fullUserRestore = false;
   uint64_t lastSyscall = ~0ULL;   // for SA_RESTART
+  // The syscall in progress entered without the big kernel lock
+  // (syscall.cpp: runsWithoutBkl); restoreSyscallState leaves it alone.
+  bool syscallUnlocked = false;
 
   // ITIMER_REAL (setitimer/alarm): SIGALRM at alarmDeadlineMs (0 = off),
   // then every alarmIntervalMs if nonzero. Checked by the boot CPU's tick.

@@ -24,7 +24,7 @@ public:
     Process* getNextProcess();
     Process* getProcessByPID(uint32_t pid);
     Process* findChild(uint32_t parentPID, int64_t pid, bool terminatedOnly, bool* hasMatchingChild = nullptr);
-    
+
     void schedule();
     void schedule(struct InterruptFrame* frame);
     void scheduleFromSyscall();
@@ -62,6 +62,10 @@ public:
     // more although one of its descriptors is ready missed its wake-up. It is
     // logged ("[hang] ... lost wake-up") and woken.
     void checkLostWakeups(uint64_t nowMs);
+    // Lock-free checks for the boot CPU's tick (timer_tick_needs_lock): a
+    // sleep or alarm deadline has passed; checkLostWakeups is due.
+    static bool sleeperDeadlinePassed(uint64_t nowNs);
+    static bool lostWakeupCheckDue(uint64_t nowMs);
     // exit() or a fatal fault in any thread ends the whole process: the main
     // thread (if `caller` is not it) dies with `code` as the process's exit
     // status, every other thread by SIGKILL. Does not wait.
@@ -85,7 +89,12 @@ public:
     // is, so the tick can skip the lock. A racy read; a stale answer only
     // delays the switch to the next tick (queuing work also kicks idle CPUs).
     bool tickIsNoop(InterruptFrame* frame);
-    
+    // Whether schedule(frame) may run without the big kernel lock on this CPU
+    // (an AP's tick, a reschedule IPI): the interrupted context is the idle
+    // loop, or user code with no kill or signal to act on. The scheduler's
+    // lock (sched_lock.hpp) covers the switch itself.
+    bool mayScheduleUnlocked(InterruptFrame* frame);
+
 private:
     Process* readyQueues[4]; // High, Normal, Low, Idle
     Process* allProcessesHead;

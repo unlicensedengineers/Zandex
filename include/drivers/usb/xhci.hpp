@@ -9,6 +9,10 @@ public:
 
     bool initialize();
     void poll();
+    // Whether poll() has anything to do, from memory alone (no register
+    // reads, no lock): an event in a ring, a keyboard's lights to set, a USB
+    // audio stream to watch. Racy reads: a miss is caught at the next tick.
+    bool needsPoll() const;
     bool claimPendingInterrupt();
     void handleInterrupt();
 
