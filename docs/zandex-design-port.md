@@ -48,7 +48,7 @@ Status: done (matches the frame), partial (what is missing is listed), todo.
 | 06 Notifications & calendar | done | apps post with ui::notify (or /bin/notify); the calendar's events come with the Calendar app |
 | 07 Window switcher | done | Alt+Tab (the kernel keeps it from windows); virtual desktops, Super+Left/Right |
 | 08 Snap layouts | done | opens at once on the maximize button (no delay in the design) |
-| 09 Context menus | todo | |
+| 09 Context menus | todo | needs desktop icons (System, ~/Desktop items, Trash: a 48 px white tile with the icon, the name under it, selection on the soft accent with an accent ring), a Trash folder (~/.local/share/Trash), the file menu (Open, Open with > apps, Cut, Copy, Rename, Share, Add to Starred, Properties, Move to Trash) and the desktop menu (New folder, New document >, Paste, Sort icons by >, Refresh, Change wallpaper, Display settings, Open terminal here) |
 | 10 Power dialog | done | the unsaved-work list needs apps to report unsaved work; the update note needs updates; Sleep needs suspend |
 | 11 Volume overlay & low battery | todo | new |
 
