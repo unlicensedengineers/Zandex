@@ -1,0 +1,11 @@
+expect > 
+send x = 42 * 42\r
+expect > 
+send print(x)\r
+expect 1764
+expect > 
+# Up recalls print(x)
+send \e[A\r
+expect 1764
+expect > 
+send os.exit(0)\r

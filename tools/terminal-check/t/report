@@ -1,0 +1,6 @@
+#!/bin/bash
+# What the terminal answers: where the cursor is, what it is, how big.
+printf '\033[2J\033[5;7H\033[6n'; IFS= read -rs -d R pos
+printf '\033[c'; IFS= read -rs -d c attrs
+printf '\033[H'
+echo "TCHECK report cursor=${pos#*[} attrs=${attrs#*[} size=$(/t/tty-helper size) term=$TERM colorterm=$COLORTERM" > /dev/console

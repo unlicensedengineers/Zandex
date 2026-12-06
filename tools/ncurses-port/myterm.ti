@@ -1,0 +1,4 @@
+# A made-up terminal for tic to compile (tools/run-ncurses-check.sh).
+myterm|a test terminal,
+	am, cols#132, lines#43,
+	cup=\E[%i%p1%d;%p2%dH, clear=\E[H\E[J,

@@ -40,6 +40,10 @@ void flushRange(const void* start, uint64_t bytes) {
 } // namespace
 
 void IntelGen9Driver::programPrivatePat() {
+    if (isGen12()) {
+        gen12ProgramPat();
+        return;
+    }
     const uint64_t before = (static_cast<uint64_t>(readReg(GEN8_PRIVATE_PAT_HI)) << 32) | readReg(GEN8_PRIVATE_PAT_LO);
     writeReg(GEN8_PRIVATE_PAT_LO, static_cast<uint32_t>(kGen9PrivatePat));
     writeReg(GEN8_PRIVATE_PAT_HI, static_cast<uint32_t>(kGen9PrivatePat >> 32));

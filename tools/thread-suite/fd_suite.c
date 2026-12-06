@@ -1,7 +1,8 @@
 // fd-suite: many open files through libc (mlibc in InstantOS). RLIMIT_NOFILE
 // (1024 at first, EMFILE at it, raised to 10000 and kept by fork and exec),
 // fds well past the old 256 that read, write, dup2, fcntl(F_DUPFD), poll and
-// select, the lowest free fd taken again, threads opening at the same time.
+// select, the lowest free fd taken again, threads opening at the same time,
+// and a FIFO opened O_RDWR.
 // Run by tools/run-thread-suite.sh; exits 0 only if everything passed.
 // "fd-suite --child FD LIMIT" is the exec half: FD must still be open and
 // RLIMIT_NOFILE still LIMIT.
@@ -12,6 +13,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,6 +201,63 @@ static void test_threads(void) {
     for (int i = 0; i < n; i++) close(all[i]);
 }
 
+// A FIFO opened O_RDWR is its own reader and writer (make's and Ninja's FIFO
+// jobserver): the open does not wait, what it writes it reads, and closing it
+// gives both ends back.
+static void test_fifo(void) {
+    section("a FIFO opened for reading and writing");
+    const char* path = "/tmp/fd-suite.fifo";
+    unlink(path);
+    int made = mkfifo(path, 0600);
+    if (made != 0) {
+        path = "/fd-suite.fifo";
+        unlink(path);
+        made = mkfifo(path, 0600);
+    }
+    checkv(made == 0, "mkfifo", made);
+    if (made != 0) return;
+    int both = open(path, O_RDWR);
+    checkv(both >= 0, "open O_RDWR does not wait for a peer", both);
+    if (both < 0) return;
+    struct pollfd p = {both, POLLIN | POLLOUT, 0};
+    int n = poll(&p, 1, 0);
+    checkv(n == 1 && p.revents == POLLOUT, "empty: writable, not readable, no hangup", p.revents);
+    long w = write(both, "abc", 3);
+    checkv(w == 3, "write through it", w);
+    p.revents = 0;
+    poll(&p, 1, 0);
+    checkv((p.revents & POLLIN) != 0, "then readable", p.revents);
+    char buf[8] = {0};
+    long r = read(both, buf, sizeof(buf));
+    checkv(r == 3 && memcmp(buf, "abc", 3) == 0, "read what it wrote", r);
+
+    int wr = open(path, O_WRONLY | O_NONBLOCK);
+    checkv(wr >= 0, "a writer opens (it has a reader)", wr);
+    int rd = open(path, O_RDONLY | O_NONBLOCK);
+    checkv(rd >= 0, "a reader opens", rd);
+    checkv(write(wr, "x", 1) == 1 && read(both, buf, 1) == 1 && buf[0] == 'x', "another writer's byte is read through it", 0);
+    checkv(write(both, "y", 1) == 1 && read(rd, buf, 1) == 1 && buf[0] == 'y', "its byte is read by another reader", 0);
+    r = read(rd, buf, 1);
+    checkv(r == -1 && errno == EAGAIN, "empty with writers: EAGAIN", r);
+    close(wr);
+    r = read(rd, buf, 1);
+    checkv(r == -1 && errno == EAGAIN, "still a writer (the O_RDWR one): EAGAIN, not EOF", r);
+    close(both);
+    r = read(rd, buf, 1);
+    checkv(r == 0, "closed: the reader gets EOF (its writer count went back)", r);
+    close(rd);
+    signal(SIGPIPE, SIG_IGN);
+    both = open(path, O_RDWR);
+    rd = open(path, O_RDONLY | O_NONBLOCK);
+    wr = open(path, O_WRONLY | O_NONBLOCK);
+    close(both);
+    close(rd);
+    w = wr >= 0 ? write(wr, "z", 1) : 0;
+    checkv(w == -1 && errno == EPIPE, "closed: a writer gets EPIPE (its reader count went back)", w);
+    if (wr >= 0) close(wr);
+    unlink(path);
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && strcmp(argv[1], "--child") == 0) {
         int fd = atoi(argv[2]);
@@ -209,6 +269,7 @@ int main(int argc, char** argv) {
     test_limit();
     test_many();
     test_threads();
+    test_fifo();
     printf("fd-suite: %d of %d passed\n", g_total - g_failed, g_total);
     return g_failed ? 1 : 0;
 }

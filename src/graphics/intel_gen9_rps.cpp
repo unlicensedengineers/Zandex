@@ -56,7 +56,9 @@ void IntelGen9Driver::initializeClock() {
         rpsMax = 0;
         return;
     }
-    const uint32_t current = readReg(GEN6_RPSTAT1) >> 23;
+    // Gen12: the actual frequency is GEN12_RPSTAT1's CAGF field
+    // (intel_rps_read_rpstat, intel_rps_get_cagf).
+    const uint32_t current = isGen12() ? gen12Cagf(readReg(GEN12_RPSTAT1)) : readReg(GEN6_RPSTAT1) >> 23;
     log("[i915] GPU clock: ");
     logDec(megahertz(rpsMin));
     log("-");
@@ -66,7 +68,15 @@ void IntelGen9Driver::initializeClock() {
     log("), ");
     logDec(megahertz(current));
     log(" MHz now; raised while there is work\n");
-    writeReg(GEN6_RC_VIDEO_FREQ, gen9Frequency(rpsEfficient));
+    if (isGen12()) {
+        // RPe as intel_rps_get_rpe_frequency reads it on Gen11+; Gen12 has
+        // no RC_VIDEO_FREQ (gen6_rps_enable writes it on Gen9 only).
+        log("[i915] GPU clock: RPe ");
+        logDec(megahertz(gen12RpeUnits(readReg(GEN10_FREQ_INFO_REC))));
+        log(" MHz (FREQ_INFO_REC)\n");
+    } else {
+        writeReg(GEN6_RC_VIDEO_FREQ, gen9Frequency(rpsEfficient));
+    }
     writeReg(GEN6_RP_INTERRUPT_LIMITS, rpsMax << 23 | rpsMin << 14);
     rpsRequested = 0;
     setClock(rpsMin);
@@ -117,7 +127,7 @@ void IntelGen9Driver::logClock() {
     if (!forcewakeGet()) {
         return;
     }
-    const uint32_t actual = readReg(GEN6_RPSTAT1) >> 23;
+    const uint32_t actual = isGen12() ? gen12Cagf(readReg(GEN12_RPSTAT1)) : readReg(GEN6_RPSTAT1) >> 23;
     const uint32_t control = readReg(GEN6_RP_CONTROL);
     forcewakePut();
     log("[drm] GPU clock: ");

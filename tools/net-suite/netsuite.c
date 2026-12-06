@@ -67,7 +67,7 @@ struct TcpInfo { u8 state,ca_state,retransmits,probes,backoff,options,wscale,fla
 enum { CFG_UP=1, CFG_DHCP=2 };
 enum { CFG_STATIC=0, CFG_DHCP_START=1, CFG_DHCP_RENEW=2, CFG_DOWN=3 };
 struct NetConfig { u32 flags,address,netmask,gateway,dns[3],dnsCount,dhcpServer,leaseSeconds,leaseRemaining,ntpServer; u64 generation; char domain[64]; u32 linkUp; char device[16]; };
-enum { F_GETFL_=3, F_SETFL_=4, SO_RCVTIMEO_=20, SO_SNDTIMEO_=21, MSG_DONTWAIT_=0x40 };
+enum { F_GETFL_=3, F_SETFL_=4, SO_RCVTIMEO_=20, SO_SNDTIMEO_=21, MSG_DONTWAIT_=0x40, MSG_PEEK_=0x2 };
 struct Timeval { i64 sec, usec; };
 enum { POLLHUP_=0x10 };
 
@@ -385,6 +385,17 @@ static void test_tcp(void){
             if(a<=0&&b<=0) msleep(1);
         }
         check(g1==2000&&g2==2000&&!bad,"each connection gets its own bytes back");
+
+        // MSG_PEEK leaves the bytes queued (Chromium peeks a pooled connection
+        // before reusing it; taken as a read, each peek lost a byte of TLS).
+        send_all(f1,"peekABCDEF",10,3000);
+        u8 pk[16]; i64 p1=0,p2=0; deadline=now_ms()+3000;
+        while(p1<=0&&now_ms()<deadline){ p1=SC4(N_RECV,f1,pk,1,MSG_PEEK_); if(p1<=0) msleep(1); }
+        int peek_ok=p1==1&&pk[0]=='p';
+        p2=SC4(N_RECV,f1,pk,1,MSG_PEEK_);
+        peek_ok=peek_ok&&p2==1&&pk[0]=='p';
+        u64 got=0; while(got<10&&now_ms()<deadline){ i64 a=SC4(N_RECV,f1,pk+got,10-got,0); if(a>0) got+=(u64)a; else msleep(1); }
+        checkv(peek_ok&&got==10&&smemcmp(pk,"peekABCDEF",10)==0,"recv(MSG_PEEK) twice, then recv gets every byte",(i64)got);
     }
     if(f1>0) t_close(f1);
     if(f2>0) t_close(f2);

@@ -3,6 +3,11 @@
  * rest fails with ENOSYS, from which callers fall back. */
 #ifndef _INSTANTOS_SYS_SYSCALL_H
 #define _INSTANTOS_SYS_SYSCALL_H
+/* INSTANTOS_FULL_LINUX_SYSCALLS (Chromium): every number, generated from the
+   kernel's <asm/unistd_64.h> by tools/chromium-port/build.sh. */
+#ifdef INSTANTOS_FULL_LINUX_SYSCALLS
+#include <instantos-linux-syscalls.h>
+#else
 #define SYS_read 0
 #define SYS_write 1
 #define SYS_close 3
@@ -47,6 +52,7 @@
 #define __NR_set_mempolicy SYS_set_mempolicy
 #define __NR_get_mempolicy SYS_get_mempolicy
 #define __NR_mbind SYS_mbind
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

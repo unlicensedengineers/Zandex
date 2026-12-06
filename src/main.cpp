@@ -466,7 +466,7 @@ void reportIntelGen9() {
         return;
     }
     const intel_gen9::Gen9DeviceInfo* dev = drv.deviceInfo();
-    Console::get().drawText("[i915] Intel Gen9 GPU detected: ");
+    Console::get().drawText(drv.isGen12() ? "[i915] Intel Gen12 GPU detected: " : "[i915] Intel Gen9 GPU detected: ");
     Console::get().drawText(dev ? dev->name : "unknown");
     Console::get().drawText(dev && dev->isHd530 ? " [HD 530]\n" : "\n");
 }

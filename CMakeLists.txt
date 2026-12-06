@@ -294,7 +294,7 @@ if(EXISTS "${INSTANTOS_MLIBC_LIB_DIR}/libc.so" AND EXISTS "${INSTANTOS_MLIBC_LIB
     set(NET_TOOLS_LDFLAGS --target=x86_64-unknown-elf -pie -nostdlib -fuse-ld=lld
         -L${INSTANTOS_MLIBC_LIB_DIR} -Wl,--dynamic-linker,/lib/mlibc/ld-instantos.so -Wl,-rpath,/lib/mlibc
         ${INSTANTOS_MLIBC_LIB_DIR}/crt1.o)
-    foreach(tool ping nslookup netcfg sntp dmesg unix-test lsmod modload instant-install kprof audio-test mounts su schedlat)
+    foreach(tool ping nslookup netcfg sntp dmesg unix-test lsmod modload instant-install kprof audio-test mounts su schedlat capture-test)
         add_custom_command(
             OUTPUT ${NET_TOOLS_DIR}/${tool}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${NET_TOOLS_DIR}
@@ -451,6 +451,24 @@ if(EXISTS "${INSTANTOS_MLIBC_LIB_DIR}/libc.so" AND EXISTS "${INSTANTOS_MLIBC_LIB
         endforeach()
         list(APPEND NET_TOOLS_INITRD_ENTRIES bin/ffmpeg:${FFMPEG_DIR}/ffmpeg)
         list(APPEND NET_TOOLS_DEPENDS ${FFMPEG_DIR}/ffmpeg)
+        # The screen recorder (Win+Alt+R): a capture session and audio-manager's
+        # loopback into H.264/AAC MP4. Needs the encoders (tools/build-openh264.sh
+        # before tools/build-ffmpeg.sh, which also copies the headers).
+        if(EXISTS "${FFMPEG_DIR}/include/libavcodec/avcodec.h")
+            set(SCREENREC_LIBS ${FFMPEG_DIR}/libavformat.so.63 ${FFMPEG_DIR}/libavcodec.so.63
+                ${FFMPEG_DIR}/libswscale.so.10 ${FFMPEG_DIR}/libswresample.so.7 ${FFMPEG_DIR}/libavutil.so.61)
+            add_custom_command(
+                OUTPUT ${NET_TOOLS_DIR}/screenrec
+                COMMAND ${CMAKE_COMMAND} -E make_directory ${NET_TOOLS_DIR}
+                COMMAND ${CMAKE_C_COMPILER} ${NET_TOOLS_CFLAGS} -I${FFMPEG_DIR}/include -c ${NET_TOOLS_SOURCE_DIR}/screenrec.c -o ${NET_TOOLS_DIR}/screenrec.o
+                COMMAND ${CMAKE_C_COMPILER} ${NET_TOOLS_LDFLAGS} -o ${NET_TOOLS_DIR}/screenrec ${NET_TOOLS_DIR}/screenrec.o ${SCREENREC_LIBS} -lc
+                DEPENDS ${NET_TOOLS_SOURCE_DIR}/screenrec.c ${INSTANTOS_MLIBC_LIB_DIR}/libc.so ${SCREENREC_LIBS}
+                COMMENT "Building screenrec against mlibc and FFmpeg"
+                VERBATIM
+            )
+            list(APPEND NET_TOOLS_INITRD_ENTRIES bin/screenrec:${NET_TOOLS_DIR}/screenrec)
+            list(APPEND NET_TOOLS_DEPENDS ${NET_TOOLS_DIR}/screenrec)
+        endif()
         # The decode check and its clips (tools/video-test/make-clips.sh).
         list(APPEND NET_TOOLS_INITRD_ENTRIES bin/video-check:${CMAKE_SOURCE_DIR}/tools/video-test/video-check)
         foreach(clip h264.mp4 h265.mp4)
@@ -555,6 +573,23 @@ else()
     message(STATUS "CA bundle not found; https:// will fail cert validation (run tools/fetch-cacert.sh)")
 endif()
 
+# The fallback fonts (Noto: symbols, mathematics, emoji, Chinese, Japanese and
+# Korean ...; tools/fetch-fonts.sh puts them in build/fonts): what the UI
+# library draws the characters with that Inter and JetBrains Mono lack. Only
+# in the system image, not in the installed system's small boot INITRD.
+set(FONT_INITRD_ENTRIES "")
+file(GLOB INSTANTOS_EXTRA_FONTS "${CMAKE_BINARY_DIR}/fonts/Noto*")
+foreach(font ${INSTANTOS_EXTRA_FONTS})
+    get_filename_component(font_name "${font}" NAME)
+    list(APPEND FONT_INITRD_ENTRIES "System/Assets/fonts/${font_name}:${font}")
+endforeach()
+if(FONT_INITRD_ENTRIES)
+    list(LENGTH FONT_INITRD_ENTRIES font_count)
+    message(STATUS "Bundling ${font_count} fallback font files into initrd (/System/Assets/fonts)")
+else()
+    message(STATUS "Fallback fonts not found; text beyond Latin, Greek and Cyrillic shows as boxes (run tools/fetch-fonts.sh)")
+endif()
+
 # The line icons base programs share (CLAUDE.md "Base program style"):
 # white 24-unit SVGs that apps tint, in /System/Assets/icons.
 file(GLOB INSTANTOS_ICON_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/assets/icons/*.svg)
@@ -573,6 +608,7 @@ foreach(bundle "Terminal terminal terminal terminal"
                "Files files file-browser folder"
                "Wallpapers wallpapers background-switcher image"
                "Cube cube cube cube"
+               "Tiles tiles tiles tiles"
                "Notepad notepad notepad notepad"
                "TaskManager taskmgr task-manager activity"
                "Settings settings settings settings"
@@ -690,6 +726,7 @@ set(INSTANTOS_INITRD_ENTRIES
         ${BASH_INITRD_ENTRIES}
         ${NET_TOOLS_INITRD_ENTRIES}
         ${NETSURF_INITRD_ENTRIES}
+        ${FONT_INITRD_ENTRIES}
         ${ICON_INITRD_ENTRIES}
 )
 string(REPLACE ";" "\n" INSTANTOS_INITRD_ENTRY_LINES "${INSTANTOS_INITRD_ENTRIES}")
@@ -700,12 +737,12 @@ add_custom_command(
     COMMAND ${MKINITRD_EXE}
         ${INITRD_IMG}
         ${INSTANTOS_INITRD_ENTRIES}
-    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} cube ui-demo notepad task-manager settings store installer input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_color.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_mono.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
+    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} cube tiles ui-demo notepad task-manager settings store installer input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_1_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_2_mono.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_color.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/instantos_3_mono.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
     VERBATIM
 )
 
 add_custom_target(make_initrd ALL DEPENDS ${INITRD_IMG})
-add_dependencies(make_initrd INSTANTOS.EFI BOOTX64.EFI boot_initrd input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal cube ui-demo notepad task-manager settings store installer net-smoke ld-instantos ilibcxx)
+add_dependencies(make_initrd INSTANTOS.EFI BOOTX64.EFI boot_initrd input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting runas session-manager login background-switcher file-browser terminal cube tiles ui-demo notepad task-manager settings store installer net-smoke ld-instantos ilibcxx)
 
 add_subdirectory(outside/iboot)
 

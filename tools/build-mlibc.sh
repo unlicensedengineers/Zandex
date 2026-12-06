@@ -55,11 +55,15 @@ fi
 # and closing files at once broke it: getaddrinfo reads /etc/hosts).
 # instantos-keys.patch: a thread key's value is null before its destructor runs
 # (POSIX; abseil in Node.js asserts it and aborted at exit).
+# instantos-uio.patch: preadv and pwritev (they were stubs that abort).
+# instantos-unicode.patch: the built-in locale's character classes and case maps
+# for all of Unicode, and wcwidth's tables (made by tools/unicode/gen-tables.py).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
              "$ROOT/tools/mlibc/instantos-tls.patch" "$ROOT/tools/mlibc/instantos-stdio-lock.patch" \
-             "$ROOT/tools/mlibc/instantos-keys.patch"; do
+             "$ROOT/tools/mlibc/instantos-keys.patch" "$ROOT/tools/mlibc/instantos-uio.patch" \
+             "$ROOT/tools/mlibc/instantos-unicode.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then
@@ -128,6 +132,11 @@ cmp -s "$AUDIO_H" "$MLIBC_INSTALL_DIR/include/instantos/audio.h" ||
 CLIPBOARD_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/clipboard.h"
 cmp -s "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h" ||
   install -D -m 644 "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h"
+# Screen capture (the compositor's capture sessions: capture-test, Chromium's
+# desktop capturer, the screen recorder).
+CAPTURE_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/capture.h"
+cmp -s "$CAPTURE_H" "$MLIBC_INSTALL_DIR/include/instantos/capture.h" ||
+  install -D -m 644 "$CAPTURE_H" "$MLIBC_INSTALL_DIR/include/instantos/capture.h"
 # Strip the installed runtime libraries: the debug build of libc.so is ~9 MiB
 # but strips to ~1 MiB, which matters for fitting the initrd in the EFI image.
 for lib in libc.so ld-instantos.so libdl.so libm.so libpthread.so librt.so; do

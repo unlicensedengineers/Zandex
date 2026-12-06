@@ -21,7 +21,7 @@ clang $CFLAGS ${THREAD_CFLAGS:-} -c "$ROOT/tools/thread-suite/thread_suite.c" -o
 clang $LDFLAGS -o "$OUT_DIR/thread-suite" "$OUT_DIR/thread_suite.o" -lc
 clang $CFLAGS -c "$ROOT/tools/thread-suite/shm_suite.c" -o "$OUT_DIR/shm_suite.o"
 clang $LDFLAGS -o "$OUT_DIR/shm-suite" "$OUT_DIR/shm_suite.o" -lc
-clang $CFLAGS -c "$ROOT/tools/thread-suite/signal_suite.c" -o "$OUT_DIR/signal_suite.o"
+clang $CFLAGS -idirafter "$ROOT/tools/ladybird-port/include" -c "$ROOT/tools/thread-suite/signal_suite.c" -o "$OUT_DIR/signal_suite.o"
 clang $LDFLAGS -o "$OUT_DIR/signal-suite" "$OUT_DIR/signal_suite.o" -lc
 clang $CFLAGS -c "$ROOT/tools/thread-suite/fd_suite.c" -o "$OUT_DIR/fd_suite.o"
 clang $LDFLAGS -o "$OUT_DIR/fd-suite" "$OUT_DIR/fd_suite.o" -lc

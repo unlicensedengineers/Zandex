@@ -37,6 +37,22 @@ uint32_t s_reports = 0;
 uint32_t s_reporterCpu = 0;      // the AP reporting the stall in progress
 uint64_t s_nextLiveMs = 0;
 
+// Where the big kernel lock's holder is during a stall: an NMI to it at the
+// claim and every live interval, its rip and the kernel return addresses on
+// its stack (no frame pointers: words that point into the kernel image).
+struct HolderSample {
+    uint32_t cpu;
+    uint64_t rip;
+    uint64_t syscall;
+    uint32_t pid;
+    uint64_t ret[6];
+};
+constexpr uint32_t kHolderSamples = 8;
+HolderSample s_holder[kHolderSamples];
+volatile uint32_t s_holderCount = 0;
+volatile uint32_t s_holderWanted = 0;   // cpu index + 1 whose next NMI is ours
+volatile uint32_t s_holderTaken = 0;
+
 // Interrupts the boot CPU took, per vector.
 volatile uint32_t s_bspVectors[256];
 
@@ -220,6 +236,26 @@ void report(uint64_t nowMs, uint64_t lastMs) {
         screen(" (<256 syscall, 256+ irq, 512+ exception, 768 idle, 769 other, 770 resume)");
     }
     nl();
+    for (uint32_t i = 0; i < s_holderCount && i < kHolderSamples; ++i) {
+        const HolderSample& h = s_holder[i];
+        screen("  [watchdog] holder cpu ");
+        dec(h.cpu);
+        screen(" pid ");
+        dec(h.pid);
+        if (h.syscall != ~0ULL) {
+            screen(" syscall ");
+            dec(h.syscall);
+        }
+        screen(" rip=");
+        hex(h.rip);
+        symbol(h.rip);
+        nl();
+        for (int r = 0; r < 6 && h.ret[r]; ++r) {
+            screen("      from");
+            symbol(h.ret[r]);
+            nl();
+        }
+    }
 
     PerCPUData* boot = SMP::cpu(0);
     Process* process = boot ? boot->currentProcess : nullptr;
@@ -321,7 +357,31 @@ void interrupts() {
 
 // Redrawn under the report while the stall lasts: whether the disk count
 // moves tells a loop of commands from one stuck command.
+// An NMI to the lock's holder (unless it is this CPU), recorded by onNmi.
+void sampleHolder() {
+    if (s_holderCount >= kHolderSamples) {
+        return;
+    }
+    const uint32_t owner = KernelLock::debugOwner();
+    if (owner == 0 || owner - 1 == currentCpuIndex()) {
+        return;
+    }
+    PerCPUData* cpu = SMP::cpu(owner - 1);
+    if (!cpu) {
+        return;
+    }
+    __atomic_store_n(&s_holderTaken, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_holderWanted, owner, __ATOMIC_RELEASE);
+    LAPIC::get().sendIPI(cpu->lapicId, 0, kNmiDelivery, 1, 0);
+    const uint64_t until = time_get_uptime_ms() + 50;
+    while (!__atomic_load_n(&s_holderTaken, __ATOMIC_ACQUIRE) && time_get_uptime_ms() < until) {
+        asm volatile("pause" ::: "memory");
+    }
+    __atomic_store_n(&s_holderWanted, 0u, __ATOMIC_RELEASE);
+}
+
 void live(uint64_t nowMs) {
+    sampleHolder();
     // Timed on this CPU only: the CPUs' clocks need not agree.
     static uint64_t lastCommands = ~0ULL;
     static uint64_t sameSinceMs = 0;
@@ -410,10 +470,42 @@ void apTick() {
             asm volatile("pause" ::: "memory");
         }
     }
+    s_holderCount = 0;
+    sampleHolder();
     report(now, lastMs);
 }
 
 bool onNmi(InterruptFrame* frame) {
+    const uint32_t holder = __atomic_load_n(&s_holderWanted, __ATOMIC_ACQUIRE);
+    if (holder && frame && holder == currentCpuIndex() + 1 && s_holderCount < kHolderSamples) {
+        HolderSample& h = s_holder[s_holderCount];
+        h = {};
+        h.cpu = holder - 1;
+        h.rip = frame->rip;
+        PerCPUData* cpu = SMP::cpu(holder - 1);
+        Process* process = cpu ? cpu->currentProcess : nullptr;
+        h.pid = process ? static_cast<uint32_t>(process->getPID()) : 0;
+        h.syscall = cpu ? cpu->currentSyscall : ~0ULL;
+        const uint64_t base = reinterpret_cast<uint64_t>(&__ImageBase);
+        if ((frame->cs & 3) == 0) {
+            const uint64_t* stack = reinterpret_cast<const uint64_t*>(frame->rsp & ~7ULL);
+            int found = 0;
+            for (int i = 0; i < 512 && found < 6; ++i) {
+                // Stay within the stack's own 4 KiB pages above rsp.
+                if (((reinterpret_cast<uint64_t>(&stack[i]) ^ frame->rsp) >> 14) != 0) {
+                    break;
+                }
+                const uint64_t v = stack[i];
+                if (v > base && v < base + 0x4000000ULL) {
+                    h.ret[found++] = v;
+                }
+            }
+        }
+        s_holderCount = s_holderCount + 1;
+        __atomic_store_n(&s_holderWanted, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_holderTaken, 1u, __ATOMIC_RELEASE);
+        return true;
+    }
     if (!__atomic_load_n(&s_nmiWanted, __ATOMIC_ACQUIRE) || !frame) {
         return false;
     }

@@ -1,0 +1,16 @@
+// Chromium, /Apps/Chromium (plans/layout.md): the browser's tree is in stuff/
+// (tools/chromium-port/make-item.sh), chromium.app runs stuff/bin/chromium.
+{
+	"name": "Chromium",
+	"description": {
+		"default": "The open-source browser Chrome is built on",
+		"fr-FR": "Le navigateur libre sur lequel Chrome est construit",
+	},
+	"launch": "chromium.app",
+	"icon": "chromium.svg",
+	"keywords": ["browser", "web", "internet", "www", "chrome", "html"],
+	"extra": {
+		"window": "Chromium",   // "PAGE - Chromium"
+		"note": "Web",
+	},
+}

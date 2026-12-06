@@ -89,8 +89,11 @@ void logDec(uint64_t value) {
     log(text);
 }
 
+// A Gen12 part counts only with i915=gen12 in the boot configuration, until
+// gpu-test's experiments have been run on one (intel_gen12.cpp).
 bool gpuPresent() {
-    return IntelGen9Driver::get().isInitialized();
+    IntelGen9Driver& gpu = IntelGen9Driver::get();
+    return gpu.isInitialized() && gpu.gen12Allowed();
 }
 
 
@@ -992,7 +995,7 @@ uint64_t doGetparam(uint64_t arg, uint32_t size) {
             value = 1;
             break;
         case I915_PARAM_HAS_BSD:                   // VCS0; GT2 has no second video engine
-            value = 1;
+            value = gpu.engineUsable(intel_gen9::EngineId::Video) ? 1 : 0;   // Gen12: unless fused off
             break;
         case I915_PARAM_HAS_BSD2:
         case I915_PARAM_HAS_VEBOX:
@@ -1040,6 +1043,23 @@ uint64_t doGetparam(uint64_t arg, uint32_t size) {
         case I915_PARAM_SUBSLICE_MASK:
         case I915_PARAM_SUBSLICE_TOTAL:
         case I915_PARAM_EU_TOTAL: {
+            if (gpu.isGen12()) {
+                // i915_getparam_ioctl on Gen12: the slice mask, slice 0's
+                // DSS mask, their count and the EUs (intel_sseu.c).
+                const intel_gen9::Gen12Sseu* s12 = gpuPresent() ? gpu.topology12() : nullptr;
+                if (!s12) return err(kENODEV);
+                if (request.param == I915_PARAM_SLICE_MASK) {
+                    value = s12->sliceMask;
+                } else if (request.param == I915_PARAM_SUBSLICE_MASK) {
+                    value = s12->dssMask;
+                } else if (request.param == I915_PARAM_SUBSLICE_TOTAL) {
+                    value = static_cast<int32_t>(intel_gen9::popcount32(s12->dssMask));
+                } else {
+                    value = static_cast<int32_t>(s12->euTotal);
+                }
+                if (value == 0) return err(kENODEV);
+                break;
+            }
             const intel_gen9::Gen9Sseu* sseu = gpuPresent() ? gpu.topology() : nullptr;
             if (!sseu) return err(kENODEV);
             if (request.param == I915_PARAM_SLICE_MASK) {
@@ -1227,9 +1247,10 @@ int64_t setContextParam(DrmFile* file, DrmContext* context, const drm_i915_gem_c
             for (uint64_t i = 0; i < count; ++i) {
                 const bool none = map[i].engine_class == I915_ENGINE_CLASS_INVALID_NONE &&
                                   map[i].engine_instance == I915_ENGINE_CLASS_INVALID_NONE;
+                const bool video = IntelGen9Driver::get().engineUsable(intel_gen9::EngineId::Video);
                 const bool known = map[i].engine_instance == 0 && (map[i].engine_class == I915_ENGINE_CLASS_RENDER ||
                                                                    map[i].engine_class == I915_ENGINE_CLASS_COPY ||
-                                                                   map[i].engine_class == I915_ENGINE_CLASS_VIDEO);
+                                                                   (video && map[i].engine_class == I915_ENGINE_CLASS_VIDEO));
                 if (!none && !known) {
                     return -kENOENT;   // no such engine
                 }
@@ -1576,7 +1597,7 @@ bool pickEngine(const DrmContext* context, uint64_t ring, EngineId* engine) {
     }
     if (ring == I915_EXEC_BSD) {
         *engine = EngineId::Video;
-        return true;
+        return IntelGen9Driver::get().engineUsable(EngineId::Video);
     }
     return false;
 }
@@ -2700,6 +2721,21 @@ int32_t queryTopology(const drm_i915_query_item& item) {
     if (item.flags != 0) {
         return -kEINVAL;
     }
+    if (IntelGen9Driver::get().isGen12()) {
+        const intel_gen9::Gen12Sseu* s12 = gpuPresent() ? IntelGen9Driver::get().topology12() : nullptr;
+        if (!s12) {
+            return -kENODEV;
+        }
+        uint8_t data12[intel_gen9::kGen12TopologyBytes];
+        const uint32_t bytes12 = intel_gen9::encodeGen12Topology(*s12, data12, sizeof(data12));
+        if (item.length == 0) {
+            return static_cast<int32_t>(bytes12);
+        }
+        if (item.length < static_cast<int32_t>(bytes12)) {
+            return -kEINVAL;
+        }
+        return Syscall::copyToUser(item.data_ptr, data12, bytes12) ? static_cast<int32_t>(bytes12) : -kEFAULT;
+    }
     const intel_gen9::Gen9Sseu* sseu = gpuPresent() ? IntelGen9Driver::get().topology() : nullptr;
     if (!sseu) {
         return -kENODEV;
@@ -2741,17 +2777,19 @@ int32_t checkQueryHeader(const drm_i915_query_item& item, uint32_t bytes) {
 }
 
 int32_t queryEngines(const drm_i915_query_item& item) {
-    constexpr uint32_t kEngines = 3;
+    constexpr uint32_t kMaxEngines = 3;
+    // Gen12's video engine may be fused off.
+    const uint32_t kEngines = IntelGen9Driver::get().engineUsable(intel_gen9::EngineId::Video) ? 3 : 2;
     const uint32_t bytes = sizeof(drm_i915_query_engine_info) + kEngines * sizeof(drm_i915_engine_info);
     const int32_t checked = checkQueryHeader<drm_i915_query_engine_info>(item, bytes);
     if (checked != 0) {
         return checked;
     }
-    uint8_t data[sizeof(drm_i915_query_engine_info) + kEngines * sizeof(drm_i915_engine_info)] = {};
+    uint8_t data[sizeof(drm_i915_query_engine_info) + kMaxEngines * sizeof(drm_i915_engine_info)] = {};
     auto* header = reinterpret_cast<drm_i915_query_engine_info*>(data);
     auto* engines = reinterpret_cast<drm_i915_engine_info*>(data + sizeof(*header));
     header->num_engines = kEngines;
-    const uint16_t classes[kEngines] = {I915_ENGINE_CLASS_RENDER, I915_ENGINE_CLASS_COPY, I915_ENGINE_CLASS_VIDEO};
+    const uint16_t classes[kMaxEngines] = {I915_ENGINE_CLASS_RENDER, I915_ENGINE_CLASS_COPY, I915_ENGINE_CLASS_VIDEO};
     for (uint32_t i = 0; i < kEngines; ++i) {
         engines[i].engine.engine_class = classes[i];
         engines[i].engine.engine_instance = 0;

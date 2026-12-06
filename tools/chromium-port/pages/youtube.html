@@ -1,0 +1,42 @@
+<!doctype html>
+<title>youtube</title>
+<style>body { font: 16px sans-serif; margin: 16px; } #s { margin: 8px 0; }</style>
+<p id="s">starting</p>
+<div id="player"></div>
+<script>
+// YouTube through its IFrame API (run-youtube.sh, youtube_check.py): served
+// from the host (an embed needs an http origin), plays ?v=ID with sound and
+// logs the player's state, position and quality every second to the console.
+const params = new URLSearchParams(location.search);
+const id = params.get('v') || 'aqz-KE-bpKQ';
+const start = parseInt(params.get('start') || '0', 10);
+const log = m => { document.getElementById('s').textContent = m; console.log('yt: ' + m); };
+let player;
+// What YouTube asks Media Source before it picks formats.
+for (const t of ['video/mp4; codecs="avc1.4d401f"', 'video/webm; codecs="vp9"', 'video/webm; codecs="vp09.00.51.08"',
+                 'video/mp4; codecs="av01.0.05M.08"', 'audio/mp4; codecs="mp4a.40.2"', 'audio/webm; codecs="opus"']) {
+  console.log('yt: mse ' + t + ' ' + (window.MediaSource && MediaSource.isTypeSupported(t)));
+}
+function onYouTubeIframeAPIReady() {
+  log('api ready');
+  player = new YT.Player('player', {
+    width: 640, height: 360, videoId: id,
+    playerVars: { autoplay: 1, playsinline: 1, start: start, origin: location.origin },
+    events: {
+      onReady: e => { log('ready'); e.target.unMute(); e.target.setVolume(100); e.target.playVideo(); },
+      onStateChange: e => log('state ' + e.data),
+      onError: e => log('error ' + e.data),
+    },
+  });
+  setInterval(() => {
+    if (!player || !player.getCurrentTime) return;
+    log('tick state=' + player.getPlayerState() + ' t=' + player.getCurrentTime().toFixed(2) +
+        ' quality=' + player.getPlaybackQuality() + ' muted=' + player.isMuted() +
+        ' loaded=' + (player.getVideoLoadedFraction() || 0).toFixed(3));
+  }, 1000);
+}
+const tag = document.createElement('script');
+tag.src = 'https://www.youtube.com/iframe_api';
+tag.onerror = () => log('error loading the IFrame API');
+document.head.appendChild(tag);
+</script>

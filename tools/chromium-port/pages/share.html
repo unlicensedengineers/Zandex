@@ -1,0 +1,56 @@
+<!doctype html>
+<title>share</title>
+<!-- Screen sharing (share_check.py): a press on the button calls
+     getDisplayMedia (Chrome takes "Entire screen" by itself with
+     --auto-select-desktop-capture-source); the page then looks at its own
+     magenta square in what it receives and logs it every second. -->
+<style>
+  body { font: 16px sans-serif; margin: 0; background: #fff; }
+  #go { position: absolute; left: 0; top: 0; width: 360px; height: 120px; font-size: 24px; }
+  #mark { position: absolute; left: 400px; top: 20px; width: 160px; height: 160px; background: #ff00ff; }
+  #info { position: absolute; left: 20px; top: 200px; }
+  video { position: absolute; left: 20px; top: 240px; width: 320px; height: 180px; border: 1px solid #888; }
+</style>
+<button id="go">Share the screen</button>
+<div id="mark"></div>
+<p id="info">not sharing</p>
+<video id="v" autoplay muted></video>
+<canvas id="c" width="320" height="180" style="display:none"></canvas>
+<script>
+const info = document.getElementById('info');
+const video = document.getElementById('v');
+const say = (text) => { info.textContent = text; console.log('share: ' + text); };
+let frames = 0;
+document.getElementById('go').onclick = async () => {
+  say('asking');
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
+  } catch (e) {
+    say('refused ' + e.name + ' ' + e.message);
+    return;
+  }
+  const track = stream.getVideoTracks()[0];
+  const s = track.getSettings();
+  say('started ' + track.label + ' ' + s.width + 'x' + s.height + ' surface=' + s.displaySurface);
+  track.onended = () => say('ended');
+  video.srcObject = stream;
+  if ('requestVideoFrameCallback' in video) {
+    const count = () => { frames++; video.requestVideoFrameCallback(count); };
+    video.requestVideoFrameCallback(count);
+  }
+  const c = document.getElementById('c');
+  const g = c.getContext('2d', { willReadFrequently: true });
+  setInterval(() => {
+    if (track.readyState !== 'live' || !video.videoWidth) return;
+    // Scaled down: count magenta pixels (the page's own square on the screen).
+    g.drawImage(video, 0, 0, c.width, c.height);
+    const d = g.getImageData(0, 0, c.width, c.height).data;
+    let magenta = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] > 200 && d[i + 1] < 60 && d[i + 2] > 200) magenta++;
+    }
+    say('frames ' + frames + ' size ' + video.videoWidth + 'x' + video.videoHeight + ' magenta ' + magenta);
+  }, 1000);
+};
+</script>

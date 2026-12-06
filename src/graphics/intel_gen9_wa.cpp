@@ -70,7 +70,11 @@ void flushLines(const void* start, uint64_t bytes) {
 
 } // namespace
 
+// Gen9's fuses; Gen12 has its own (topology12).
 const Gen9Sseu* IntelGen9Driver::topology() {
+    if (isGen12()) {
+        return nullptr;
+    }
     if (sseuRead) {
         return &sseu;
     }
@@ -91,6 +95,9 @@ const Gen9Sseu* IntelGen9Driver::topology() {
 // parts) shifted by CTC_MODE's shift field, or the reference clock that
 // TIMESTAMP_OVERRIDE describes.
 uint32_t IntelGen9Driver::timestampFrequency() {
+    if (isGen12()) {
+        return gen12TimestampFrequency();
+    }
     if (timestampHz != 0) {
         return timestampHz;
     }
@@ -123,6 +130,9 @@ uint32_t IntelGen9Driver::timestampFrequency() {
 }
 
 bool IntelGen9Driver::prepareRendering() {
+    if (isGen12()) {
+        return gen12PrepareRendering();
+    }
     if (renderingPrepared) {
         return true;
     }
@@ -227,6 +237,10 @@ bool IntelGen9Driver::prepareRendering() {
 }
 
 void IntelGen9Driver::applyEngineWorkarounds(EngineState& e) {
+    if (isGen12()) {
+        gen12ApplyEngineWorkarounds(e);
+        return;
+    }
     static bool reported[kEngineCount] = {};
     const int index = static_cast<int>(&e - engines);
     if (e.base != RENDER_RING_BASE) {

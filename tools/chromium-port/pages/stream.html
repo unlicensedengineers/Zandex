@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<title>stream</title>
+<pre id="out">running</pre>
+<script>
+  // Fetches a file of 32-bit big-endian offsets (word i holds 4*i) over plain
+  // HTTP several times at once and reports where the bytes first go wrong:
+  // which offset's data turned up instead tells lost, repeated or foreign bytes.
+  // ?url=...&n=... ; needs --disable-web-security from a file:// page.
+  const q = new URLSearchParams(location.search);
+  const url = q.get("url") || "http://10.0.2.2:8123/pattern.bin";
+  const n = +(q.get("n") || 6);
+  const out = document.getElementById("out");
+  const lines = [];
+  function check(i, buf) {
+    const v = new DataView(buf);
+    for (let off = 0; off + 4 <= buf.byteLength; off += 4) {
+      const got = v.getUint32(off);
+      if (got !== off) {
+        const near = [];
+        for (let k = -2; k <= 2; k++) {
+          const o = off + 4 * k;
+          if (o >= 0 && o + 4 <= buf.byteLength) near.push(v.getUint32(o));
+        }
+        return "fetch " + i + ": " + buf.byteLength + " bytes, first bad offset " + off +
+               " holds " + got + " (delta " + (got - off) + ") near [" + near.join(",") + "]";
+      }
+    }
+    return "fetch " + i + ": " + buf.byteLength + " bytes ok";
+  }
+  Promise.all([...Array(n).keys()].map(i =>
+      fetch(url + "?r=" + i, {cache: "no-store"}).then(r => r.arrayBuffer())
+          .then(b => check(i, b), e => "fetch " + i + ": error " + e)))
+      .then(rs => {
+        for (const r of rs) console.log("STREAM " + r);
+        out.textContent = rs.join("\n");
+        document.title = "done";
+      });
+</script>

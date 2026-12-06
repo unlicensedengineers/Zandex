@@ -407,7 +407,34 @@ void PtyDevice::setTermios(const KernelTermios* in) {
     if (!in) {
         return;
     }
+    const bool wasCanonical = (termios.c_lflag & PTY_ICANON) != 0;
     termios = *in;
+    const bool canonical = (termios.c_lflag & PTY_ICANON) != 0;
+    if (wasCanonical && !canonical) {
+        // What was typed of an unfinished line becomes readable, as on Linux.
+        // A terminal's answer to a query can arrive before the program that
+        // asked has left canonical mode (bash's `read -s -d R` after a
+        // printf); held back, the program waited for it for good.
+        for (uint64_t i = 0; i < lineLength; i++) {
+            ringPush(inputRing, lineBuffer[i]);
+        }
+        lineLength = 0;
+    } else if (!wasCanonical && canonical) {
+        // Unread input becomes lines: one per newline, and one for what
+        // follows the last. (A count left from before raw mode read as an
+        // end of file.)
+        canonicalSegments = 0;
+        bool open = false;
+        for (uint64_t i = 0; i < inputRing.size; i++) {
+            open = inputRing.buffer[(inputRing.tail + i) % kPtyBufferSize] != '\n';
+            if (!open) {
+                canonicalSegments++;
+            }
+        }
+        if (open) {
+            canonicalSegments++;
+        }
+    }
     if (termios.c_cc[PTY_VMIN] == 0 && termios.c_cc[PTY_VTIME] == 0) {
         // Avoid a busy non-blocking spin from raw readers that forgot VMIN.
         termios.c_cc[PTY_VMIN] = 1;

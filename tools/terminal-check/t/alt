@@ -1,0 +1,8 @@
+#!/bin/bash
+# The alternate screen: its own contents, and the first screen back after it.
+printf '\033[2J\033[H\033[48;2;10;200;30m    \033[m\n'
+printf '\033[?1049h\033[2J\033[H\033[48;2;250;120;0m          \033[m'
+echo "TCHECK alt on" > /dev/console
+sleep 5
+printf '\033[?1049l'
+echo "TCHECK alt off" > /dev/console

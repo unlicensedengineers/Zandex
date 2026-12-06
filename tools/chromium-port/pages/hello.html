@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<title>hello</title>
+<p id="out">waiting</p>
+<script>
+  // content_shell --run-web-tests prints the page's text: this line proves
+  // the renderer ran V8 and Blink laid the page out.
+  document.getElementById("out").textContent =
+      "HELLO FROM CHROMIUM " + (6 * 7) + " " + navigator.userAgent.includes("Chrome");
+  if (window.testRunner) testRunner.dumpAsText();
+</script>

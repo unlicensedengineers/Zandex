@@ -76,7 +76,12 @@ void publishSysfs() {
         return;
     }
     intel_gen9::IntelGen9Driver& gpu = intel_gen9::IntelGen9Driver::get();
-    const bool real = gpu.isInitialized();
+    // A Gen12 part without i915=gen12 is not offered to programs: nothing
+    // is published for it (with DrmWithoutGpu, the zero-id layout).
+    const bool real = gpu.isInitialized() && gpu.gen12Allowed();
+    if (gpu.isInitialized() && !real && !available()) {
+        return;
+    }
     // Without the GPU (the QEMU checks' DrmWithoutGpu) the layout is the same,
     // the ids zero: there is no device to describe.
     uint32_t config[64] = {};

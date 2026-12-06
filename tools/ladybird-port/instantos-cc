@@ -48,7 +48,17 @@ if [ "$cxx" = 1 ]; then
   [ -z "${INSTANTOS_BUILDING_LIBCXX:-}" ] && flags+=(-isystem "$MLIBC_ROOT/include/c++/v1")
 fi
 # Linux headers that mlibc lacks and the ports use (include_next where it has them).
-flags+=(-isystem "$here/include" -isystem "$MLIBC_ROOT/include")
+# INSTANTOS_C_HEADERS_LAST=1 (Chromium, which passes its own libc++ with
+# -isystem): after everything on the command line, as /usr/include is on Linux,
+# so libc++'s wrappers of the C headers are found first.
+if [ -n "${INSTANTOS_C_HEADERS_LAST:-}" ]; then
+  # INSTANTOS_KERNEL_HEADERS: real Linux kernel headers (linux/, asm/), ahead of
+  # the few stand-ins the ports have.
+  [ -n "${INSTANTOS_KERNEL_HEADERS:-}" ] && flags+=(-idirafter "$INSTANTOS_KERNEL_HEADERS")
+  flags+=(-idirafter "$here/include" -idirafter "$MLIBC_ROOT/include")
+else
+  flags+=(-isystem "$here/include" -isystem "$MLIBC_ROOT/include")
+fi
 
 # Nothing to link: the compile alone (or a version query).
 if [ "$link" = 0 ]; then

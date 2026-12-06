@@ -265,16 +265,33 @@ uint64_t SurfaceObject::mapInto(Process* process) {
 }
 
 void SurfaceObject::commit(uint32_t x, uint32_t y, uint32_t widthValue, uint32_t heightValue) {
-    dirtyX = x < width ? x : width;
-    dirtyY = y < height ? y : height;
-    dirtyWidth = widthValue;
-    dirtyHeight = heightValue;
-
-    if (dirtyX + dirtyWidth > width) {
-        dirtyWidth = width > dirtyX ? width - dirtyX : 0;
+    uint32_t newX = x < width ? x : width;
+    uint32_t newY = y < height ? y : height;
+    uint32_t newWidth = widthValue;
+    uint32_t newHeight = heightValue;
+    if (newWidth > width - newX) {
+        newWidth = width - newX;
     }
-    if (dirtyY + dirtyHeight > height) {
-        dirtyHeight = height > dirtyY ? height - dirtyY : 0;
+    if (newHeight > height - newY) {
+        newHeight = height - newY;
+    }
+
+    // A commit the compositor has not taken yet is still owed: the area is
+    // both. (It was replaced, so of two paints in a row, a whole window and
+    // then a cursor's row, only the row was redrawn on screen.)
+    const bool pending = committed && dirtyWidth != 0 && dirtyHeight != 0;
+    if (pending && newWidth != 0 && newHeight != 0) {
+        const uint32_t right = dirtyX + dirtyWidth > newX + newWidth ? dirtyX + dirtyWidth : newX + newWidth;
+        const uint32_t bottom = dirtyY + dirtyHeight > newY + newHeight ? dirtyY + dirtyHeight : newY + newHeight;
+        dirtyX = dirtyX < newX ? dirtyX : newX;
+        dirtyY = dirtyY < newY ? dirtyY : newY;
+        dirtyWidth = right - dirtyX;
+        dirtyHeight = bottom - dirtyY;
+    } else if (!pending) {
+        dirtyX = newX;
+        dirtyY = newY;
+        dirtyWidth = newWidth;
+        dirtyHeight = newHeight;
     }
     committed = true;
 }
@@ -298,6 +315,8 @@ WindowObject::WindowObject(
     ownerPID(ownerPIDValue),
     flags(flagsValue),
     refCount(1),
+    ownerRefs(1),
+    gone(false),
     state(WindowStateNone),
     zOrder(0),
     x(0),
@@ -328,6 +347,19 @@ WindowObject::~WindowObject() {
 
 void WindowObject::retain() {
     refCount++;
+}
+
+void WindowObject::retainOwner() {
+    ownerRefs++;
+    retain();
+}
+
+void WindowObject::releaseOwner() {
+    if (ownerRefs > 0 && --ownerRefs == 0 && !gone) {
+        gone = true;
+        IPCManager::get().forgetWindow(this);
+    }
+    release();
 }
 
 void WindowObject::release() {
@@ -454,6 +486,24 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
             y = maxY;
             width = maxWidth > 1 ? maxWidth : 1;
             height = maxHeight > 1 ? maxHeight : 1;
+            break;
+        case WindowControlAction::PopupPlace:
+            if ((flags & WindowFlagPopup) != 0 && (state & WindowStateClosed) == 0) {
+                x = maxX;
+                y = maxY;
+                width = maxWidth > 1 ? maxWidth : 1;
+                height = maxHeight > 1 ? maxHeight : 1;
+            }
+            break;
+        case WindowControlAction::PopupShow:
+            if ((flags & WindowFlagPopup) != 0 && (state & WindowStateClosed) == 0) {
+                state &= ~WindowStateMinimized;
+            }
+            break;
+        case WindowControlAction::PopupHide:
+            if ((flags & WindowFlagPopup) != 0 && (state & WindowStateClosed) == 0) {
+                state |= WindowStateMinimized;
+            }
             break;
         case WindowControlAction::ExitFullscreen:
             if (state & WindowStateFullscreen) {
@@ -725,7 +775,8 @@ WindowObject* IPCManager::topVisibleWindow() const {
         }
 
         const uint32_t state = window->getState();
-        if ((state & WindowStateClosed) != 0 || (state & WindowStateMinimized) != 0) {
+        if ((state & WindowStateClosed) != 0 || (state & WindowStateMinimized) != 0 ||
+            (window->getFlags() & WindowFlagPopup) != 0) {
             continue;
         }
 
@@ -848,10 +899,18 @@ WindowObject* IPCManager::createWindow(Process* owner, uint32_t flags, int32_t w
     }
     queue->release();
 
-    const int32_t offset = static_cast<int32_t>(((object->getID() - 1) % 8) * 28);
-    object->setPosition(48 + offset, 48 + offset);
+    if (flags & WindowFlagPopup) {
+        object->setPosition(0, 0);
+        object->control(WindowControlAction::PopupHide, 0, 0, 0, 0);   // its owner places it, then shows it
+    } else {
+        const int32_t offset = static_cast<int32_t>(((object->getID() - 1) % 8) * 28);
+        object->setPosition(48 + offset, 48 + offset);
+    }
     object->setZOrder(nextWindowZOrder++);
     registerWindow(object);
+    if (!(flags & WindowFlagPopup)) {
+        object->enqueueWindowEvent(WindowEventAction::Moved);   // where it opened, for its owner
+    }
     return object;
 }
 
@@ -925,8 +984,8 @@ bool IPCManager::focusWindow(uint64_t id) {
         return false;
     }
 
-    if (target->getState() & WindowStateClosed) {
-        return false;
+    if ((target->getState() & WindowStateClosed) || (target->getFlags() & WindowFlagPopup)) {
+        return false;   // a popup never has the keys: its owner's window keeps them
     }
 
     WindowObject* oldFocused = lookupWindow(focusedWindowID);
@@ -986,6 +1045,8 @@ bool IPCManager::controlWindow(uint64_t id, WindowControlAction action, int32_t 
         if (action == WindowControlAction::Fullscreen) {
             focusWindow(id);   // raised over the rest, with the keys
         }
+    } else if (action == WindowControlAction::PopupShow) {
+        window->setZOrder(nextWindowZOrder++);
     } else if (action == WindowControlAction::Minimize || action == WindowControlAction::Restore || action == WindowControlAction::Maximize) {
         window->enqueueWindowEvent(WindowEventAction::Resized);
         if (action == WindowControlAction::Minimize && focusedWindowID == id) {
@@ -1332,11 +1393,23 @@ void releaseSurfaceHandle(void* object) {
 
 void retainWindowHandle(void* object) {
     if (object) {
-        reinterpret_cast<WindowObject*>(object)->retain();
+        reinterpret_cast<WindowObject*>(object)->retainOwner();
     }
 }
 
 void releaseWindowHandle(void* object) {
+    if (object) {
+        reinterpret_cast<WindowObject*>(object)->releaseOwner();
+    }
+}
+
+void retainWindowDrawingHandle(void* object) {
+    if (object) {
+        reinterpret_cast<WindowObject*>(object)->retain();
+    }
+}
+
+void releaseWindowDrawingHandle(void* object) {
     if (object) {
         reinterpret_cast<WindowObject*>(object)->release();
     }

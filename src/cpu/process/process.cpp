@@ -1058,6 +1058,19 @@ bool Process::mmapRegionCovers(uint64_t addr) const {
     return false;
 }
 
+bool Process::mmapRegionProt(uint64_t addr, uint64_t* prot) const {
+    if (!sharedState) {
+        return false;
+    }
+    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
+        if (addr >= r->start && addr < r->end) {
+            *prot = r->prot;
+            return true;
+        }
+    }
+    return false;
+}
+
 void Process::profileNoteMaps() const {
     if (!Profiler::active() || !sharedState) {
         return;
@@ -1136,7 +1149,7 @@ const char* baseName(const char* path) {
 }
 } // namespace
 
-void Process::logStuckState(uint64_t nowMs) {
+void Process::logStuckState(uint64_t nowMs, uint64_t userRip, uint64_t userRsp) {
     HangLine line;
     const Debug::SyscallTrace& trace = syscallTrace;
     line.put("[hang]   tid ");
@@ -1181,7 +1194,13 @@ void Process::logStuckState(uint64_t nowMs) {
         rip = *reinterpret_cast<const uint64_t*>(kernelStack - 3 * 8);
         rsp = state == ProcessState::Running ? 0 : savedUserRSP;
     }
-    if (trace.active) {
+    // A thread dying of a signal passes the user registers it was stopped at.
+    const bool known = trace.active || userRsp != 0;
+    if (userRsp != 0) {
+        rip = userRip;
+        rsp = userRsp;
+    }
+    if (known) {
         const char* file = nullptr;
         uint64_t offset = 0;
         describeAddress(rip, &file, &offset);
@@ -1193,7 +1212,7 @@ void Process::logStuckState(uint64_t nowMs) {
         line.hex(rsp);
     }
     line.flush();
-    if (!trace.active || !sharedState || !sharedState->pageTable || rsp < 0x1000 ||
+    if (!known || !sharedState || !sharedState->pageTable || rsp < 0x1000 ||
         rsp >= 0x0000800000000000ULL) {
         return;
     }

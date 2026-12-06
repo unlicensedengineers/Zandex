@@ -567,6 +567,34 @@ bool sendUdpFrame(
     return sendToNextHop(net, nextHopIp(destIp), frame, sizeof(EthernetHeader) + sizeof(Ipv4Header) + udpLength);
 }
 
+// Whether a received TCP segment (header and payload, its checksum field as
+// sent) sums to zero with its pseudo-header. No checksum offload is negotiated
+// with any NIC, so every segment carries a full one; without this check a
+// damaged segment went into the stream (TLS then failed on a bad record).
+bool tcpChecksumValid(uint32_t srcIpNetworkOrder, uint32_t dstIpNetworkOrder, const uint8_t* tcp, size_t tcpLength) {
+    uint32_t sum = 0;
+    const auto add32 = [&](uint32_t v) {   // network-order IPv4 address
+        const auto* b = reinterpret_cast<const uint8_t*>(&v);
+        sum += static_cast<uint16_t>((b[0] << 8) | b[1]);
+        sum += static_cast<uint16_t>((b[2] << 8) | b[3]);
+    };
+    add32(srcIpNetworkOrder);
+    add32(dstIpNetworkOrder);
+    sum += kIpProtocolTcp;
+    sum += static_cast<uint16_t>(tcpLength);
+    size_t i = 0;
+    for (; i + 1 < tcpLength; i += 2) {
+        sum += static_cast<uint16_t>((tcp[i] << 8) | tcp[i + 1]);
+    }
+    if (i < tcpLength) {
+        sum += static_cast<uint16_t>(tcp[i] << 8);
+    }
+    while ((sum >> 16) != 0) {
+        sum = (sum & 0xffffU) + (sum >> 16);
+    }
+    return sum == 0xffffU;
+}
+
 uint16_t tcpChecksum(uint32_t srcIpNetworkOrder, uint32_t dstIpNetworkOrder, const TcpHeader* tcp, size_t tcpLength) {
     uint8_t buffer[sizeof(TcpPseudoHeader) + NET_DEVICE_MTU] {};
     auto* pseudo = reinterpret_cast<TcpPseudoHeader*>(buffer);
@@ -1561,6 +1589,25 @@ void handleIpv4(NetDevice& net, const uint8_t* packet, size_t length) {
         const auto* tcp = reinterpret_cast<const TcpHeader*>(packet + sizeof(EthernetHeader) + ihl);
         const size_t tcpHeaderLength = ((tcp->dataOffsetReserved >> 4) & 0x0f) * 4;
         if (tcpHeaderLength < sizeof(TcpHeader) || totalLength < ihl + tcpHeaderLength) {
+            return;
+        }
+        // A damaged segment is dropped, as Linux does; the peer sends it again.
+        if (!tcpChecksumValid(ip->srcIp, ip->dstIp, reinterpret_cast<const uint8_t*>(tcp), totalLength - ihl)) {
+            static uint64_t bad = 0;
+            ++bad;
+            if (bad <= 20 || bad % 100 == 0) {
+                char port[24], bytes[24], count[24];
+                writeDecimal(port, fromNetwork16(tcp->srcPort));
+                writeDecimal(bytes, totalLength - ihl);
+                writeDecimal(count, bad);
+                Cereal::get().write("[net] tcp: bad checksum from port ");
+                Cereal::get().write(port);
+                Cereal::get().write(", ");
+                Cereal::get().write(bytes);
+                Cereal::get().write(" bytes, dropped (");
+                Cereal::get().write(count);
+                Cereal::get().write(" so far)\n");
+            }
             return;
         }
 

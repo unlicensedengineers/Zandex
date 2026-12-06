@@ -1,0 +1,4 @@
+expect nc-demo
+expect ready
+send q
+expect DEMO_DONE

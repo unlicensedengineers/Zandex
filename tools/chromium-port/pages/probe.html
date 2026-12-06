@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>probe</title>
+<p id="out">waiting</p>
+<script>
+  // Reports through console.log, which the web-test output carries even when
+  // nothing is laid out: JS ran, layout sizes, and whether a font draws text.
+  if (window.testRunner) testRunner.dumpAsText();
+  const p = document.getElementById("out");
+  p.textContent = "HELLO FROM CHROMIUM " + (6 * 7);
+  const r = p.getBoundingClientRect();
+  console.log("js ok; p " + r.width + "x" + r.height + "; body " + document.body.offsetWidth +
+              "x" + document.body.offsetHeight + "; innerText [" + document.body.innerText + "]");
+  console.log("display " + getComputedStyle(p).display + "; font " + getComputedStyle(p).fontFamily +
+              "; check sans " + document.fonts.check("16px sans-serif"));
+  const c = document.createElement("canvas").getContext("2d");
+  c.font = "16px sans-serif";
+  console.log("measure " + c.measureText("HELLO").width + "; ua " + navigator.userAgent);
+</script>

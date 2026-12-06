@@ -8,6 +8,9 @@
 #include <common/string.hpp>
 #include <fs/vfs/vfs.hpp>
 #include <graphics/console.hpp>
+#include <memory/file_cache.hpp>
+#include <memory/mm_lock.hpp>
+#include <cpu/syscall/syscall.hpp>
 
 extern "C" void processTrampoline();
 
@@ -298,6 +301,54 @@ bool loadElfImage(Process* proc, const ElfSource& src, uint64_t dynamicBase,
         // The file's bytes land at [fileStart, fileStop) in the mapping.
         const uint64_t fileStart = pageOffset;
         const uint64_t fileStop = pageOffset + ph.fileSize;
+
+        // A position-independent image in a file whose pages the file cache
+        // keeps is mapped as mlibc's loader maps a library: its pages come
+        // from the cache when first touched, shared by every process running
+        // it (copy-on-write where the segment is writable), and what lies past
+        // the file's bytes is zero-filled memory. Read whole into fresh frames,
+        // every Chromium process (a 200+ MiB program) cost seconds of disk
+        // reads and zeroing under the big kernel lock and a private copy of
+        // all of it. A non-PIE image stays eager: one placed in the low
+        // identity window cannot be demand-paged (the identity map is there).
+        if (header->type == Elf::TypeDynamic && src.fd && FileCache::caches(src.fd->getNode()) &&
+            ph.offset % PAGE_SIZE == pageOffset) {
+            uint64_t prot = MemoryProtRead;
+            if (ph.flags & Elf::FlagWrite) prot |= MemoryProtWrite;
+            if (ph.flags & Elf::FlagExecute) prot |= MemoryProtExecute;
+            const uint64_t fileEndVa = segmentStart + ph.fileSize;
+            const uint64_t memEndVa = alignUp(segmentEnd, PAGE_SIZE);
+            // A cached page is mapped whole: the page where the file's bytes
+            // end and zeroes begin is made here, the rest of the file's pages
+            // come from the cache.
+            const bool tailPage = ph.memorySize > ph.fileSize && (fileEndVa & (PAGE_SIZE - 1)) != 0;
+            const uint64_t fileMapEnd = tailPage ? alignDown(fileEndVa, PAGE_SIZE) : alignUp(fileEndVa, PAGE_SIZE);
+            if (fileMapEnd > mappedStart &&
+                !proc->mmapAddFileRegion(mappedStart, fileMapEnd - mappedStart, prot, src.fd,
+                                         ph.offset - pageOffset, fileStop, false)) {
+                return false;
+            }
+            if (memEndVa > fileMapEnd && !proc->mmapAddRegion(fileMapEnd, memEndVa - fileMapEnd, prot)) {
+                return false;
+            }
+            if (tailPage) {
+                const uint64_t phys = PMM::AllocFrame();
+                if (!phys) {
+                    return false;
+                }
+                uint8_t* dst = reinterpret_cast<uint8_t*>(VMM::PhysToVirt(phys));
+                memset(dst, 0, PAGE_SIZE);
+                const uint64_t from = fileMapEnd < segmentStart ? segmentStart : fileMapEnd;
+                if (fileEndVa > from &&
+                    !src.read(ph.offset + (from - segmentStart), dst + (from - fileMapEnd), fileEndVa - from)) {
+                    PMM::FreeFrame(phys);
+                    return false;
+                }
+                MmLockGuard mm(proc->mmLock());
+                VMM::MapRangeInto(pageTable, fileMapEnd, phys, 1, elfFlags);
+            }
+            continue;
+        }
 
         for (uint64_t done = 0; done < pages;) {
             uint64_t run = pages - done < kSegmentRunPages ? pages - done : kSegmentRunPages;

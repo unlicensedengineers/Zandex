@@ -174,6 +174,7 @@ void Process::sendSignal(int sig, const SignalInfo* info) {
         signalHandler.info[sig] = info ? *info : SignalInfo{SI_KERNEL, 0, 0, 0, 0};
     }
     __atomic_or_fetch(&signalHandler.pending, bit, __ATOMIC_SEQ_CST);
+    if (sig == SIGKILL && killSentMs == 0) killSentMs = time_get_uptime_ms() | 1;
     if (state == ProcessState::Blocked) {
         Scheduler::get().wakeProcess(this);
         return;
@@ -203,6 +204,15 @@ void Process::dieOfSignal(int sig) {
             con.drawNumber(si.pid);
         }
         con.drawText("\n");
+    }
+    // A crash signal (an abort(), a failed CHECK, a fault a handler passed on):
+    // where the thread was, as the hang report shows it (its syscall, the user
+    // rip and the return addresses on its stack), since no exception report
+    // comes for it.
+    if (sig == SIGQUIT || sig == SIGILL || sig == SIGTRAP || sig == SIGABRT || sig == SIGBUS ||
+        sig == SIGFPE || sig == SIGSEGV || sig == 31 /* SIGSYS */) {
+        const ProcessContext& user = *getContext();   // the registers it returns to
+        logStuckState(time_get_uptime_ms(), user.rip, user.rsp);
     }
     // A fatal signal kills the whole process, not just this thread.
     if (isThread()) {

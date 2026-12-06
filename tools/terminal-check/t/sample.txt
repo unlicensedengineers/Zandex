@@ -1,0 +1,6 @@
+Plain ASCII, then the rest of the world:
+café naïve Łódź — Ελληνικά Русский
+中文 你好，世界 | 日本語 こんにちは | 한국어 안녕
+symbols ✓ → ⌘ ★ ♥ | maths ∀x∈ℝ ∑ ∞ | emoji 😀 🚀 📁
+	int main() { return 0; }  // 注释 after a tab
+no font: ͸ | combining: é | Այբ ქართ ภาษาไทย

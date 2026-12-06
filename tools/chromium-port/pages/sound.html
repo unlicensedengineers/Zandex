@@ -1,0 +1,42 @@
+<!doctype html>
+<title>sound</title>
+<style>body { font: 16px sans-serif; margin: 16px; }</style>
+<p id="s">starting</p>
+<video id="v" src="media/tone880.mp4" width="320" playsinline></video>
+<script>
+// Sound check (run-sound.sh): a 440 Hz Web Audio tone for 2 s, the 3 s
+// H.264 + AAC video with an 880 Hz tone, the 2 s 660 Hz MP3, with gaps.
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const log = m => { document.getElementById('s').textContent = m; console.log('sound: ' + m); };
+const ended = el => new Promise(r => el.addEventListener('ended', r, { once: true }));
+async function run() {
+  try {
+    const ctx = new AudioContext();
+    await ctx.resume();
+    log('webaudio at ' + ctx.sampleRate + ' Hz, base latency ' + ctx.baseLatency);
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = 440; g.gain.value = 0.5;
+    o.connect(g).connect(ctx.destination);
+    o.start(); await sleep(2000); o.stop();
+    await sleep(1000);
+    const v = document.getElementById('v');
+    await v.play();
+    log('video playing');
+    await ended(v);
+    const q = v.getVideoPlaybackQuality();
+    log('video ended: ' + q.totalVideoFrames + ' frames, ' + q.droppedVideoFrames + ' dropped, ' + v.videoWidth + 'x' + v.videoHeight);
+    await sleep(1000);
+    const a = new Audio('media/tone660.mp3');
+    await a.play();
+    log('mp3 playing');
+    await ended(a);
+    log('mp3 ended');
+    await sleep(500);
+    log('done');
+  } catch (e) {
+    log('error ' + e);
+  }
+  document.title = 'sound done';
+}
+run();
+</script>

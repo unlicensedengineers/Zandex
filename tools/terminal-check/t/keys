@@ -1,0 +1,9 @@
+#!/bin/bash
+# What the keys send. The check presses Up, Up, Home, Enter, F2, Shift+Up.
+printf '\033[?1h'; /t/tty-helper read application-up 3
+printf '\033[?1l'; /t/tty-helper read normal-up 3
+/t/tty-helper read home 3
+/t/tty-helper read enter 1
+/t/tty-helper read f2 3
+printf '\033[?1h'; /t/tty-helper read shift-up 6; printf '\033[?1l'
+echo "TCHECK keys done" > /dev/console

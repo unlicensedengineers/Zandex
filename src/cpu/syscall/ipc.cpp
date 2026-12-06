@@ -545,7 +545,7 @@ uint64_t Syscall::sys_window_attach_surface(uint64_t windowHandle, uint64_t surf
     auto* surface = reinterpret_cast<SurfaceObject*>(
         current->getHandleObject(surfaceHandle, HandleType::Surface, HandleRightRead)
     );
-    if (!window || !surface) {
+    if (!window || !surface || window->isGone()) {
         return static_cast<uint64_t>(-1);
     }
 
@@ -643,8 +643,13 @@ uint64_t Syscall::sys_window_resize(uint64_t windowId, uint64_t width, uint64_t 
 uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_t maxXY, uint64_t maxWidth,
                                      uint64_t maxHeight) {
     Process* current = Scheduler::get().getCurrentProcess();
-    if (current && (action == static_cast<uint64_t>(WindowControlAction::RequestFullscreen) ||
-                    action == static_cast<uint64_t>(WindowControlAction::RequestWindowed))) {
+    const bool ownerAction = action == static_cast<uint64_t>(WindowControlAction::RequestFullscreen) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestWindowed) ||
+                             action == static_cast<uint64_t>(WindowControlAction::PopupPlace) ||
+                             action == static_cast<uint64_t>(WindowControlAction::PopupShow) ||
+                             action == static_cast<uint64_t>(WindowControlAction::PopupHide) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestMinimize);
+    if (current && ownerAction) {
         // A program asks for (or leaves) fullscreen on a window of its own; the
         // compositor sees the request in the window's state and carries it out.
         // `windowId` is then the program's handle to its window (the compositor
@@ -657,7 +662,20 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
         if (!window) {
             return static_cast<uint64_t>(-1);
         }
-        return IPCManager::get().controlWindow(window->getID(), static_cast<WindowControlAction>(action), 0, 0, 0, 0)
+        // Popups: their owner's own business; RequestMinimize is a Minimize.
+        WindowControlAction what = static_cast<WindowControlAction>(action);
+        if (what == WindowControlAction::RequestMinimize) {
+            what = WindowControlAction::Minimize;
+        }
+        const bool popupAction = what == WindowControlAction::PopupPlace || what == WindowControlAction::PopupShow ||
+                                 what == WindowControlAction::PopupHide;
+        if (popupAction && (window->getFlags() & WindowFlagPopup) == 0) {
+            return static_cast<uint64_t>(-1);
+        }
+        const int32_t px = static_cast<int32_t>(static_cast<uint32_t>(maxXY));
+        const int32_t py = static_cast<int32_t>(static_cast<uint32_t>(maxXY >> 32));
+        return IPCManager::get().controlWindow(window->getID(), what, px, py, static_cast<int32_t>(maxWidth),
+                                               static_cast<int32_t>(maxHeight))
             ? 0 : static_cast<uint64_t>(-1);
     }
     if (!isCompositorProcess(current)) {
@@ -686,6 +704,56 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
     return IPCManager::get().controlWindow(windowId, static_cast<WindowControlAction>(action), x, y, width, height)
         ? 0
         : static_cast<uint64_t>(-1);
+}
+
+uint64_t Syscall::sys_window_share(uint64_t op, uint64_t arg) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) {
+        return syscall_error(SysErrInvalid);
+    }
+    if (op == static_cast<uint64_t>(WindowShareOp::Id)) {
+        auto* window = reinterpret_cast<WindowObject*>(current->getHandleObject(arg, HandleType::Window));
+        if (!window || window->isGone()) {
+            return syscall_error(SysErrBadFile);
+        }
+        return window->getID();
+    }
+    if (op != static_cast<uint64_t>(WindowShareOp::OpenForDrawing)) {
+        return syscall_error(SysErrInvalid);
+    }
+    WindowObject* window = IPCManager::get().lookupWindow(arg);
+    if (!window || window->isGone()) {
+        return syscall_error(SysErrNoEntry);
+    }
+    // The owner's process, or one it started (at any depth).
+    Process* owner = Scheduler::get().getProcessByPID(window->getOwnerPID());
+    const uint32_t ownerGroup = owner ? owner->getGroupPID() : window->getOwnerPID();
+    uint32_t pid = current->getGroupPID();
+    bool allowed = false;
+    for (int depth = 0; depth < 32 && pid != 0; depth++) {
+        if (pid == ownerGroup) {
+            allowed = true;
+            break;
+        }
+        Process* process = Scheduler::get().getProcessByPID(pid);
+        if (!process) {
+            break;
+        }
+        Process* leader = Scheduler::get().getProcessByPID(process->getGroupPID());
+        pid = (leader ? leader : process)->getParentPID();
+    }
+    if (!allowed) {
+        return syscall_error(SysErrPermission);
+    }
+    window->retain();
+    const uint64_t handle = current->allocateHandle(HandleType::Window, HandleRightWrite, window,
+                                                    retainWindowDrawingHandle, releaseWindowDrawingHandle);
+    if (handle == static_cast<uint64_t>(-1)) {
+        window->release();
+        return syscall_error(SysErrNoMemory);
+    }
+    current->setHandleCloseOnExec(handle, true);
+    return handle;
 }
 
 // The compositor hands pointer input to the window under the pointer, in
@@ -768,7 +836,7 @@ uint64_t Syscall::sys_queue_send(uint64_t handle, uint64_t messagePtr, uint64_t 
 
     IPCMessageHeader header {};
     header.id = message.id;
-    header.senderPID = current->getPID();
+    header.senderPID = current->getGroupPID();
     header.flags = message.flags;
     header.reserved = 0;
     header.size = message.size;
@@ -927,7 +995,7 @@ uint64_t Syscall::sys_queue_request(
 
     IPCMessageHeader header {};
     header.id = requestID;
-    header.senderPID = current->getPID();
+    header.senderPID = current->getGroupPID();
     header.flags = request.flags | IPCMessageFlagRequest;
     header.reserved = 0;
     header.size = request.size;

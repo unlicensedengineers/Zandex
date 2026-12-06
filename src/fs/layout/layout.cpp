@@ -53,6 +53,9 @@ constexpr Moved kMoved[] = {
     {"/bin/notepad", "/Apps/Notepad/notepad.app", false},
     {"/bin/netsurf", "/Apps/NetSurf/netsurf.app", false},
     {"/opt/ladybird", "/Apps/Ladybird/stuff", false},
+    // Not a moved path: scripts everywhere start with "#!/usr/bin/env NAME"
+    // (every npm package's command), and env is in /bin.
+    {"/usr/bin/env", "/bin/env", false},
 };
 
 int gAliases = 0;
@@ -111,6 +114,13 @@ void Layout::mountSystemTrees(void* initrd, size_t initrdSize, bool installedRoo
         if (!(rootFs && !rootFs->isReadOnly() && vfs.mkdir("/Users", 0755) == 0)) {
             vfs.mount(VFS::newMountDirectory(), "/Users", true);
         }
+    }
+
+    // There is no procfs, but Linux programs expect the directory: Chromium's
+    // GPU process stops at start when open("/proc") fails (sandbox_linux.cc's
+    // proc_fd check, even without the sandbox), as on an installed disk.
+    if (!exists("/proc")) {
+        vfs.mount(VFS::newMountDirectory(), "/proc", true);
     }
 }
 

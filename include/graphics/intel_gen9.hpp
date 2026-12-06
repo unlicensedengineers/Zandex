@@ -5,6 +5,7 @@
 #include <graphics/framebuffer.hpp>
 #include <graphics/intel_gen9_logic.hpp>
 #include <graphics/intel_gen9_render_logic.hpp>
+#include <graphics/intel_gen12_logic.hpp>
 
 // Intel HD Graphics 530 / Skylake (Gen9) integrated GPU support.
 //
@@ -30,6 +31,14 @@
 // graphics-compositor asks for it (the Display syscall), it draws into two
 // scanout buffers and plane A flips between them at vertical blank.
 // Not yet: modesetting.
+//
+// The same driver also recognises the Gen12 (Xe-LP) integrated GPUs: Tiger
+// Lake, Rocket Lake, Alder Lake and Raptor Lake (intel_gen12_logic.hpp,
+// intel_gen12.cpp). Every Gen9 path is unchanged; where Gen12 differs the
+// code branches on isGen12(). At boot a Gen12 part is only read and logged.
+// gpu-test's experiments drive it as they drive Gen9; presentation and the
+// DRM node (anything a program can reach without gpu-test) stay off on Gen12
+// unless iboot.cfg has i915=gen12 (gen12Allowed()).
 
 class Process;
 
@@ -198,6 +207,20 @@ public:
     bool isPresent() const { return deviceFound; }
 
     const Gen9DeviceInfo* deviceInfo() const { return info; }
+    // Gen12 (Xe-LP) parts: their table entry (deviceInfo() then describes
+    // it in Gen9's terms, with Gen9Gt::Unknown).
+    bool isGen12() const { return gen12 != nullptr; }
+    // Whether the engine is there to use: always on Gen9; on Gen12 the video
+    // engine may be fused off (or its power well may not wake).
+    bool engineUsable(EngineId id) const;
+    const Gen12DeviceInfo* gen12Device() const { return gen12; }
+    // Whether programs may use the GPU (the DRM node, presentation): always
+    // on Gen9; on Gen12 only with i915=gen12 in the boot configuration,
+    // until the gpu-test experiments have been run on such a machine.
+    bool gen12Allowed();
+    // Gen12's fuses (DSS and EUs), read once under forcewake; nullptr if the
+    // GPU cannot be woken or this is not Gen12.
+    const Gen12Sseu* topology12();
     // The PCI revision id (I915_PARAM_REVISION).
     uint8_t pciRevision() const { return static_cast<uint8_t>(readConfig32(0x08) & 0xFF); }
     // Its configuration space (for /sys).
@@ -443,6 +466,45 @@ private:
     bool deviceFound = false;
     bool initialized = false;
 
+    // Gen12 (intel_gen12.cpp).
+    const Gen12DeviceInfo* gen12 = nullptr;
+    Gen9DeviceInfo gen12Shell = {};     // what deviceInfo() returns for it
+    uint32_t gen12Engines = 0;          // GEN12_HAS_*: the platform's, less what the media fuse removes
+    bool gen12MediaFuseRead = false;
+    uint32_t gen12FwDomains = 0;        // FW_*: woken by forcewakeWake
+    int gen12Gate = -1;                 // gen12Allowed: -1 not read yet
+    Gen12Sseu gen12Sseu = {};
+    Ppgtt* gen12IdleVm = nullptr;       // the PPGTT of experiments without one (Gen12 has only 4-level contexts)
+    uint32_t gen12CcidTag = 0;
+    Workaround gen12ContextWa[kEngineCount][kGen12MaxWorkarounds] = {};
+    uint32_t gen12ContextWaCount[kEngineCount] = {};
+    uint32_t gen12ContextWaLoad[kEngineCount][kGen12MaxWorkarounds] = {};   // what the LRI loads
+    uint32_t gen12IndirectBytes[kEngineCount] = {};   // each context's INDIRECT_CTX batch
+    bool gen12SseuRead = false;
+    const Ppgtt* gen12ScratchVm();
+    void configureGen12Engines();
+    void logGen12Diagnostics();
+    void logGen12Fuses();
+    bool gen12ForcewakeWake();
+    void gen12ForcewakeRelease();
+    bool gen12ResetEngine(EngineState& e);
+    void gen12EnableExeclists(EngineState& e);
+    void gen12WriteElsp(EngineState& e, uint64_t descriptor);
+    uint32_t gen12DrainCsb(EngineState& e);
+    bool gen12EnableInterrupts();
+    void gen12DisableInterrupts();
+    void gen12HandleInterrupt();
+    // The register state and the two workaround batch pages of a context
+    // image (from the default image when `fromDefault`, else restore-inhibited).
+    void gen12BuildContext(EngineState& e, GpuBuffer* image, GpuBuffer* ring, uint32_t ringBytes, uint32_t head,
+                           uint32_t tail, uint64_t pml4, bool fromDefault);
+    bool gen12PrepareRendering();
+    void gen12ApplyEngineWorkarounds(EngineState& e);
+    uint32_t* gen12EmitDefaultContext(EngineState& e, uint32_t* cs);
+    void gen12VerifyContextWorkarounds(EngineState& e);
+    void gen12ProgramPat();
+    uint32_t gen12TimestampFrequency();
+
     uint8_t bus = 0;
     uint8_t device = 0;
     uint8_t function = 0;
@@ -494,6 +556,11 @@ private:
         uint32_t csbRead = CSB_ENTRIES - 1;  // the last status buffer entry read (drainCsb)
         bool csbIdle = true;               // its last event was a switch to idle
         uint64_t idleEvents = 0;           // switches to idle read so far
+        // Gen12 (configureGen12Engines).
+        uint8_t engineClass = 0;           // RENDER_CLASS, COPY_ENGINE_CLASS, VIDEO_DECODE_CLASS
+        uint8_t instance = 0;
+        uint32_t waBbPage = 0;             // the INDIRECT_CTX page in the image (0: Gen9, none)
+        bool present = true;               // not fused off
     };
     EngineState engines[kEngineCount] = {
         {"render", RENDER_RING_BASE, GRDOM_RENDER, kGen9RcsOffsets, 22 * GTT_PAGE_SIZE, RCS_IRQ_SHIFT, 0,

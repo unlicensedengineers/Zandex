@@ -247,8 +247,18 @@ void PMM::Initialize(const MemoryMap& map, uint64_t kernelBase, uint64_t kernelS
     g_mmapReservation = {0, 0, "memory map"};
     g_bitmapReservation = {0, 0, "bitmap"};
 
+    // Track frames up to the end of the highest region that can hold RAM.
+    // Reserved, unusable and MMIO ranges above it are never handed out, and
+    // counting them was costly: QEMU with -cpu max reports a reserved range up
+    // to 1 TiB, which made the bitmap and refcount table 544 MiB of a 4 GiB
+    // guest and every failed search scan 32 MiB of set bits under the lock.
     uint64_t highestAddr = 0;
     for (uint64_t i = 0; i < map.count; i++) {
+        const MemoryType type = map.regions[i].type;
+        if (type == MemoryType::Reserved || type == MemoryType::Unusable ||
+            type == MemoryType::MmioRegion) {
+            continue;
+        }
         uint64_t end = map.regions[i].end();
         if (end > highestAddr) {
             highestAddr = end;

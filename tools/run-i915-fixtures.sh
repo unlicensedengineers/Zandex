@@ -26,3 +26,12 @@ printf 'building i915 fixture tests with %s\n' "$CXX"
 
 printf 'running i915 fixture tests\n'
 "$BIN"
+
+# The Gen12 (Xe-LP: Tiger Lake .. Raptor Lake) tables and logic
+# (include/graphics/intel_gen12_logic.hpp) against values copied from Linux.
+GEN12_SRC="$ROOT/tools/i915-fixtures/gen12_fixture_tests.cpp"
+GEN12_BIN="$BUILD_DIR/gen12_fixture_tests"
+printf 'building Gen12 fixture tests with %s\n' "$CXX"
+"$CXX" -std=c++23 -O2 -Wall -Wextra -I"$ROOT/include" "$GEN12_SRC" -o "$GEN12_BIN"
+printf 'running Gen12 fixture tests\n'
+"$GEN12_BIN"

@@ -432,6 +432,8 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_set_unix_time(arg1);
         case WindowPostEvent:
             return sys_window_post_event(arg1, arg2);
+        case WindowShare:
+            return sys_window_share(arg1, arg2);
         case KernelLog:
             return sys_kernel_log(arg1, arg2);
         case GpuTest:
@@ -598,6 +600,32 @@ bool Syscall::isValidUserPointer(uint64_t ptr, size_t size) {
     return true;
 }
 
+// Whether the program may write [ptr, ptr + size): its mmap region's
+// protection where one holds the page (protection 0 is read and write), else
+// the page table entry (writable, or copy-on-write). A syscall writing into a
+// read-only page then fails with EFAULT, as on Linux, instead of faulting in
+// the kernel (CR0.WP): Chromium checks that its protected memory is read-only
+// with getrlimit() into it. Pages in 2 MiB mappings are taken as writable.
+bool Syscall::isWritableUserRange(uint64_t ptr, size_t size) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current || size == 0) return true;
+    PageTable* pml4 = current->getPageTable();
+    const uint64_t lastPage = (ptr + size - 1) & ~0xFFFULL;
+    for (uint64_t page = ptr & ~0xFFFULL;; page += PAGE_SIZE) {
+        uint64_t prot = 0;
+        if (current->mmapRegionProt(page, &prot)) {
+            if (prot & MemoryProtNone) return false;
+            const uint64_t access = prot & (MemoryProtRead | MemoryProtWrite | MemoryProtExecute);
+            if (access != 0 && !(access & MemoryProtWrite)) return false;
+        } else if (pml4) {
+            const uint64_t leaf = VMM::LeafEntryIn(pml4, page);
+            if ((leaf & Present) && !(leaf & ReadWrite) && !(leaf & kCowPage)) return false;
+        }
+        if (page == lastPage) break;
+    }
+    return true;
+}
+
 bool Syscall::copyFromUser(void* dest, uint64_t src, size_t size) {
     if (size == 0) {
         return true;
@@ -618,7 +646,7 @@ bool Syscall::copyToUser(uint64_t dest, const void* src, size_t size) {
     if (size == 0) {
         return true;
     }
-    if (!src || !isValidUserPointer(dest, size)) {
+    if (!src || !isValidUserPointer(dest, size) || !isWritableUserRange(dest, size)) {
         return false;
     }
 

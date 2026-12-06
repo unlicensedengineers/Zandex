@@ -1,0 +1,31 @@
+expect rl> 
+# Ctrl+A, Ctrl+E
+send hello world\x01X\x05!\r
+expect LINE[Xhello world!]
+expect rl> 
+# Up recalls it
+send \e[A\r
+expect LINE[Xhello world!]
+expect rl> 
+# Ctrl+W twice
+send one two three\x17\x17four\r
+expect LINE[one four]
+expect rl> 
+# Left twice, insert
+send abc\e[D\e[Dx\r
+expect LINE[axbc]
+expect rl> 
+# Tab completes
+send nin\t\r
+expect LINE[ninja ]
+expect rl> 
+# Ctrl+R searches the history
+send \x12one\r
+expect LINE[one four]
+expect rl> 
+# Alt+B, Alt+D: a word back, delete a word
+send keep drop\ebgone \ed\r
+expect LINE[keep gone ]
+expect rl> 
+send \x04
+expect RL_EOF

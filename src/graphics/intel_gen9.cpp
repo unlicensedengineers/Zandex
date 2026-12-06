@@ -63,7 +63,8 @@ bool IntelGen9Driver::detectDevice() {
                 }
                 const uint16_t devId = pci.readConfig16(0, b, d, f, PCI_DEVICE_ID_REG);
                 const Gen9DeviceInfo* match = lookupDevice(vendor, devId);
-                if (!match) {
+                const Gen12DeviceInfo* match12 = match ? nullptr : lookupGen12Device(vendor, devId);
+                if (!match && !match12) {
                     continue;
                 }
                 // Confirm it really is a display controller before claiming it.
@@ -74,7 +75,14 @@ bool IntelGen9Driver::detectDevice() {
                 bus = static_cast<uint8_t>(b);
                 device = d;
                 function = f;
-                info = match;
+                if (match12) {
+                    gen12 = match12;
+                    gen12Shell = {match12->deviceId, Gen9Gt::Unknown, false, match12->name};
+                    info = &gen12Shell;
+                    configureGen12Engines();
+                } else {
+                    info = match;
+                }
                 deviceFound = true;
                 return true;
             }
@@ -119,8 +127,11 @@ bool IntelGen9Driver::mapBars() {
     const uint64_t wc = Present | ReadWrite | NoExecute | WriteCombine;
     ggc = decodeGgc(readConfig16(PCI_GGC));
     if (ggc.gsmBytes != 0) {
+        // Gen11+ drops GTT writes wider than 64 bits, which a write-combining
+        // buffer makes, so i915 maps the GSM uncached there
+        // (intel_ggtt.c needs_wc_ggtt_mapping).
         const uint64_t gsmPhys = gttmmadr + GSM_OFFSET_IN_BAR0;
-        VMM::MapRange(gsmPhys, gsmPhys, ggc.gsmBytes / PAGE_SIZE, wc);
+        VMM::MapRange(gsmPhys, gsmPhys, ggc.gsmBytes / PAGE_SIZE, isGen12() ? flags : wc);
         gsm = reinterpret_cast<volatile uint64_t*>(gsmPhys);
         gttEntries = static_cast<uint32_t>(ggc.gsmBytes / sizeof(uint64_t));
     }
@@ -140,8 +151,9 @@ bool IntelGen9Driver::recoverDisplayMode(iFramebuffer& fallback) {
     const uint32_t pipeSrcsz = readReg(REG_PIPE_SRCSZ_A);
     const uint32_t planeSurf = readReg(REG_PLANE_SURF_A);
 
+    // PLANE_STRIDE's field is 12 bits from display version 11.
     display = interpretPlane(planeCtl, planeStride, pipeSrcsz, planeSurf,
-                             fbW, fbH, fbStride);
+                             fbW, fbH, fbStride, isGen12() ? GEN12_PLANE_STRIDE_MASK : 0x3FF);
     if (!display.valid) {
         return false;
     }
@@ -183,6 +195,10 @@ constexpr uint32_t MSR_PAT = 0x277;
 } // namespace
 
 void IntelGen9Driver::logDiagnostics() {
+    if (isGen12()) {
+        logGen12Diagnostics();
+        return;
+    }
     Console::get().drawText("[i915] pci");
     const uint16_t ggc = readConfig16(PCI_GGC);
     logValue("GGC", ggc);
@@ -242,7 +258,7 @@ bool IntelGen9Driver::initialize(iFramebuffer& fallback) {
         return false;
     }
 
-    Console::get().drawText("[i915] Intel Gen9 GPU: ");
+    Console::get().drawText(isGen12() ? "[i915] Intel Gen12 (Xe-LP) GPU: " : "[i915] Intel Gen9 GPU: ");
     Console::get().drawText(info ? info->name : "unknown");
     Console::get().drawText("\n[i915] PCI ");
     Console::get().drawHex(bus);

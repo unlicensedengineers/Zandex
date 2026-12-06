@@ -138,8 +138,12 @@ void HandleTable::closeAllFiles() {
     for (int c = 0; c < MaxChunks; c++) {
         if (!chunks[c]) continue;
         for (int i = 0; i < ChunkSlots; i++) {
-            if (chunks[c][i].type == HandleType::File) {
-                close(encodeHandle(HandleType::File, c * ChunkSlots + i));
+            // Everything a file descriptor can be: a socket kept until the
+            // parent's wait() left its peer without EOF, and Chromium waits
+            // only after that EOF (its GPU process's crash went unnoticed).
+            const HandleType type = chunks[c][i].type;
+            if (type == HandleType::File || type == HandleType::Pipe || type == HandleType::Socket) {
+                close(encodeHandle(type, c * ChunkSlots + i));
             }
         }
     }

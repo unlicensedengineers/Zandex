@@ -1,0 +1,5 @@
+#!/bin/bash
+# A curses program in the window; its keys go to the log by name.
+printf '\033[2J\033[H\033[48;2;10;200;30m    \033[m\n'
+NC_DEMO_LOG=/dev/console /t/nc-demo
+echo "TCHECK demo exit=$?" > /dev/console

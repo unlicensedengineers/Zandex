@@ -132,6 +132,12 @@ public:
 
     void retain();
     void release();
+    // Owner handles (made by WindowCreate, copied by fork or dup) keep the
+    // window listed; when the last goes it leaves the screen even while a
+    // drawing handle (WindowShare) still holds the object.
+    void retainOwner();
+    void releaseOwner();
+    bool isGone() const { return gone; }
 
     uint64_t getID() const { return id; }
     uint32_t getOwnerPID() const { return ownerPID; }
@@ -166,6 +172,8 @@ private:
     uint32_t ownerPID;
     uint32_t flags;
     uint32_t refCount;
+    uint32_t ownerRefs;
+    bool gone;
     uint32_t state;
     uint32_t zOrder;
     int32_t x;
@@ -346,6 +354,8 @@ void retainSurfaceHandle(void* object);
 void releaseSurfaceHandle(void* object);
 void retainWindowHandle(void* object);
 void releaseWindowHandle(void* object);
+void retainWindowDrawingHandle(void* object);
+void releaseWindowDrawingHandle(void* object);
 void retainMessageQueueHandle(void* object);
 void releaseMessageQueueHandle(void* object);
 void retainServiceHandle(void* object);

@@ -1,0 +1,35 @@
+# xterm in application keypad mode (what the entry's smkx turns on).
+expect nc-demo  30x100  colours 256
+expect ready
+send \eOA
+expect key=UP
+send \eOB
+expect key=DOWN
+send \eOD
+expect key=LEFT
+send \eOC
+expect key=RIGHT
+send \eOQ
+expect key=F2
+send \e[5~
+expect key=PGUP
+send \e[6~
+expect key=PGDN
+send \eOH
+expect key=HOME
+send \eOF
+expect key=END
+send \e[3~
+expect key=DELETE
+send \x7f
+expect key=BACKSPACE
+send s
+expect scrolled line 12
+send i
+expect inserted
+send d
+wait 200
+resize 20 90
+expect nc-demo  20x90
+send q
+expect DEMO_DONE

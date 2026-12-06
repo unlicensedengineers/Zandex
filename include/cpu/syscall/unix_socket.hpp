@@ -38,6 +38,8 @@ uint64_t sendMsg(UnixSocket* socket, uint64_t messagePtr, uint64_t flags);
 uint64_t recvMsg(UnixSocket* socket, uint64_t messagePtr, uint64_t flags);
 
 int16_t poll(void* object, int16_t events);
+// FIONREAD: the bytes queued for reading (a record socket: the next record's).
+uint64_t readableBytes(void* object);
 bool isNonBlocking(void* object);
 void setNonBlocking(void* object, bool nonBlocking);
 

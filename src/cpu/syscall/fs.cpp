@@ -19,6 +19,7 @@
 
 extern int16_t pollSocketHandle(void* object, uint32_t rights, int16_t events);
 extern const void* socketWaitChannel(void* object, int16_t events);
+extern uint64_t socketReadableBytes(void* object);
 extern bool socketIsNonBlocking(void* object);
 extern void socketSetNonBlocking(void* object, bool nonBlocking);
 
@@ -142,6 +143,7 @@ struct PipeEndpoint {
     PipeObject* pipe;
     bool writeEnd;
     bool nonBlock;   // O_NONBLOCK: read/write return -EAGAIN instead of blocking
+    bool readWrite = false;   // a FIFO opened O_RDWR: both ends in one (writeEnd is false)
 };
 
 // Internal sentinels returned by pipeRead/pipeWrite through the int64_t ops ABI.
@@ -151,7 +153,7 @@ struct PipeEndpoint {
 // real byte count.
 constexpr int64_t kPipeErrAgain = -static_cast<int64_t>(SysErrAgain);   // -11 (EAGAIN)
 constexpr int64_t kPipeErrIntr = -static_cast<int64_t>(SysErrInterrupted);   // -4: a signal to act on
-constexpr int64_t kPipeErrPipe = -static_cast<int64_t>(SysErrPipe);     // -29 (EPIPE)
+constexpr int64_t kPipeErrPipe = -static_cast<int64_t>(SysErrBrokenPipe);   // -32 (EPIPE; 29, SysErrPipe, is ESPIPE, which this used to report)
 
 // Named-FIFO registry: all opens of the same on-disk FIFO (identified by its
 // filesystem + inode) share one PipeObject ring buffer, so a writer and reader
@@ -606,6 +608,12 @@ int16_t pollPipe(PipeEndpoint* endpoint, int16_t events) {
 
     PipeObject* pipe = endpoint->pipe;
     int16_t revents = 0;
+    if (endpoint->readWrite) {
+        // It is its own reader and writer, so neither end is ever closed.
+        if ((events & kPollIn) && pipe->size > 0) revents |= kPollIn;
+        if ((events & kPollOut) && pipe->size < kPipeBufferSize) revents |= kPollOut;
+        return revents;
+    }
     if (endpoint->writeEnd) {
         if (pipe->readOpen == 0) {
             revents |= kPollErr;
@@ -740,11 +748,12 @@ int pipeClose(VNode* node) {
 
     PipeObject* pipe = endpoint->pipe;
     if (pipe) {
-        if (endpoint->writeEnd) {
+        if (endpoint->writeEnd || endpoint->readWrite) {
             if (pipe->writeOpen > 0) {
                 pipe->writeOpen--;
             }
-        } else if (pipe->readOpen > 0) {
+        }
+        if (!endpoint->writeEnd && pipe->readOpen > 0) {
             pipe->readOpen--;
         }
 
@@ -810,7 +819,7 @@ int64_t pipeRead(VNode* node, void* buffer, uint64_t size, uint64_t) {
 
 int64_t pipeWrite(VNode* node, const void* buffer, uint64_t size, uint64_t) {
     PipeEndpoint* endpoint = pipeEndpoint(node);
-    if (!endpoint || !endpoint->writeEnd || !buffer) {
+    if (!endpoint || !(endpoint->writeEnd || endpoint->readWrite) || !buffer) {
         return -1;
     }
     if (size == 0) {
@@ -1070,7 +1079,10 @@ uint64_t openFifo(Process* current, VNode* fifoNode, uint64_t flags) {
     const bool wantRead = (access != kOpenWriteOnly);  // RO or RW
     const bool nonBlock = (flags & kOpenNonBlock) != 0;
 
-    auto* endpoint = new PipeEndpoint { pipe, wantWrite && !wantRead, nonBlock };
+    // O_RDWR is one endpoint that reads and writes (Linux allows it; make's and
+    // Ninja's FIFO jobserver open theirs that way). It counted as a writer but
+    // could not write, and its close never gave the writer count back.
+    auto* endpoint = new PipeEndpoint { pipe, wantWrite && !wantRead, nonBlock, wantWrite && wantRead };
     VNode* node = new VNode(nullptr, fifoNode->getInode(), FileType::Pipe);
     if (!endpoint || !node) {
         delete endpoint;
@@ -1217,13 +1229,13 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
                 return total > 0 ? total : syscall_error(SysErrInterrupted);
             }
             if (written == kPipeErrPipe) {
-                return total > 0 ? total : syscall_error(SysErrPipe);
+                return total > 0 ? total : syscall_error(SysErrBrokenPipe);
             }
             if (total > 0) {
                 return total;
             }
             if (node && node->getType() == FileType::Pipe) {
-                return syscall_error(SysErrPipe);
+                return syscall_error(SysErrBrokenPipe);
             }
             if (node && node->getType() == FileType::Directory) {
                 return syscall_error(SysErrIsDirectory);
@@ -2027,9 +2039,29 @@ uint64_t Syscall::sys_fsync(uint64_t handle) {
     return node->ops->fsync(node) == 0 ? 0 : syscall_error(SysErrInvalid);
 }
 
+namespace {
+// A copy of one of the console's own descriptors (0-2 with no handle behind
+// them): a handle on /dev/console, which reads and writes the same console.
+uint64_t duplicateConsole(Process* current, bool closeOnExec) {
+    FileDescriptor* fd = nullptr;
+    if (VFS::get().open("/dev/console", kOpenReadWrite, &fd, 0666) != 0 || !fd) {
+        return syscall_error(SysErrBadFile);
+    }
+    const uint64_t handle = current->allocateFD(fd, fileRightsFromOpenFlags(kOpenReadWrite), closeOnExec);
+    if (handle == static_cast<uint64_t>(-1)) {
+        VFS::get().close(fd);
+        return syscall_error(SysErrTooManyFiles);
+    }
+    return handle;
+}
+}
+
 uint64_t Syscall::sys_dup(uint64_t handle) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
+    if (handle <= 2 && !current->getHandle(HandleTable::encodeHandle(HandleType::File, static_cast<int>(handle)))) {
+        return duplicateConsole(current, false);
+    }
 
     // Bare stdio fds 0/1/2 map to encoded File handles in the reserved slots
     // (mirrors sys_write/sys_seek/sys_ioctl/sys_fcntl). Without this, dup() of an
@@ -2285,15 +2317,20 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
     }
 
     if (!current->getHandle(handle)) {
-        // The console's own descriptors (no handle behind them): open for
-        // reading and writing, never close-on-exec, flags accepted. Node.js
-        // records every stdio descriptor's flags at start and aborts without.
+        // The console's own descriptors (no handle behind them) are open
+        // descriptors like any other: flags can be read and set (the console
+        // is never close-on-exec), and a copy is a handle on /dev/console.
+        // Node.js reads every stdio descriptor's flags at start and clears
+        // close-on-exec on what a child inherits; bash saves a descriptor with
+        // F_DUPFD before a redirection once F_GETFD says it is open.
         if (handle <= 2) {
             switch (command) {
                 case kFcntlGetFL: return kOpenReadWrite;
                 case kFcntlGetFD:
                 case kFcntlSetFD:
                 case kFcntlSetFL: return 0;
+                case kFcntlDupFD: return duplicateConsole(current, false);
+                case kFcntlDupFDCloExec: return duplicateConsole(current, true);
                 default: break;
             }
         }
@@ -2315,8 +2352,18 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
             return 0;
         case kFcntlGetFL: {
             // The kernel does not track general per-fd status flags, but pipes,
-            // FIFOs and sockets honor O_NONBLOCK, so report it for those.
+            // FIFOs and sockets honor O_NONBLOCK, so report it for those. A
+            // file reports the access mode it was opened with (Chromium checks
+            // that a read-only shared memory descriptor is O_RDONLY).
             uint64_t flags = kOpenReadWrite;
+            // Only files opened by path keep their open flags; pipes, eventfds,
+            // dma-bufs and the like are made with other flags and stay O_RDWR.
+            if (HandleEntry* entry = current->getHandle(handle); entry && entry->type == HandleType::File &&
+                !pipeEndpointFromHandle(current, handle)) {
+                if (FileDescriptor* fd = current->getFD(handle); fd && fd->getPath()[0] == '/') {
+                    flags = static_cast<uint64_t>(fd->getFlags()) & kOpenAccessModeMask;
+                }
+            }
             if (PipeEndpoint* ep = pipeEndpointFromHandle(current, handle)) {
                 if (ep->nonBlock) {
                     flags |= kOpenNonBlock;
@@ -2386,7 +2433,47 @@ uint64_t Syscall::sys_ioctl(uint64_t handle, uint64_t request, uint64_t arg) {
     }
 
     HandleEntry* entry = current->getHandle(handle);
-    if (!entry || entry->type != HandleType::File) {
+    if (!entry) {
+        return syscall_error(SysErrBadFile);
+    }
+
+    // FIONREAD: how many bytes a read would find (Chromium's SyncSocket asks
+    // before every read of the audio service's socket; failing, it read
+    // nothing and the service played silence).
+    constexpr uint64_t kFionread = 0x541B;
+    if (request == kFionread) {
+        uint64_t count = 0;
+        bool known = false;
+        if (entry->type == HandleType::Socket) {
+            count = unixsock::isUnixEntry(entry) ? unixsock::readableBytes(entry->object)
+                                                 : socketReadableBytes(entry->object);
+            known = true;
+        } else if (entry->type == HandleType::File) {
+            auto* f = reinterpret_cast<FileDescriptor*>(entry->object);
+            VNode* n = f ? f->getNode() : nullptr;
+            if (n && n->getType() == FileType::Pipe) {
+                PipeEndpoint* endpoint = pipeEndpoint(n);
+                count = endpoint && endpoint->pipe ? endpoint->pipe->size : 0;
+                known = true;
+            } else if (PtyDevice* m = n ? ptyDeviceFromMasterNode(n) : nullptr) {
+                count = m->readableBytes(true);
+                known = true;
+            } else if (PtyDevice* sl = n ? ptyDeviceFromSlaveNode(n) : nullptr) {
+                count = sl->readableBytes(false);
+                known = true;
+            }
+        }
+        if (!known) {
+            return syscall_error(SysErrInvalid);
+        }
+        const int32_t value = count > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int32_t>(count);
+        if (!copyToUser(arg, &value, sizeof(value))) {
+            return syscall_error(SysErrInvalid);
+        }
+        return 0;
+    }
+
+    if (entry->type != HandleType::File) {
         return syscall_error(SysErrBadFile);
     }
     auto* fileFd = reinterpret_cast<FileDescriptor*>(entry->object);
@@ -2965,6 +3052,13 @@ uint64_t Syscall::sys_seek(uint64_t handle, uint64_t offset, uint64_t whence) {
         fileFd = current->getFD(handle, HandleRightWrite);
     }
     if (!fileFd) {
+        // A socket (or another object that is no file): open, not seekable.
+        // EBADF here made C stdio give up on a stream whose descriptor is a
+        // socket, so a child given socket pairs as its stdio (Node.js's
+        // spawnSync) wrote nothing with echo or printf.
+        if (const HandleEntry* entry = current->getHandle(handle); entry && entry->type != HandleType::File) {
+            return syscall_error(SysErrPipe);
+        }
         return syscall_error(SysErrBadFile);
     }
 

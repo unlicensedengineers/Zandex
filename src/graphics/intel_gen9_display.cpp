@@ -51,6 +51,10 @@ void logDec(uint64_t value) {
 } // namespace
 
 bool IntelGen9Driver::displayAcquire(Process* owner, uint64_t userBase, uint64_t userStride, uint64_t* addresses) {
+    // Gen12: presentation only with i915=gen12 (gpu-test's flip runs regardless).
+    if (isGen12() && !gen12Allowed()) {
+        return false;
+    }
     if (!initialized || !owner || !addresses || !display.valid || !display.tiledLinear || display.bpp != 32) {
         return false;
     }
@@ -154,6 +158,9 @@ bool IntelGen9Driver::displayWait(uint64_t ms) {
 }
 
 void IntelGen9Driver::displayRelease() {
+    if (isGen12() && !gen12Allowed()) {
+        return;   // never acquired: nothing to put back
+    }
     presentedSurface = ~0ULL;
     if (!displayTestActive && initialized) {
         writeReg(REG_PLANE_SURF_A, static_cast<uint32_t>(display.surfaceGtt));

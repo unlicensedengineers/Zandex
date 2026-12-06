@@ -28,6 +28,7 @@ constexpr int kSoError = 4;
 constexpr int kSoType = 3;
 constexpr int kSoReceiveTimeout = 20;
 constexpr int kSoSendTimeout = 21;
+constexpr uint64_t kMsgPeek = 0x2;
 constexpr uint64_t kMsgDontWait = 0x40;
 constexpr int kSockNonblock = 04000;     // SOCK_NONBLOCK (Linux ABI)
 constexpr int kSockCloexec = 02000000;   // SOCK_CLOEXEC  (Linux ABI)
@@ -821,6 +822,21 @@ const void* socketWaitChannel(void* object, int16_t) {
         return nullptr;
     }
     return socket->remoteTcp || socket->type == kSockDgram ? socket : nullptr;
+}
+
+uint64_t socketReadableBytes(void* object) {
+    auto* socket = reinterpret_cast<SocketObject*>(object);
+    if (!socket || !socket->datagramHead) {
+        return 0;
+    }
+    if (socket->type == kSockDgram) {
+        return socket->datagramHead->length;
+    }
+    uint64_t total = 0;
+    for (Datagram* d = socket->datagramHead; d; d = d->next) {
+        total += d->length;
+    }
+    return total;
 }
 
 int16_t pollSocketHandle(void* object, uint32_t rights, int16_t events) {
@@ -2710,6 +2726,24 @@ uint64_t Syscall::sys_recvfrom(uint64_t socketHandle, uint64_t buffer, uint64_t 
         if (!copyToUser(addressOut, source, sizeof(source))) {
             return syscall_error(SysErrInvalid);
         }
+    }
+    // MSG_PEEK copies without taking anything from the queue. Chromium checks
+    // a connection it is about to reuse with recv(fd, &c, 1, MSG_PEEK); taken
+    // as a read, each check lost a byte of the TLS stream (bad records,
+    // ERR_SSL_PROTOCOL_ERROR on every HTTP/2 connection with a few requests).
+    if ((flags & kMsgPeek) != 0) {
+        uint64_t peeked = 0;
+        for (Datagram* d = datagram; d && peeked < length; d = d->next) {
+            const uint64_t chunk = d->length < length - peeked ? d->length : length - peeked;
+            if (chunk != 0 && !copyToUser(buffer + peeked, d->data, static_cast<size_t>(chunk))) {
+                return peeked != 0 ? peeked : syscall_error(SysErrInvalid);
+            }
+            peeked += chunk;
+            if (socket->type != kSockStream) {
+                break;
+            }
+        }
+        return peeked;
     }
     // A datagram socket returns one datagram (truncated to the buffer); a
     // stream fills the buffer from as many queued chunks as it takes.

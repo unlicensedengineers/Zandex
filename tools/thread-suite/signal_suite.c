@@ -16,7 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -248,6 +251,21 @@ static int recurse(int n) {
     return recurse(n + 1) + pad[0];
 }
 
+static volatile int g_end_how;
+static void end_from_handler(int sig, siginfo_t* si, void* uc) {
+    (void)si;
+    (void)uc;
+    signal(sig, SIG_DFL);
+    if (g_end_how == 0) _exit(9);
+    if (g_end_how == 2) raise(sig);
+}
+static void* fault_later(void* arg) {
+    (void)arg;
+    sleep_ms(50);
+    *(volatile int*)(uintptr_t)0 = 0xdead;
+    return NULL;
+}
+
 static void test_faults(void) {
     section("faults");
     reset();
@@ -333,6 +351,69 @@ static void test_faults(void) {
     if (pid == 0) _exit(7);
     waitpid(pid, &st, 0);
     checkv(WIFEXITED(st) && WEXITSTATUS(st) == 7, "a normal exit is still WIFEXITED", st);
+
+    // A fault on a thread other than the main one, whose handler ends the
+    // process the ways Chromium's crash handler tries (base's
+    // StackDumpSignalHandler: the default action back, then _exit, or a
+    // raise, or a return to fault again), while the main thread waits.
+    for (int how = 0; how < 3; how++) {
+        // The child holds one end of a stream pair, as a Chromium child holds
+        // its Mojo channel: the parent must see it close (EOF), also through
+        // an edge-triggered epoll registered before.
+        int sv[2] = {-1, -1};
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+        fcntl(sv[0], F_SETFL, O_NONBLOCK);
+        const int ep = epoll_create1(0);
+        struct epoll_event ev = {0};
+        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLET;
+        ev.data.fd = sv[0];
+        epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev);
+        pid = fork();
+        if (pid == 0) {
+            close(sv[0]);
+            write(sv[1], "x", 1);   // reported once, so the EOF must be a new edge
+            g_end_how = how;
+            on(SIGSEGV, end_from_handler, 0);
+            pthread_t t;
+            pthread_create(&t, NULL, fault_later, NULL);
+            pthread_join(t, NULL);
+            _exit(0);
+        }
+        // Its death closes its end at once, before anyone reaps it: the parent
+        // reaps only after the EOF (as Chromium does its children).
+        close(sv[1]);
+        struct epoll_event got = {0};
+        char c;
+        const int first = epoll_wait(ep, &got, 1, 5000);
+        checkv(first == 1 && read(sv[0], &c, 1) == 1 && c == 'x', "... the child's byte arrives first", first);
+        got.events = 0;
+        const int n = epoll_wait(ep, &got, 1, 5000);
+        checkv(n == 1 && (got.events & (EPOLLHUP | EPOLLRDHUP)),
+               "... its socket's peer gets EPOLLHUP/RDHUP before the child is reaped (edge-triggered epoll)",
+               n == 1 ? (long)got.events : n);
+        const long r = read(sv[0], &c, 1);
+        checkv(r == 0, "... and reads EOF", r);
+        int waited = 0;
+        st = 0;
+        while (waitpid(pid, &st, WNOHANG) == 0 && waited < 5000) {
+            sleep_ms(20);
+            waited += 20;
+        }
+        if (waited >= 5000) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
+        static const char* const what[] = {
+            "a thread's fault handler that calls _exit ends the process",
+            "a thread's fault handler that returns after SIG_DFL: the fault again ends it",
+            "a thread's fault handler that raises the signal again ends the process",
+        };
+        const int ok = waited < 5000 && (how == 0 ? WIFEXITED(st) && WEXITSTATUS(st) == 9
+                                                  : WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+        checkv(ok, what[how], waited >= 5000 ? -1 : st);
+        close(ep);
+        close(sv[0]);
+    }
 }
 
 static void* send_later(void* arg) {

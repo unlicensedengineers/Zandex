@@ -76,6 +76,12 @@ void IntelGen9Driver::writePte(uint32_t index, uint64_t pte) {
 void IntelGen9Driver::invalidateGtt() {
     asm volatile("sfence" ::: "memory");
     (void)gsm[0];
+    // gen8_ggtt_invalidate writes GFX_FLSH_CNTL only where the GSM is mapped
+    // write-combining (needs_wc_ggtt_mapping: before Gen11); Gen12's is
+    // uncached, and without the GuC nothing more is written.
+    if (isGen12()) {
+        return;
+    }
     writeReg(REG_GFX_FLSH_CNTL, GFX_FLSH_CNTL_EN);
     (void)readReg(REG_GFX_FLSH_CNTL);
 }
@@ -159,7 +165,9 @@ bool IntelGen9Driver::initializeGtt() {
         log("[i915] gtt: GGC reports no GTT\n");
         return false;
     }
-    stolenBase = decodeBdsm(readConfig32(PCI_BDSM));
+    // Gen11+: BDSM is 64 bits at 0xC0 (early-quirks.c gen11_stolen_base).
+    stolenBase = isGen12() ? decodeBdsm64(readConfig32(PCI_BDSM_GEN11_LO), readConfig32(PCI_BDSM_GEN11_HI))
+                           : decodeBdsm(readConfig32(PCI_BDSM));
     log("[i915] gtt GGC=");
     logHex(readConfig16(PCI_GGC));
     log(" gsm=");

@@ -391,6 +391,8 @@ public:
   // flush). No-op for anonymous and read-only/private regions.
   void mmapSyncRange(uint64_t start, uint64_t length);
   bool mmapRegionCovers(uint64_t addr) const;
+  // The protection of the mmap region holding addr (false: no region does).
+  bool mmapRegionProt(uint64_t addr, uint64_t* prot) const;
   // What is mapped at a program address, for the profiler: the file and the
   // offset in it, or "[exe] NAME"/"[ld.so]"/"[anon]" with the offset from its base.
   void describeAddress(uint64_t addr, const char** file, uint64_t* offset) const;
@@ -399,7 +401,8 @@ public:
   // files found on its user stack (no frame pointers in -O3 code, so a scan).
   // Called when another process kills this one (Ladybird ends a helper that
   // did not answer in 30 s): nothing else says what it was stuck in.
-  void logStuckState(uint64_t nowMs);
+  // userRip/userRsp: where a thread dying of a signal was (else its syscall's).
+  void logStuckState(uint64_t nowMs, uint64_t userRip = 0, uint64_t userRsp = 0);
   // Blocked in poll with a descriptor that is ready now (its wake-up was lost):
   // the first such one, else false. Reads the poll array from its memory.
   bool pollHasReadyFd(int64_t* fd, int16_t* revents);
@@ -582,6 +585,11 @@ private:
   uint8_t waitChannelCount = 0;
   bool waitAnyChannel = true;  bool terminationHandled = false;
   bool exitRequested = false;   // see requestExit()
+public:
+  // When SIGKILL was first sent and not yet acted on (0: none); the
+  // scheduler logs a thread that outlives it by 2 s (checkLostWakeups).
+  uint64_t killSentMs = 0;
+private:
   bool sleepWakesOnEvents = false;   // see sleepUntil()
   uint32_t storageUnlockDepth = 0;
 

@@ -420,6 +420,7 @@ static void test_pipes(void){
     if(r==0){
         i64 rd=(i64)fds[0], wr=(i64)fds[1];
         checkv(t_write(wr,"pipedata",8)==8,"write pipe 8",0);
+        int avail=-1; i64 fr=SC3(N_IOCTL,rd,0x541B,&avail); checkv(fr==0&&avail==8,"FIONREAD on a pipe = 8",fr==0?avail:fr);
         struct PollFD pfd; pfd.fd=rd; pfd.events=POLLIN; pfd.revents=0;
         i64 pr=SC3(N_POLL,&pfd,1,100); check(pr>=1&&(pfd.revents&POLLIN),"poll pipe POLLIN");
         char b[16]; memset(b,0,16); i64 rr=t_read(rd,b,16); check(rr==8&&smemcmp(b,"pipedata",8)==0,"read pipe data");

@@ -22,7 +22,11 @@ static i64 run(const char* line){   // exit status, 1000 + signal is 128+signal 
     if(pid==0){
         SC2(N_DUP2,fds[1],1); SC2(N_DUP2,fds[1],2);
         SC1(N_CLOSE,fds[0]);
+#ifdef PROGRAM_ENV   /* a suite's own environment (the Chromium port's) */
+        const char* ev[]={PROGRAM_ENV,0};
+#else
         const char* ev[]={"PATH=/bin:/usr/bin","HOME=/tmp","LADYBIRD_SOURCE_DIR=/ladybird","FONTCONFIG_FILE=/usr/share/fontconfig/fonts.conf","SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",0};
+#endif
         SC3(N_EXEC,path,av,ev);
         SC1(N_EXIT,99); for(;;){}
     }

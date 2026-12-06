@@ -1,0 +1,5 @@
+#!/bin/bash
+# The editor on a file of characters beyond ASCII (tools/terminal-check/t/sample.txt).
+printf "\033[2J\033[H"
+/Apps/Notepad/notepad.app /t/sample.txt > /dev/null 2>&1 &
+echo "TCHECK notepad started" > /dev/console

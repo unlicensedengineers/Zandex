@@ -1118,6 +1118,26 @@ void Scheduler::checkLostWakeups(uint64_t nowMs) {
     static uint32_t found = 0;
     if (nowMs - lastCheckMs < 2000) return;
     lastCheckMs = nowMs;
+    // A thread killed 2 s ago and still not gone keeps its process's files
+    // (a peer never sees the EOF that says it died): say where it is.
+    static uint32_t unkilled = 0;
+    for (Process* p = allProcessesHead; p; p = p->allNext) {
+        if (p->killSentMs == 0 || p->getState() == ProcessState::Terminated ||
+            nowMs < p->killSentMs + 2000 || unkilled >= 24) {
+            continue;
+        }
+        unkilled++;
+        Console& con = Console::get();
+        con.drawText("[hang] tid ");
+        con.drawNumber(p->getPID());
+        con.drawText(" (");
+        con.drawText(p->getName());
+        con.drawText(") still runs ");
+        con.drawNumber(static_cast<int64_t>(nowMs - p->killSentMs));
+        con.drawText(" ms after SIGKILL\n");
+        p->logStuckState(nowMs);
+        p->killSentMs = nowMs | 1;   // again in a while if it stays
+    }
     for (Process* p = allProcessesHead; p; p = p->allNext) {
         const Debug::SyscallTrace& trace = p->getSyscallTrace();
         if (p->getState() != ProcessState::Blocked || !trace.active || nowMs < trace.startMs ||

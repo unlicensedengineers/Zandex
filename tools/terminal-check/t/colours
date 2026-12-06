@@ -1,0 +1,12 @@
+#!/bin/bash
+# Direct, 256 and theme colours, reverse, line drawing, a cursor move.
+printf '\033[2J\033[H'
+printf '\033[48;2;10;200;30m    \033[m\n'
+printf '\033[48;5;196m    \033[48;5;21m    \033[48;5;244m    \033[m\n'
+printf '\033[41m    \033[m\033[7m    \033[m\033[102m    \033[m\n'
+printf '\033[38;2;200;10;10m\033(0qqqqqqqq\033(B\033[m\n'
+printf '\033[38;2;10;10;200m\033(0x\033(B\033[m  \033[38;2;10;10;200m\xe2\x94\x82\033[m\n'
+printf '\033[38;2;10;10;200m\033(0x\033(B\033[m\n'
+printf '\033[10;20H\033[48;2;1;2;250m  \033[m'
+printf '\033[12;1H'
+echo "TCHECK colours drawn" > /dev/console

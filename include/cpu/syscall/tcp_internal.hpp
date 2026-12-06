@@ -74,6 +74,8 @@ void socketProcessIcmpError(const IcmpErrorInfo& info);
 // Implemented in socket.cpp: what a wait on this socket (a SocketObject) is
 // for, as Process::addWaitChannel takes it; nullptr: any event.
 const void* socketWaitChannel(void* object, int16_t events);
+// FIONREAD: a stream's queued bytes, a datagram socket's next datagram.
+uint64_t socketReadableBytes(void* object);
 
 // Implemented in net.cpp: the interface address in network order, 0 while the
 // interface is unconfigured (no DHCP lease yet).

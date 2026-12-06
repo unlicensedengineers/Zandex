@@ -19,9 +19,8 @@ check "version"                        '[ "$(ninja --version)" = 1.13.1 ]'
 
 # Ninja's own unit tests (GoogleTest), when the disk has them. Known to fail:
 # five that compare an error text with glibc's ("No such file or directory";
-# mlibc's ends in " (ENOENT)"), and the FIFO jobserver client while a FIFO
-# opened O_RDWR cannot be written (the GAP line below).
-known="BuildTest.DyndepMissingAndNoRule GraphTest.DyndepLoadMissingFile GraphTest.DyndepFileMissing ParserTest.MissingInput ParserTest.MissingSubNinja Jobserver.PosixFifoClient"
+# mlibc's ends in " (ENOENT)").
+known="BuildTest.DyndepMissingAndNoRule GraphTest.DyndepLoadMissingFile GraphTest.DyndepFileMissing ParserTest.MissingInput ParserTest.MissingSubNinja"
 if [ -x /ninjatest/ninja_test ]; then
   mkdir -p /work/unit; cd /work/unit
   /ninjatest/ninja_test > /tmp/unit.out 2>&1; unit=$?
@@ -37,13 +36,12 @@ if [ -x /ninjatest/ninja_test ]; then
     esac
   done < /tmp/unit.failed
   passed=$(grep -a "^\[  PASSED  \]" /tmp/unit.out | sed "s/[^0-9]//g")
-  check "its own unit tests (400 or more, none new failing)" '[ "${passed:-0}" -ge 400 ] && [ $new = 0 ] && grep -a -q "test suites ran" /tmp/unit.out'
+  check "its own unit tests (405 or more, none new failing)" '[ "${passed:-0}" -ge 405 ] && [ $new = 0 ] && grep -a -q "test suites ran" /tmp/unit.out'
 fi
-if mkfifo /tmp/fifo.probe 2>/dev/null && exec 3<>/tmp/fifo.probe; then
-  if echo x >&3 2>/tmp/fifo.err; then say "NINJAOUT a FIFO opened O_RDWR takes writes"
-  else say "GAP: a FIFO opened O_RDWR cannot be written ($(head -n 1 /tmp/fifo.err)): ninja under make's --jobserver-style=fifo gets no slots"; fi
-  exec 3>&-
-else say "GAP: no FIFO could be made or opened O_RDWR"; fi
+# A FIFO opened for reading and writing takes writes (make's
+# --jobserver-style=fifo: Ninja's Jobserver.PosixFifoClient test needs it).
+check "a FIFO opened O_RDWR takes writes" 'mkfifo /tmp/fifo.probe && exec 3<>/tmp/fifo.probe && echo x >&3 && read -r got <&3 && [ "$got" = x ]'
+exec 3>&-
 
 # A project of shell commands: 40 copies, a join, a generated file, a pool.
 mkdir -p /work; cp -r /ninjatest/proj /work/proj; cd /work/proj

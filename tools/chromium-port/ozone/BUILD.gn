@@ -1,0 +1,45 @@
+# The InstantOS Ozone platform: Chromium's windows as compositor windows
+# (tools/chromium-port/ozone, copied to ui/ozone/platform/instantos by build.sh
+# and named to the build through ozone_extra_path).
+
+visibility = [ "//ui/ozone/*" ]
+
+source_set("instantos") {
+  if (current_toolchain == default_toolchain) {
+    sources = [
+      "instantos_surface_factory.cc",
+      "instantos_surface_factory.h",
+      "instantos_window.cc",
+      "instantos_window.h",
+      "ozone_platform_instantos.cc",
+      "ozone_platform_instantos.h",
+    ]
+  } else {
+    # The host's toolchain builds ui/ozone too, without InstantOS's headers.
+    sources = [
+      "ozone_platform_instantos.h",
+      "ozone_platform_instantos_host.cc",
+    ]
+  }
+
+  defines = [ "OZONE_IMPLEMENTATION" ]
+
+  deps = [
+    "//base",
+    "//skia",
+    "//ui/base",
+    "//ui/base/cursor",
+    "//ui/base/ime",
+    "//ui/display",
+    "//ui/events",
+    "//ui/events:dom_keycode_converter",
+    "//ui/events/ozone/layout",
+    "//ui/events/platform",
+    "//ui/gfx",
+    "//ui/gfx/geometry",
+    "//ui/gl",
+    "//ui/ozone:ozone_base",
+    "//ui/ozone/common",
+    "//ui/platform_window",
+  ]
+}

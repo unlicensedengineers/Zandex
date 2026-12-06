@@ -158,6 +158,9 @@ void detachPeer(UnixSocket* socket) {
     if (peer->peer == socket) {
         peer->peer = nullptr;
         peer->peerWriteShut = true;
+        // Its EOF is an edge: an edge-triggered epoll on the peer reports it
+        // only once the peer's channel has been woken.
+        Scheduler::get().wakeChannel(peer);
     }
 }
 
@@ -1054,6 +1057,17 @@ uint64_t getpeername(UnixSocket* socket, uint64_t address, uint64_t lengthPtr) {
         return syscall_error(SysErrNotConnected);
     }
     return copyAddressOut(socket->peer->address, socket->peer->addressLength, address, lengthPtr);
+}
+
+uint64_t readableBytes(void* object) {
+    auto* socket = static_cast<UnixSocket*>(object);
+    if (!socket || !socket->rxHead) {
+        return 0;
+    }
+    if (socket->type != kSockStream) {
+        return socket->rxHead->length;
+    }
+    return socket->rxBytes;
 }
 
 int16_t poll(void* object, int16_t events) {

@@ -1,0 +1,9 @@
+#!/bin/bash
+# A scroll region (rows 3-6): lines printed at its foot scroll inside it only.
+printf '\033[2J\033[H'
+printf '\033[1;1H\033[48;2;200;200;0m  \033[m'
+printf '\033[8;1H\033[48;2;0;200;200m  \033[m'
+printf '\033[3;6r\033[6;1H'
+for i in 1 2 3 4 5 6 7 8 9; do printf '\n\033[48;2;%d;0;%dm  \033[m\r' $((i * 20)) $((i * 20)); done
+printf '\033[r\033[12;1H'
+echo "TCHECK region done" > /dev/console

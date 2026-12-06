@@ -494,7 +494,19 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
 - [ ] Touchpoints: start menu STORE results, toasts, the taskbar tile's progress, Settings › Installed apps, Files
 - [ ] Updates when idle; pause/cancel a download; the space check before one; screenshots on item pages
 - [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird, gcc, Lua 5.4.8 (`tools/build-lua.sh`, `tools/run-lua-check.sh`) and Ninja 1.13.1 (`tools/build-ninja.sh`, `tools/run-ninja-check.sh`) are published
-- [ ] A FIFO opened O_RDWR cannot be written (`openFifo` in `fs.cpp` makes it a read end): Ninja's FIFO jobserver client gets no slots under `make --jobserver-style=fifo` (the `GAP:` line of `tools/run-ninja-check.sh`)
+- [ ] Tiles (`outside/iUserApps/tiles`, the sliding number puzzle; `tools/run-tiles-check.sh` 21/21): not pinned, and its title bar and taskbar tile show the generic app icon (the compositor picks icons from a fixed list of titles, `title_icon_index`); the PC has not run it
+- [ ] ncurses 6.6 and readline 8.3 are published (`tools/build-ncurses.sh`, `tools/run-ncurses-check.sh`), Lua's prompt uses readline. Next: nano, less, git
+- [x] The Terminal as an xterm (12-04): `TERM=xterm-256color`, the emulator in `outside/iUserApps/terminal/src/vt.hpp` (81 unit cases; the same screens as tmux for vim, nano, less, a curses program, a shell and random sequences, `test/compare.sh`), the window checked in the OS by `tools/run-terminal-check.sh` (46 checks: colours and joined lines on screendumps, the alternate screen, a scroll region, the keys' bytes, the answers, the curses demo with its keys, a maximize). Open: scrollback, mouse reporting, the window title from OSC 0/2, glyphs beyond the UI font's set (ASCII, Latin-1, a few symbols; others are a small box, wide ones too), italic, the keypad's application mode; the PC not tried
+- [ ] mlibc: `ptsname()` and `tcgetwinsize()` have no InstantOS sysdep (they abort)
+- [x] Unicode (12-04): the UI library draws any character (a glyph cache per font, fallback to the Noto fonts of `tools/fetch-fonts.sh`: symbols, maths, emoji, Chinese, Japanese, Korean, Armenian, Georgian, Thai), `TextEdit` and the terminal take wide and combining characters, mlibc's wide-character classes, case maps and `wcwidth` cover Unicode 15, its codeset is UTF-8 and `en_US.UTF-8` is a locale (`LANG` set in sessions); curses writes ✓ and →. Checks: `tools/run-font-fixtures.sh`, the Terminal check's Unicode part (58/58), ncurses 20/20
+  - [ ] No shaping or bidi: Arabic, Hebrew and the Indic scripts are not drawn right (no fonts for them either); combining marks are placed by the mark's own glyph offset, not GPOS; emoji are monochrome, no sequences (flags, skin tones, ZWJ)
+  - [ ] Inter is not kerned: stb_truetype's GPOS reader returns 0 for its pairs (extension lookups)
+  - [ ] The terminal drops combining marks (a cell holds one code point)
+  - [ ] A font's glyph cache only grows (a page of CJK text keeps every glyph until the font goes)
+  - [ ] Typing: only the US layout; no keyboard layouts, dead keys or input methods
+  - [ ] Collation and the other locale categories are the C locale's; no translations
+  - [ ] The PC: try it by hand (`instant-install` copies `/System`, so an installed or updated system gets the fonts; the image grew by 24 MB, 10 MB packed)
+- [x] A FIFO opened O_RDWR reads and writes (12-04: `PipeEndpoint::readWrite`; it was a read end that counted as a writer and never gave that count back; `test_fifo` in `tools/thread-suite/fd_suite.c`). A write to a pipe without a reader now fails with EPIPE (it reported 29, ESPIPE). Ninja's FIFO jobserver test passes on it (405 of 410), and `tools/run-ninja-check.sh` now checks such a FIFO itself.
 - [ ] The PC: try it by hand (Ladybird and gcc from the Store on the installed system)
 
 ## V8, Node.js, then Chromium (started 2026-12-04)
@@ -504,14 +516,41 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [x] V8 13.6.233.17 cross-built on hippo (`tools/v8-port`), `d8` in the OS: start, basics, WebAssembly, the optimizing compilers, Intl (5/5, KVM).
 - [x] epoll and eventfd in the kernel (`src/cpu/syscall/epoll.cpp`), 38 checks (`tools/epoll-test`), WHPX and KVM.
 - [x] Node.js 24.23.0 (`tools/node-port`) builds and runs in the OS (12-04, KVM, 5/5): start, files, timers, zlib, crypto, modules, Intl; child processes, pipes, kill, signal handlers, worker threads; TCP, HTTP, fetch, UDP, unix sockets.
-- [ ] Node, still open: `os.cpus()` is empty (no `/proc/cpuinfo`), `fs.watch` (inotify answers ENOSYS), HTTPS to real sites, npm, the shell check (the suite image has no `/bin/sh`), start-up takes ~0.3 s without the snapshot.
+- [x] npm 11.21.3 in the OS (12-04): installs from the real registry over HTTPS (needed `preadv`/`pwritev`, `tools/mlibc/instantos-uio.patch`, and the `InetConfigured` sysdep for getaddrinfo's AI_ADDRCONFIG).
+- [ ] Node, still open: `os.cpus()` is empty (no `/proc/cpuinfo`), `fs.watch` (inotify answers ENOSYS), start-up takes ~0.3 s without the snapshot.
 - [ ] A loopback TCP stream's queue has no limit (a long write is queued whole, in 64 KiB pieces): add backpressure.
 - [ ] A child's stderr printed nothing after exec in `tools/node-port/probe.c` (fd 2 kept, fds 0/1 a socket): look.
 - [ ] Node's start-up snapshot (left out of the cross build; make it in the OS or under KVM).
 - [ ] V8's own tests (mjsunit) in the OS; the V8 sandbox (off).
-- [ ] Store items: `d8`, `node`.
+- [x] Store items `node` (node, npm, npx) and `libcxx` (its dependency: the shared libc++), made by `tools/node-port/make-item.sh` on hippo; `tools/run-node-check.sh` installs and checks them in the desktop image. They need a system from 12-04 or later (epoll, the libc fixes): the catalog has no minimum system version yet.
+- [x] `tools/run-node-check.sh` 19/19 (12-04, WHPX): node from the Store with libcxx, the tests, a shell as a child, `npm install`, `npm run`, `npx`, https.
+- [ ] mlibc declares `ptsname()` and `tcgetwinsize()` without an InstantOS sysdep (they abort with "missing sysdep").
+- [ ] A minimum system version per Store item. A `d8` item (only if wanted beside node).
 - [ ] PC test.
-- [ ] Chromium: content shell first; needs a windowing backend (Ozone) of ours, the GPU process on Vulkan/GL, sandbox off.
+- [x] Chromium 158.0.8127.107 cross-built on hippo (`tools/chromium-port`: `fetch.sh`, `build.sh [TARGET]`, `patch-chromium.py`), Linux x64 with mlibc through the Ladybird port's `instantos-cc`. content_shell (multi-process, sandbox off) and headless_shell run in the OS (12-05, KVM): `--dump-dom` and `--screenshot` of Wikipedia (with its images), YouTube's home page, Google.
+- [x] HTTPS in Chromium: `recv(MSG_PEEK)` on IPv4 sockets consumed the bytes (Chromium peeks a pooled connection before reusing it), corrupting TLS streams; fixed 12-05, the net suite checks it (121/121). Received TCP checksums are now verified.
+- [x] The `instantos` Ozone platform (`tools/chromium-port/ozone`, copied in by `build.sh`, named by `ozone_extra_path`; headless stays the default): compositor windows, input from the window's event queue (keys by HID usage, the pointer, wheel, focus, resize, close, capture bookkeeping that views relies on), software frames copied into the window's shared surface. `content_shell --ozone-platform=instantos --in-process-gpu --disable-gpu --no-sandbox --no-zygote URL` is a window on the desktop; `tools/chromium-port/run-desktop.sh python3 tools/chromium-port/desktop_check.py` (hippo, KVM) checks it 8/8: the first page, a typed URL (Wikipedia), the wheel, End, maximize, close. `input_probe.py`/`nav_probe.py` with `INSTANTOS_OZONE_LOG=1` (`DRIVER_CFLAGS='-DEXTRA_ENV="INSTANTOS_OZONE_LOG=1"'`) show every event.
+- [x] The full `chrome` (Chromium's own browser UI: tabs, omnibox, menus) runs on the desktop through the instantos Ozone platform (12-06, KVM): `build.sh chrome`, no D-Bus or NSS (`chrome/instantos_stubs.cc`, patches), crashpad left out, menus/omnibox/tooltips as popup windows (`WindowFlagPopup`). `/cr/hello.html` loads and draws.
+- [x] The 2-5 s freezes while Chromium starts (whole desktop, boot CPU's tick out): two kernel causes, fixed 12-06. The PMM tracked frames up to QEMU's reserved range at 1 TiB (544 MiB of tables, every failed search a 32 MiB scan under the lock), and exec read every PIE program whole into private frames (seconds per Chromium process, and 4 GiB ran out); PIE images are now demand-paged from the file cache. Feature suite 653/653.
+- [x] Chromium in the Store (12-06): the app `chromium` (`/Apps/Chromium`, `tools/chromium-port/make-item.sh`), installed and started from the real Store by `tools/run-chromium-check.sh`.
+- [x] GPU drawing in Chromium (12-06): ANGLE on Vulkan, frames read back into the window (`GLSurfaceEglReadback`); SwiftShader checked under KVM (WebGL 60 fps); the PC's anv path (`--use-angle=vulkan`, picked when `/dev/dri/renderD128` exists) not run yet.
+- [x] Sound in Chromium (12-06): `media/audio/instantos` streams through audio-manager; the kernel's missing `FIONREAD` made the audio service read silence. `run-sound.sh` 4/4 (Web Audio, H.264+AAC video, MP3) under KVM.
+- [x] Zero-copy GPU drawing in Chromium (12-06): `--use-gl=egl`, Mesa's EGL on the InstantOS platform, frames as dma-bufs to the compositor; the launcher's default with a GPU node. Falls back to the CPU without a GPU (checked in QEMU); the PC run (iris) is the user's.
+- [x] The GPU process out of process: it draws into the browser's windows through the kernel's `WindowShare` (192; the owner process or one it started; `InstantOSDrawingTarget`), the launcher dropped `--in-process-gpu`; a crashed GPU process is replaced and the page draws on (`gpu_crash_check.py`, 8/8 under KVM: crash after 30 s, browser notices, new GPU process in 6 s), `--use-gl=egl` without a GPU node falls back to the CPU (`egl_fallback_check.py`, 4/4). Needed the kernel to close a dead process's sockets before its reap (Chromium reaps only after the Mojo socket's EOF). Store item ITEM_REV 4.
+- [ ] Chromium, next: run the GPU paths on the PC (`egl`, then `vulkan`); YouTube with sound; the slow first start under WHPX (4 min to the first window with 2 vCPUs), `/proc/self/maps`, inotify, netlink; test the popups (menus, omnibox list, `pages/select.html`), real sites in chrome, the clipboard, the cursor shape, text input beyond the US layout, video and sound. Popups' rounded corners draw black (alpha forced opaque); bubbles cannot take the keyboard.
+- [ ] The timer tick polls xHCI registers every tick under the big kernel lock: costly MMIO exits under nested KVM (8% of a Chromium start's samples on hippo); poll less often when the controller's interrupts work.
+
+## Screen capture and sharing (started 2026-12-06)
+- [x] Capture sessions in the compositor (`<instantos/capture.h>`): screen and windows, damage-only copies at a capped rate, nothing done without a session; GL backend reads back only the changed area. `tools/run-capture-check.sh` (WHPX).
+- [x] Consent once per app and account (the question, `capture.allow.*` in the store), the taskbar's sharing button and popup with Stop, Settings › Privacy › Screen capture.
+- [x] audio-manager loopback (`ia_open_monitor`) for system sound.
+- [x] Recorder: Win+Alt+R, `/bin/screenrec` (OpenH264 + AAC in MP4 through the system FFmpeg), the bar with the time and Stop.
+- [x] Chromium: WebRTC capturers on the API (getDisplayMedia, Chrome's picker); `tools/chromium-port/run-share.sh` (hippo).
+- [ ] GPU-buffer (dma-buf) windows: captured as nothing yet (Chromium's zero-copy windows, gl-window, vk-window).
+- [ ] The recording bar and the question are drawn into the scene, so recordings show the bar; leave our own overlays out of capture.
+- [ ] Hardware H.264 encode (the HD 530's VME through Vulkan Video encode or VA) instead of OpenH264 on the CPU.
+- [ ] Microphone into recordings and getUserMedia audio (no capture side in audio-manager yet).
+- [ ] PC test: sharing in a real meeting site, a long recording.
 
 ## Desktop polish (paused 2026-10-28)
 

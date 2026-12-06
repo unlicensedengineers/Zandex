@@ -272,6 +272,9 @@ void IntelGen9Driver::forcewakePut() {
 }
 
 bool IntelGen9Driver::forcewakeWake() {
+    if (isGen12()) {
+        return gen12ForcewakeWake();
+    }
     if (!forcewakeReset) {
         for (const ForcewakeDomain& d : kForcewakeDomains) {
             writeReg(d.request, maskedDisable(0xffff));
@@ -302,6 +305,10 @@ bool IntelGen9Driver::forcewakeWake() {
 }
 
 void IntelGen9Driver::forcewakeRelease() {
+    if (isGen12()) {
+        gen12ForcewakeRelease();
+        return;
+    }
     for (const ForcewakeDomain& d : kForcewakeDomains) {
         writeReg(d.request, maskedDisable(FORCEWAKE_KERNEL));
     }
@@ -310,6 +317,9 @@ void IntelGen9Driver::forcewakeRelease() {
 // Stops the command streamer, asks the engine to get ready, then resets its
 // domain through GDRST (twice, as i915 does before Meteor Lake).
 bool IntelGen9Driver::resetEngine(EngineState& e) {
+    if (isGen12()) {
+        return gen12ResetEngine(e);
+    }
     e.userReady = false;
     e.workaroundsApplied = false;
     const uint32_t base = e.base;
@@ -380,6 +390,18 @@ bool IntelGen9Driver::setUpEngine(EngineState& e) {
 
     // enable_execlists() and reset_csb_pointers().
     const uint32_t base = e.base;
+    if (isGen12()) {
+        gen12EnableExeclists(e);
+        if (interruptsOn) {
+            writeReg(base + RING_IMR, kGen11RingImrUnmasked);
+            (void)readReg(base + RING_IMR);
+        }
+        e.userReady = true;
+        if (renderingPrepared) {
+            applyEngineWorkarounds(e);
+        }
+        return true;
+    }
     writeReg(base + RING_HWSTAM, 0xFFFFFFFFu);
     writeReg(base + RING_MODE_GEN7, maskedEnable(GFX_RUN_LIST_ENABLE));
     writeReg(base + RING_MI_MODE, maskedDisable(STOP_RING));
@@ -450,6 +472,32 @@ uint64_t IntelGen9Driver::submit(EngineState& e, const uint32_t* dwords, uint32_
     // state with the ring in it. Without `vm` its page directories point at
     // the scratch page (nothing goes through a PPGTT); with it, the context
     // is a 64-bit one whose PDP0 holds vm's PML4.
+    if (isGen12()) {
+        // Gen12 contexts are always 4-level: without `vm`, an empty PPGTT.
+        const Ppgtt* space = vm ? vm : gen12ScratchVm();
+        if (!space) {
+            log("[i915] could not make an address space for the context\n");
+            return time_get_uptime_ms();
+        }
+        gen12BuildContext(e, e.context, e.ring, static_cast<uint32_t>(kRingBytes), 0, used * 4, space->pml4, false);
+        const uint32_t tag = nextContextId;
+        nextContextId = nextContextId % 0x1FFFFFu + 1;
+        const uint64_t desc = gen12ContextDescriptor(static_cast<uint32_t>(e.context->gttOffset), tag, e.engineClass,
+                                                     e.instance, true, true);
+        if (verbose) {
+            log("[i915] ");
+            log(e.name);
+            log(": submitting context ");
+            logHex(desc);
+            log(" ring ");
+            logHex32(static_cast<uint32_t>(e.ring->gttOffset));
+            log(" tail ");
+            logHex32(used * 4);
+            log("\n");
+        }
+        writeElsp(e, desc);
+        return time_get_uptime_ms();
+    }
     for (uint64_t offset = 0; offset < LRC_STATE_OFFSET; offset += 4) {
         *bufferDword(e.context, offset) = 0;
     }
@@ -493,6 +541,10 @@ uint64_t IntelGen9Driver::submit(EngineState& e, const uint32_t* dwords, uint32_
 // execlists_submit_ports(): element 1 (empty) then element 0, each upper
 // dword first.
 void IntelGen9Driver::writeElsp(EngineState& e, uint64_t descriptor) {
+    if (isGen12()) {
+        gen12WriteElsp(e, descriptor);
+        return;
+    }
     writeReg(e.base + RING_ELSP, 0);
     writeReg(e.base + RING_ELSP, 0);
     writeReg(e.base + RING_ELSP, static_cast<uint32_t>(descriptor >> 32));
@@ -523,6 +575,20 @@ void IntelGen9Driver::logEngineState(const EngineState& e) {
     logReg("HWSTAM", readReg(base + RING_HWSTAM));
     log("\n[i915]      ");
     logReg("CSB_PTR", readReg(base + RING_CONTEXT_STATUS_PTR));
+    if (isGen12()) {
+        // The Gen11+ context status buffer is in the status page.
+        auto* hwsp = reinterpret_cast<volatile uint32_t*>(VMM::PhysToVirt(e.statusPage->pages[0]));
+        flushLine(&hwsp[INTEL_HWS_CSB_BUF0_INDEX]);
+        logReg("csb_write", hwsp[INTEL_HWS_CSB_WRITE_INDEX_GEN11]);
+        for (uint32_t i = 0; i < GEN11_CSB_ENTRIES; ++i) {
+            flushLine(&hwsp[INTEL_HWS_CSB_BUF0_INDEX + i * 2]);
+            logReg("csb", hwsp[INTEL_HWS_CSB_BUF0_INDEX + i * 2]);
+            logReg("", hwsp[INTEL_HWS_CSB_BUF0_INDEX + i * 2 + 1]);
+        }
+        logReg("EMR", readReg(base + RING_EMR));
+        log("\n");
+        return;
+    }
     for (uint32_t i = 0; i < CSB_ENTRIES; ++i) {
         logReg("csb", readReg(base + RING_EXECLISTS_STATUS_BUF + i * 8));
         logReg("", readReg(base + RING_EXECLISTS_STATUS_BUF + i * 8 + 4));
@@ -588,6 +654,13 @@ bool IntelGen9Driver::engineStoreTest(EngineId id) {
     }
     if (!forcewakeGet()) {
         return false;
+    }
+    if (!engine(id).present) {
+        log("[i915] ");
+        log(engine(id).name);
+        log(": not on this part (fused off), skipped\n");
+        forcewakePut();
+        return true;
     }
     const bool ok = runStores(engine(id));
     forcewakePut();
@@ -734,7 +807,7 @@ bool IntelGen9Driver::ppgttTest() {
     programPrivatePat();
     const bool render = runPpgttStores(engine(EngineId::Render));
     const bool blitter = runPpgttStores(engine(EngineId::Blitter));
-    const bool video = runPpgttStores(engine(EngineId::Video));
+    const bool video = !engine(EngineId::Video).present || runPpgttStores(engine(EngineId::Video));
     forcewakePut();
     return render && blitter && video;
 }
@@ -749,6 +822,9 @@ bool IntelGen9Driver::enableInterrupts() {
             return false;
         }
         msiRegistered = true;
+    }
+    if (isGen12()) {
+        return gen12EnableInterrupts();
     }
     writeReg(REG_MASTER_IRQ, 0);
     uint32_t enabled[2] = {};
@@ -784,6 +860,10 @@ bool IntelGen9Driver::enableInterrupts() {
 }
 
 void IntelGen9Driver::disableInterrupts() {
+    if (isGen12()) {
+        gen12DisableInterrupts();
+        return;
+    }
     interruptsOn = false;
     writeReg(REG_MASTER_IRQ, 0);
     for (uint32_t bank = 0; bank < 2; ++bank) {
@@ -799,6 +879,14 @@ void IntelGen9Driver::disableInterrupts() {
 // 0, master back on. Runs under the big kernel lock on whichever CPU the MSI
 // reaches.
 void IntelGen9Driver::handleInterrupt() {
+    if (isGen12()) {
+        gen12HandleInterrupt();
+        inInterrupt = true;
+        processRequests();
+        inInterrupt = false;
+        Scheduler::get().wakeAllBlockedProcesses();
+        return;
+    }
     writeReg(REG_MASTER_IRQ, 0);
     const uint32_t master = readReg(REG_MASTER_IRQ);
     constexpr uint32_t kBankMaster[2] = {MASTER_GT_RCS_IRQ | MASTER_GT_BCS_IRQ, MASTER_GT_VCS0_IRQ};
@@ -869,6 +957,9 @@ bool IntelGen9Driver::interruptTest() {
     bool ok = true;
     for (int i = 0; i < kEngineCount && ok; ++i) {
         EngineState& e = engines[i];
+        if (!e.present) {
+            continue;
+        }
         if (!resetEngine(e) || !setUpEngine(e)) {
             ok = false;
             break;
@@ -879,6 +970,9 @@ bool IntelGen9Driver::interruptTest() {
     }
     for (int i = 0; i < kEngineCount && ok; ++i) {
         EngineState& e = engines[i];
+        if (!e.present) {
+            continue;
+        }
         writeBufferDword(e.target, kInterruptOffset, 0);
         const uint32_t commands[] = {
             MI_STORE_DWORD_IMM_GEN4 | MI_USE_GGTT,
@@ -907,7 +1001,17 @@ bool IntelGen9Driver::interruptTest() {
         log(", store ");
         logHex32(value);
         log(value == kInterruptValue ? " (expected)\n" : " (expected 0x1a7e0001)\n");
-        if (!woke) {
+        if (!woke && isGen12()) {
+            logEngineState(e);
+            logReg("GFX_MSTR_IRQ", readReg(GEN11_GFX_MSTR_IRQ));
+            logReg("GT_INTR_DW0", readReg(gen11GtIntrDw(0)));
+            logReg("GT_INTR_DW1", readReg(gen11GtIntrDw(1)));
+            logReg("RENDER_COPY_INTR_ENABLE", readReg(GEN11_RENDER_COPY_INTR_ENABLE));
+            logReg("VCS_VECS_INTR_ENABLE", readReg(GEN11_VCS_VECS_INTR_ENABLE));
+            logReg("RING_IMR", readReg(e.base + RING_IMR));
+            log("\n");
+            logLapicOf(msiTargetCpu(bus, device, function));
+        } else if (!woke) {
             logEngineState(e);
             logReg("GT_IIR", readReg(gtIir(e.irqBank)));
             logReg("GT_IMR", readReg(gtImr(e.irqBank)));
@@ -1017,7 +1121,10 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
         const uint32_t seqno = userSeqno;
         uint32_t commands[400];
         uint32_t* cs = commands;
-        if (render) {
+        if (isGen12()) {
+            cs = gen12EmitDefaultContext(e, cs);
+            cs = emitGen12Breadcrumb(cs, render, seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+        } else if (render) {
             cs = emitFlushRcs(cs, true, true);
             cs = emitMocsTables(cs, GEN9_RCS_MOCS_BASE);
             cs = emitContextWorkarounds(cs, contextWorkarounds, contextWorkaroundCount);
@@ -1030,7 +1137,9 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
         } else {
             cs = emitFlushXcs(cs, true, id == EngineId::Video);
         }
-        cs = emitBreadcrumb(cs, render, seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+        if (!isGen12()) {
+            cs = emitBreadcrumb(cs, render, seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+        }
         if ((cs - commands) % 2 != 0) {
             *cs++ = MI_NOOP;
         }
@@ -1039,23 +1148,31 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
             *bufferDword(scratch.ring, i * 4) = commands[i];
         }
         flushRange(scratch.ring, 0, bytes);
-        ContextSetup setup = {};
-        setup.layout = e.layout;
-        setup.engineBase = e.base;
-        setup.ringGgtt = static_cast<uint32_t>(scratch.ring->gttOffset);
-        setup.ringBytes = static_cast<uint32_t>(kContextRingBytes);
-        setup.head = 0;
-        setup.tail = bytes;
-        setup.fourLevel = true;
-        setup.pml4 = vm->pml4;
-        setup.rpcs = render ? rpcs : 0;
-        for (uint64_t offset = 0; offset < LRC_STATE_OFFSET; offset += 4) {
-            *bufferDword(scratch.image, offset) = 0;
+        if (isGen12()) {
+            gen12BuildContext(e, scratch.image, scratch.ring, static_cast<uint32_t>(kContextRingBytes), 0, bytes,
+                              vm->pml4, false);
+            writeBufferDword(e.target, kUserSeqnoOffset, 0);
+            writeElsp(e, gen12ContextDescriptor(static_cast<uint32_t>(scratch.image->gttOffset), scratch.hwId,
+                                                e.engineClass, e.instance, true, true));
+        } else {
+            ContextSetup setup = {};
+            setup.layout = e.layout;
+            setup.engineBase = e.base;
+            setup.ringGgtt = static_cast<uint32_t>(scratch.ring->gttOffset);
+            setup.ringBytes = static_cast<uint32_t>(kContextRingBytes);
+            setup.head = 0;
+            setup.tail = bytes;
+            setup.fourLevel = true;
+            setup.pml4 = vm->pml4;
+            setup.rpcs = render ? rpcs : 0;
+            for (uint64_t offset = 0; offset < LRC_STATE_OFFSET; offset += 4) {
+                *bufferDword(scratch.image, offset) = 0;
+            }
+            buildContextState(const_cast<uint32_t*>(bufferDword(scratch.image, LRC_STATE_OFFSET)), setup);
+            flushRange(scratch.image, 0, LRC_STATE_OFFSET + GTT_PAGE_SIZE);
+            writeBufferDword(e.target, kUserSeqnoOffset, 0);
+            writeElsp(e, contextDescriptor(static_cast<uint32_t>(scratch.image->gttOffset), scratch.hwId, true));
         }
-        buildContextState(const_cast<uint32_t*>(bufferDword(scratch.image, LRC_STATE_OFFSET)), setup);
-        flushRange(scratch.image, 0, LRC_STATE_OFFSET + GTT_PAGE_SIZE);
-        writeBufferDword(e.target, kUserSeqnoOffset, 0);
-        writeElsp(e, contextDescriptor(static_cast<uint32_t>(scratch.image->gttOffset), scratch.hwId, true));
         ok = waitMs(kRunMs, [&] { return readBufferDword(e.target, kUserSeqnoOffset) == seqno; });
         if (!ok) {
             log("[i915] ");
@@ -1094,7 +1211,9 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
             asm volatile("mfence" ::: "memory");
             memcpy(e.defaultImage + static_cast<uint64_t>(page) * GTT_PAGE_SIZE, source, GTT_PAGE_SIZE);
         }
-        if (render && !contextWorkaroundsChecked) {
+        if (isGen12()) {
+            gen12VerifyContextWorkarounds(e);
+        } else if (render && !contextWorkaroundsChecked) {
             contextWorkaroundsChecked = true;
             verifyContextWorkarounds();
         }
@@ -1102,7 +1221,7 @@ bool IntelGen9Driver::recordDefaultContext(EngineId id) {
         log(e.name);
         log(": default context recorded (");
         logDec(e.contextBytes / 1024);
-        log(render ? " KiB, after the null-state batch)\n" : " KiB)\n");
+        log(render && !isGen12() ? " KiB, after the null-state batch)\n" : " KiB)\n");
     }
     if (scratch.image || scratch.ring) {
         destroyHwContext(scratch);
@@ -1146,6 +1265,9 @@ void IntelGen9Driver::destroyHwContext(HwContext& context) {
 // setup, a reset and set-up engine with its workarounds, its default
 // context, and the interrupts the requests' waiters sleep on.
 bool IntelGen9Driver::prepareEngine(EngineState& e, EngineId id) {
+    if (!e.present) {
+        return false;
+    }
     if (e.userReady && e.workaroundsApplied && e.defaultImage && interruptsOn) {
         return true;
     }
@@ -1168,7 +1290,15 @@ int IntelGen9Driver::queueRequest(Request* request) {
     if (!request || !request->vm || !request->context || !request->context->image || !initializeGtt()) {
         return -19;   // ENODEV
     }
+    // Gen12: only with i915=gen12 until gpu-test's experiments have been run
+    // on such a machine (the DRM node does not open without it either).
+    if (isGen12() && !gen12Allowed()) {
+        return -19;   // ENODEV
+    }
     EngineState& e = engine(request->engine);
+    if (!e.present) {
+        return -19;
+    }
     // Not while gpu-test holds the engines: its experiment may be using
     // this one (the request is prepared for when it is dispatched).
     if (!enginesClaimed && !prepareEngine(e, request->engine)) {
@@ -1206,9 +1336,18 @@ void IntelGen9Driver::dispatch(EngineState& e, Request* request) {
 
     uint32_t commands[64];
     uint32_t* cs = commands;
-    cs = render ? emitFlushRcs(cs, false, true) : emitFlushXcs(cs, true, e.base == VCS_RING_BASE);
-    cs = emitBatchStart(cs, request->batchVa, true);
-    cs = emitBreadcrumb(cs, render, request->seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+    if (isGen12()) {
+        // gen12_emit_flush_rcs/_xcs (EMIT_INVALIDATE), gen8_emit_bb_start,
+        // gen12_emit_fini_breadcrumb_rcs/_xcs.
+        cs = render ? emitGen12FlushRcs(cs, false, true) : emitGen12FlushXcs(cs, e.base, e.engineClass, true);
+        cs = emitBatchStart(cs, request->batchVa, true);
+        cs = emitGen12Breadcrumb(cs, render, request->seqno,
+                                 static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+    } else {
+        cs = render ? emitFlushRcs(cs, false, true) : emitFlushXcs(cs, true, e.base == VCS_RING_BASE);
+        cs = emitBatchStart(cs, request->batchVa, true);
+        cs = emitBreadcrumb(cs, render, request->seqno, static_cast<uint32_t>(e.target->gttOffset + kUserSeqnoOffset));
+    }
     if ((cs - commands) % 2 != 0) {
         *cs++ = MI_NOOP;   // the tail must be qword aligned
     }
@@ -1230,7 +1369,21 @@ void IntelGen9Driver::dispatch(EngineState& e, Request* request) {
     const uint32_t tail = (at + bytes) % ringBytes;
 
     auto* regs = const_cast<uint32_t*>(bufferDword(context.image, LRC_STATE_OFFSET));
-    if (first) {
+    if (isGen12()) {
+        const int index = static_cast<int>(&e - engines);
+        if (first) {
+            for (uint32_t page = 0; page < context.image->pageCount; ++page) {
+                memcpy(reinterpret_cast<void*>(VMM::PhysToVirt(context.image->pages[page])),
+                       e.defaultImage + static_cast<uint64_t>(page) * GTT_PAGE_SIZE, GTT_PAGE_SIZE);
+            }
+            gen12BuildContext(e, context.image, context.ring, ringBytes, head, tail, request->vm->pml4, true);
+        } else {
+            prepareGen12ContextResubmit(regs, head, tail);
+            setGen12WaBbRegs(regs, static_cast<uint32_t>(context.image->gttOffset + e.waBbPage * GTT_PAGE_SIZE),
+                             gen12IndirectBytes[index]);
+            flushRange(context.image, LRC_STATE_OFFSET, GTT_PAGE_SIZE);
+        }
+    } else if (first) {
         for (uint32_t page = 0; page < context.image->pageCount; ++page) {
             memcpy(reinterpret_cast<void*>(VMM::PhysToVirt(context.image->pages[page])),
                    e.defaultImage + static_cast<uint64_t>(page) * GTT_PAGE_SIZE, GTT_PAGE_SIZE);
@@ -1273,6 +1426,11 @@ void IntelGen9Driver::dispatch(EngineState& e, Request* request) {
     }
     ++stats.dispatched;
     e.active = request;
+    if (isGen12()) {
+        writeElsp(e, gen12ContextDescriptor(static_cast<uint32_t>(context.image->gttOffset), context.hwId,
+                                            e.engineClass, e.instance, true, first));
+        return;
+    }
     writeElsp(e, contextDescriptor(static_cast<uint32_t>(context.image->gttOffset), context.hwId, true));
 }
 
@@ -1287,6 +1445,9 @@ bool IntelGen9Driver::activeDone(EngineState& e) {
 }
 
 uint32_t IntelGen9Driver::drainCsb(EngineState& e) {
+    if (isGen12()) {
+        return gen12DrainCsb(e);
+    }
     const uint32_t write = readReg(e.base + RING_CONTEXT_STATUS_PTR) & 0x7;
     if (write >= CSB_ENTRIES) {
         return 0;   // reads 7 after a reset until the first event (then entry 0)
@@ -1308,6 +1469,9 @@ uint32_t IntelGen9Driver::drainCsb(EngineState& e) {
 bool IntelGen9Driver::waitEngineIdle(EngineState& e, uint64_t ms) {
     return waitMs(ms, [&] {
         e.idleEvents += drainCsb(e);
+        if (isGen12()) {
+            return e.csbIdle;
+        }
         return e.csbIdle && (readReg(e.base + RING_CONTEXT_STATUS_PTR) & 0x7) < CSB_ENTRIES;
     });
 }

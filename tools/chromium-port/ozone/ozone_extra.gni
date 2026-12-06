@@ -1,0 +1,9 @@
+# Named by ozone_extra_path in args.gn: the InstantOS platform beside the
+# built-in ones (headless stays the default; --ozone-platform=instantos picks
+# this one).
+ozone_external_platforms = [ "instantos" ]
+ozone_external_platform_deps = [ "platform/instantos" ]
+ozone_external_platform_test_deps = []
+ozone_external_platform_integration_test_deps = []
+ozone_external_platform_ui_test_support_deps = []
+ozone_external_interactive_ui_tests_deps = []

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>input</title>
+<style>
+  body { font: 16px sans-serif; margin: 0; }
+  #top { height: 120px; background: #e8e0ff; }
+  .row { height: 60px; border-bottom: 1px solid #ccc; padding-left: 8px; }
+  input { font-size: 16px; margin: 8px; }
+</style>
+<div id="top">INPUT TEST <input id="field" placeholder="type here"></div>
+<div id="rows"></div>
+<script>
+  // Every input event the page gets, on the console (content_shell prints it
+  // to stderr, which run-desktop.sh puts on the serial log as INFO:CONSOLE).
+  const rows = document.getElementById("rows");
+  for (let i = 0; i < 100; i++) {
+    const d = document.createElement("div");
+    d.className = "row";
+    d.textContent = "row " + i;
+    rows.appendChild(d);
+  }
+  const log = (...a) => console.log("INPUT", ...a);
+  addEventListener("mousedown", e => log("mousedown", e.button, e.clientX, e.clientY, e.detail));
+  addEventListener("mouseup", e => log("mouseup", e.button, e.clientX, e.clientY));
+  addEventListener("click", e => log("click", e.clientX, e.clientY, e.detail));
+  addEventListener("dblclick", e => log("dblclick", e.clientX, e.clientY));
+  addEventListener("wheel", e => log("wheel", e.deltaX, e.deltaY, e.deltaMode));
+  addEventListener("keydown", e => log("keydown", e.key, e.code, e.shiftKey, e.ctrlKey));
+  addEventListener("keyup", e => log("keyup", e.key, e.code));
+  addEventListener("input", e => log("input", e.target.value));
+  addEventListener("focus", () => log("focus"));
+  addEventListener("blur", () => log("blur"));
+  let last = -1;
+  addEventListener("scroll", () => {
+    const y = Math.round(scrollY);
+    if (Math.abs(y - last) >= 50) { last = y; log("scroll", y); }
+  });
+  log("ready", innerWidth, innerHeight, document.hasFocus());
+</script>

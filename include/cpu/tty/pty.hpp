@@ -118,6 +118,13 @@ public:
     void setTermios(const KernelTermios* in);
     void getWinsize(KernelWinsize* out) const;
     void setWinsize(const KernelWinsize* in);
+    // FIONREAD: what a read of this side would find now (a slave in canonical
+    // mode: nothing until a line is complete).
+    uint64_t readableBytes(bool masterSide) const {
+        if (masterSide) return outputRing.size;
+        if ((termios.c_lflag & PTY_ICANON) && canonicalSegments == 0) return 0;
+        return inputRing.size;
+    }
     uint32_t getForegroundPgid() const { return foregroundPgid; }
     void setForegroundPgid(uint32_t pgid) { foregroundPgid = pgid; }
     uint32_t getSession() const { return controllingSession; }

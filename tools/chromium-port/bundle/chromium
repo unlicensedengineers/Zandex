@@ -1,0 +1,39 @@
+#!/bin/sh
+# stuff/bin/chromium of the Chromium bundle: chrome beside it on the InstantOS
+# Ozone platform. No sandbox or zygote (the kernel has neither seccomp nor
+# namespaces). The GPU's work runs in a GPU process of its own, which draws
+# into the browser's windows through the kernel's WindowShare: when it
+# crashes, Chromium starts another (or falls back) and the browser goes on.
+#
+# Drawing, when the system has a GPU node (else on the CPU):
+#   egl          Mesa's GLES (iris); the GPU's buffers go to the compositor
+#                as they are (no copy). The default.
+#   vulkan       ANGLE on Vulkan (anv); each frame is read back and copied.
+#   swiftshader  ANGLE on SwiftShader, Vulkan on the CPU (works in a VM).
+#   off          the CPU.
+# CHROMIUM_GPU, else the first word of ~/.config/chromium-gpu, chooses.
+# ~/.config/chromium-flags.conf adds flags, one or more a line (# starts a
+# comment).
+d=${0%/*}
+# The bundle's fonts (chromium.app sets it too): without a fontconfig file
+# chrome has no fonts, and its first text stops it (render_text_harfbuzz).
+[ -n "${FONTCONFIG_FILE:-}" ] || [ ! -f "$d/../share/fonts.conf" ] || export FONTCONFIG_FILE="$d/../share/fonts.conf"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+mode=${CHROMIUM_GPU:-}
+[ -z "$mode" ] && [ -f "$config/chromium-gpu" ] && read -r mode _ < "$config/chromium-gpu"
+[ -z "$mode" ] && mode=auto
+if [ "$mode" = auto ]; then
+  if [ -e /dev/dri/renderD128 ]; then mode=egl; else mode=off; fi
+fi
+case "$mode" in
+  egl)         gpu="--use-gl=egl --ignore-gpu-blocklist" ;;
+  vulkan)      gpu="--use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist" ;;
+  swiftshader) gpu="--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" ;;
+  *)           gpu="--disable-gpu" ;;
+esac
+extra=
+[ -f "$config/chromium-flags.conf" ] && extra=$(sed 's/#.*//' "$config/chromium-flags.conf")
+# $gpu and $extra split into words on purpose.
+exec "$d/chrome" --ozone-platform=instantos $gpu \
+  --no-sandbox --no-zygote --no-first-run --no-default-browser-check \
+  --password-store=basic $extra "$@"

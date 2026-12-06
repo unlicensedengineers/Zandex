@@ -136,7 +136,8 @@ struct DisplayMode {
 inline DisplayMode interpretPlane(uint32_t planeCtl, uint32_t planeStride,
                                   uint32_t pipeSrcsz, uint32_t planeSurf,
                                   uint32_t fallbackW, uint32_t fallbackH,
-                                  uint32_t fallbackStride) {
+                                  uint32_t fallbackStride,
+                                  uint32_t strideMask = 0x3FF) {   // 0xFFF from display version 11
     DisplayMode m = {};
     m.bpp = 32;
     m.surfaceGtt = static_cast<uint64_t>(planeSurf & ~0xFFFu);
@@ -152,7 +153,7 @@ inline DisplayMode interpretPlane(uint32_t planeCtl, uint32_t planeStride,
     if (enabled && srcW > 1 && srcH > 1 && srcW <= 8192 && srcH <= 8192) {
         m.width = srcW;
         m.height = srcH;
-        const uint32_t strideBytes = (planeStride & 0x3FF) * PLANE_STRIDE_UNIT;
+        const uint32_t strideBytes = (planeStride & strideMask) * PLANE_STRIDE_UNIT;
         m.stride = (strideBytes >= srcW * 4) ? strideBytes : srcW * 4;
         m.valid = m.tiledLinear; // only the linear case is safe to scan out as-is.
     }

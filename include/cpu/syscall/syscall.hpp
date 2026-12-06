@@ -188,6 +188,16 @@ enum WindowStateFlags : uint32_t {
     WindowStateWantsFullscreen = 1 << 5
 };
 
+// CompositorCreateWindow's flags.
+enum WindowCreateFlags : uint32_t {
+    // A popup (a menu, a drop-down list, a tooltip): no frame, no taskbar
+    // tile, never focused (the keys stay with its owner's focused window),
+    // always over the ordinary windows. It starts hidden; its owner places it
+    // in screen coordinates (its x, y are its content's) and shows and hides
+    // it (PopupPlace, PopupShow, PopupHide).
+    WindowFlagPopup = 1 << 0
+};
+
 enum class WindowControlAction : uint32_t {
     Restore = 0,
     Minimize = 1,
@@ -204,7 +214,15 @@ enum class WindowControlAction : uint32_t {
     // Compositor only: the window's content at (x, y), width x height (the
     // screen), and back to where it was.
     Fullscreen = 8,
-    ExitFullscreen = 9
+    ExitFullscreen = 9,
+    // The owner, on a popup of its own: its content at (x, y) of the screen
+    // (maxXY = x | y << 32), maxWidth x maxHeight; shown over everything;
+    // hidden. No window events follow.
+    PopupPlace = 10,
+    PopupShow = 11,
+    PopupHide = 12,
+    // The owner, on any window of its own: as Minimize.
+    RequestMinimize = 13
 };
 
 struct WindowInfo {
@@ -659,6 +677,17 @@ enum class SyscallNumber : uint64_t {
     SleepNs,               // 189: (ns) sleep at least this long, to the tick (nanosleep)
     Epoll,                 // 190: (op, a, b, c, d) Linux's epoll: 0 create(flags), 1 ctl(ep, op, handle, event*), 2 wait(ep, events*, max, ms)
     EventFd,               // 191: (initial, flags) Linux's eventfd: a counter read and written as 8 bytes
+    WindowShare,           // 192: (op, arg) 0: the id of the caller's window handle arg; 1: a drawing handle to window id arg (its owner process or a descendant)
+};
+
+// WindowShare (192): another process draws into a window. Op 1 gives the
+// owner's process or one it started (Chromium's GPU process) a handle that
+// can attach and commit surfaces to window `arg` (by the id op 0 told the
+// owner); it never keeps the window open: the window goes when its owner's
+// handles do, and the drawing handle then fails. -ENOENT, -EPERM.
+enum class WindowShareOp : uint64_t {
+    Id = 0,
+    OpenForDrawing = 1,
 };
 
 // Clipboard (185): the system's clipboard and its history (cpu/clipboard.hpp,
@@ -1162,6 +1191,7 @@ private:
     
 public:
     static bool isValidUserPointer(uint64_t ptr, size_t size);
+    static bool isWritableUserRange(uint64_t ptr, size_t size);
     static bool copyFromUser(void* dest, uint64_t src, size_t size);
     static bool copyToUser(uint64_t dest, const void* src, size_t size);
     static bool copyStringFromUser(uint64_t src, char* dest, size_t destSize);
@@ -1330,6 +1360,7 @@ private:
     uint64_t sys_get_unix_time_ns();
     uint64_t sys_set_unix_time(uint64_t unix_ns);
     uint64_t sys_window_post_event(uint64_t window_id, uint64_t event_ptr);
+    uint64_t sys_window_share(uint64_t op, uint64_t arg);
     uint64_t sys_kernel_log(uint64_t buffer, uint64_t length);
     uint64_t sys_gpu_test(uint64_t command, uint64_t buffer, uint64_t length);
     uint64_t sys_audio_test(uint64_t command, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
