@@ -47,7 +47,7 @@ Status: done (matches the frame), partial (what is missing is listed), todo.
 | 05 Quick settings | done | Bluetooth and Battery saver say Unavailable (no Bluetooth stack, no battery driver); the media card appears once apps publish what they play; brightness is a software filter (no backlight control yet) |
 | 06 Notifications & calendar | done | apps post with ui::notify (or /bin/notify); the calendar's events come with the Calendar app |
 | 07 Window switcher | done | Alt+Tab (the kernel keeps it from windows); virtual desktops, Super+Left/Right |
-| 08 Snap layouts | todo | new |
+| 08 Snap layouts | done | opens at once on the maximize button (no delay in the design) |
 | 09 Context menus | todo | |
 | 10 Power dialog | done | the unsaved-work list needs apps to report unsaved work; the update note needs updates; Sleep needs suspend |
 | 11 Volume overlay & low battery | todo | new |
