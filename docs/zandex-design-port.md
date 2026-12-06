@@ -43,10 +43,10 @@ Status: done (matches the frame), partial (what is missing is listed), todo.
 | 01 Lock screen | done | the glance line (next event, notifications) appears once Calendar and notifications exist; the battery once there is a battery driver |
 | 02 Desktop · Files | partial | taskbar done (Music's tile appears once Music is installed); the Files window is Apps 01 |
 | 03 Launcher | done | apps the design pins that do not exist yet (Music, Photos, Mail, Calendar, Calculator) appear once built; app names change with their redesigns; More opens Files until Files has Recent |
-| 04 Launcher · Search results | todo | |
+| 04 Launcher · Search results | done | settings results come from the Settings app's index (settings/src/search_index.inc); "last opened" waits for app usage history |
 | 05 Quick settings | done | Bluetooth and Battery saver say Unavailable (no Bluetooth stack, no battery driver); the media card appears once apps publish what they play; brightness is a software filter (no backlight control yet) |
-| 06 Notifications & calendar | todo | new: notification centre |
-| 07 Window switcher | todo | new |
+| 06 Notifications & calendar | done | apps post with ui::notify (or /bin/notify); the calendar's events come with the Calendar app |
+| 07 Window switcher | done | Alt+Tab (the kernel keeps it from windows); virtual desktops, Super+Left/Right |
 | 08 Snap layouts | todo | new |
 | 09 Context menus | todo | |
 | 10 Power dialog | done | the unsaved-work list needs apps to report unsaved work; the update note needs updates; Sleep needs suspend |
