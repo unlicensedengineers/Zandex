@@ -84,8 +84,11 @@ void Layout::mountSystemTrees(void* initrd, size_t initrdSize, bool installedRoo
         vfs.mount(VFS::newMountDirectory(), "/Apps", true);
     }
     static InitrdFS appsFs(initrd, initrdSize, "Apps");
-    static char bundles[16][64];
-    const int count = appsFs.childDirectories("Apps", bundles, 16);
+    // Every bundle in the image (there were 16 at most: the 17th and later,
+    // NetSurf among them, went missing).
+    constexpr int kMaxBundles = 48;
+    static char bundles[kMaxBundles][64];
+    const int count = appsFs.childDirectories("Apps", bundles, kMaxBundles);
     int mounted = 0;
     for (int i = 0; i < count; i++) {
         char at[96];
