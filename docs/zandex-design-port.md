@@ -68,7 +68,12 @@ and dialogs (the Add a user one) are the design's.
 | 05 Bluetooth & devices | done | no Bluetooth stack: the switch is off; the cards are the keyboard, pointer and sound output; Other devices lists the disks |
 | 06 Appearance | done | Match sunset and Change every day come later; Text size needs UI scaling; accent colour and Start under More |
 | 07 Accounts · Add user | done | rows open a question (password, access, remove); Guest access comes later |
-| 08-13 | todo | |
+| 08 Time & language · Date & time | done | time zones are real (timezone.hpp: a zone table with EU/US/AU/NZ summer time; time.zone, time.24h, time.week-start) and every clock and calendar shows local time; Set time automatically and the server are honoured by network-manager; the search dropdown is as in this frame |
+| 09 Updates · Downloading | done | no update service: the card says so; what's new lists this version's real changes; app updates are in Store |
+| 10 Privacy & security | done | firewall and disk encryption: not yet; camera, microphone, location: no support; notification banners are a real switch |
+| 11 Apps · Installed | done | sizes are the bundle folders'; Uninstall for apps in ~/Apps; App settings and Reset app data later |
+| 12 Accessibility | done | pointer size, mono audio, screen flash and reduce motion work; text size, high contrast, magnifier, sticky keys, screen reader later |
+| 13 Search results | done | |
 
 ### Apps
 01 Files · Grid & preview, 02 Files · Copy conflict, 03 Store · Discover,
