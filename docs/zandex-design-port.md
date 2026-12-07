@@ -80,9 +80,10 @@ and dialogs (the Add a user one) are the design's.
 | --- | --- | --- |
 | 01 Files · Grid & preview | done | Share waits for something to share with; tags and photo details (taken, camera, where) need EXIF and a tag store; pictures open in Notepad until Photos exists; the fat32 root showed /config dozens of times (fixed in the kernel; an old test disk keeps its copies) |
 | 02 Files · Copy conflict | done | the progress card is in the Files window (not a desktop card); the frame's whole-screen dimming is the window's; a FAT32 bug hid new entries in a directory's later clusters (fixed) |
+| 03 Store · Discover | done | the pick is the best-rated app; New and updated lists updates first (the catalog has no dates); prices: none (everything is free) |
+| 04 Store · App detail · Installing | done | the catalog has no screenshots or permissions: About sits beside a details card instead; Cancel waits for the store tool to cancel |
 
-Todo: 03 Store · Discover,
-04 Store · App detail · Installing, 05 Music · Library (new app), 06 Photos ·
+Todo: 05 Music · Library (new app), 06 Photos ·
 Viewer (new app), 07 System monitor, 08 Notes · Editor (new app), 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
 app), 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
