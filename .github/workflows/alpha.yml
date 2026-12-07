@@ -1,0 +1,96 @@
+# Builds Zandex (tools/build-world.sh: the ports, then the ISO) on every push
+# and publishes the ISO to pkg.zandex.org/releases as an alpha image.
+#
+# Needs one repository secret, ZANDEX_TOKEN: a token made at
+# https://dev.zandex.org/#/tokens that may send Zandex images and is a trusted
+# source (so the image is published without waiting for review). Without the
+# secret the ISO is still built and kept as a run artifact.
+name: Alpha build
+
+on:
+  push:
+    branches: [main, zandex-design]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to pkg.zandex.org
+        type: boolean
+        default: true
+
+# one alpha at a time per branch; a newer push replaces a waiting one
+concurrency:
+  group: alpha-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION_BASE: 0.1.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install the build tools
+        run: bash tools/ci/deps.sh
+
+      # The ports (mlibc, bash, coreutils, OpenSSL, curl, NetSurf, ...) take
+      # most of the time; build-world.sh skips each one whose output exists.
+      # Any change to the port scripts or to mlibc's Zandex sysdeps builds
+      # them all again.
+      - name: Ports from the cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build
+            !build/*.iso
+          key: ports-v1-${{ hashFiles('tools/build-*.sh', 'tools/fetch-*.sh', 'tools/netsurf-port/**', 'outside/iUserApps/outside/mlibc-sysdeps/**') }}
+
+      - name: Build Zandex
+        run: bash tools/build-world.sh
+
+      - name: Build logs
+        if: always()
+        run: |
+          cat ~/zandex-world/summary.txt 2>/dev/null || true
+          for log in ~/zandex-world/*.log; do
+            name=$(basename "$log" .log)
+            if grep -q "^FAIL  $name " ~/zandex-world/summary.txt 2>/dev/null; then
+              echo "::group::$name"; tail -60 "$log"; echo "::endgroup::"
+            fi
+          done
+
+      - name: Version
+        id: v
+        run: |
+          echo "version=${VERSION_BASE}-alpha.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "notes=$(git log -1 --format='%h %s' | tr -cd '[:print:]' | cut -c1-200)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the ISO with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: zandex-${{ steps.v.outputs.version }}-x86_64
+          path: build/iboot.iso
+          retention-days: 14
+          compression-level: 0
+
+      - name: Publish to pkg.zandex.org
+        if: github.event_name == 'push' || inputs.publish
+        env:
+          ZANDEX_TOKEN: ${{ secrets.ZANDEX_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
+          NOTES: ${{ steps.v.outputs.notes }}
+        run: |
+          if [ -z "$ZANDEX_TOKEN" ]; then
+            echo "::warning::No ZANDEX_TOKEN secret: built, not published"
+            exit 0
+          fi
+          bash tools/ci/publish-alpha.sh

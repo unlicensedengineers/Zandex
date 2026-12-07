@@ -4,5 +4,6 @@ builddir
 *.log
 vboxserial.txt
 .*
+!.github/
 testing
 outside/iUserApps/outside/mlibc/
