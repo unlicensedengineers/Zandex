@@ -79,8 +79,9 @@ and dialogs (the Add a user one) are the design's.
 | Frame | Status | Notes |
 | --- | --- | --- |
 | 01 Files · Grid & preview | done | Share waits for something to share with; tags and photo details (taken, camera, where) need EXIF and a tag store; pictures open in Notepad until Photos exists; the fat32 root showed /config dozens of times (fixed in the kernel; an old test disk keeps its copies) |
+| 02 Files · Copy conflict | done | the progress card is in the Files window (not a desktop card); the frame's whole-screen dimming is the window's; a FAT32 bug hid new entries in a directory's later clusters (fixed) |
 
-Todo: 02 Files · Copy conflict, 03 Store · Discover,
+Todo: 03 Store · Discover,
 04 Store · App detail · Installing, 05 Music · Library (new app), 06 Photos ·
 Viewer (new app), 07 System monitor, 08 Notes · Editor (new app), 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
