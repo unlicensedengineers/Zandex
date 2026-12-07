@@ -7,7 +7,8 @@
 # pkg.zandex.org keeps the newest 20 alpha images.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-API="${ZANDEX_API:-https://dev.zandex.org}"
+# fixed: the token is only ever sent to dev.zandex.org
+API=https://dev.zandex.org
 : "${ZANDEX_TOKEN:?set ZANDEX_TOKEN (a dev.zandex.org token that may send images)}"
 : "${VERSION:?set VERSION}"
 iso="$ROOT/build/iboot.iso"
@@ -19,7 +20,7 @@ ln -s "$iso" "$tmp/$name"
 echo "uploading $name ($(du -h "$iso" | cut -f1)) to $API as alpha"
 # the token goes in a header file, so it is never on a command line
 printf 'Authorization: Bearer %s\n' "$ZANDEX_TOKEN" > "$tmp/auth"
-code=$(curl -sS -o "$tmp/out" -w '%{http_code}' --retry 2 \
+code=$(curl -sS -o "$tmp/out" -w '%{http_code}' --retry 2 --proto '=https' --tlsv1.2 --max-redirs 0 \
   -H @"$tmp/auth" \
   --form-string "version=$VERSION" --form-string channel=alpha --form-string "notes=${NOTES:-}" \
   -F "file=@$tmp/$name;type=application/octet-stream" \
