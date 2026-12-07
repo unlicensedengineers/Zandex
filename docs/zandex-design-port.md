@@ -82,8 +82,9 @@ and dialogs (the Add a user one) are the design's.
 | 02 Files · Copy conflict | done | the progress card is in the Files window (not a desktop card); the frame's whole-screen dimming is the window's; a FAT32 bug hid new entries in a directory's later clusters (fixed) |
 | 03 Store · Discover | done | the pick is the best-rated app; New and updated lists updates first (the catalog has no dates); prices: none (everything is free) |
 | 04 Store · App detail · Installing | done | the catalog has no screenshots or permissions: About sits beside a details card instead; Cancel waits for the store tool to cancel |
+| 05 Music · Library | partial | new app; WAV only (no MP3/OGG decoder yet); auto-advance at a track's end is unreliable (next to fix); Quick settings' media card doesn't read media.* yet |
 
-Todo: 05 Music · Library (new app), 06 Photos ·
+Todo: 06 Photos ·
 Viewer (new app), 07 System monitor, 08 Notes · Editor (new app), 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
 app), 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
