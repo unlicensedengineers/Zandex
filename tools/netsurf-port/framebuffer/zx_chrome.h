@@ -48,6 +48,7 @@ void zx_tabs_remove(struct gui_window *gw);
 void zx_tabs_activate(struct gui_window *gw);
 struct gui_window *zx_tabs_active(void);
 int zx_tabs_count(void);
+bool zx_tabs_full(void);	/* no room for another tab (gui.c refuses it) */
 
 /* Opens a tab: url NULL for the new tab page. */
 void zx_tab_open(const char *url, bool foreground);

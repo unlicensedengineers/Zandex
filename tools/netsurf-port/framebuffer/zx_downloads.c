@@ -9,6 +9,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,29 +135,46 @@ static struct gui_download_window *dl_create(download_context *ctx, struct gui_w
 	dw->sample_time = now();
 	dw->url = url ? strdup(nsurl_access(url)) : NULL;
 
-	snprintf(base, sizeof(base), "%s", name && *name ? name : "download");
-	for (char *c = base; *c; c++) {
-		if (*c == '/' || *c == '\\')
-			*c = '_';
+	/* The server names the file: keep it a plain name in ~/Downloads. No
+	 * path separators or control characters, not hidden (no leading dot),
+	 * no leading '-' or space, at most 120 bytes. */
+	{
+		const char *from = name && *name ? name : "download";
+		size_t n = 0;
+		while (*from == '.' || *from == '-' || *from == ' ')
+			from++;
+		for (; *from && n < 120; from++) {
+			unsigned char ch = (unsigned char)*from;
+			base[n++] = (ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == ':') ? '_' : (char)ch;
+		}
+		base[n] = 0;
+		if (n == 0)
+			snprintf(base, sizeof(base), "download");
 	}
 	char *dot = strrchr(base, '.');
 	if (dot != NULL && dot != base && strlen(dot) < sizeof(ext)) {
 		snprintf(ext, sizeof(ext), "%s", dot);
 		*dot = 0;
 	}
-	/* name, name (2), name (3), ... whichever is free */
+	/* name, name (2), name (3), ... whichever is free: made here and now
+	 * (O_EXCL), never following a link that is already there */
 	for (;;) {
-		struct stat st;
+		int fd;
 		if (count == 0)
 			snprintf(dw->name, sizeof(dw->name), "%s%s", base, ext);
 		else
 			snprintf(dw->name, sizeof(dw->name), "%s (%d)%s", base, count + 1, ext);
 		snprintf(dw->path, sizeof(dw->path), "%s/%s", dir, dw->name);
-		if (stat(dw->path, &st) != 0)
+		fd = open(dw->path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+		if (fd >= 0) {
+			dw->fp = fdopen(fd, "wb");
+			if (dw->fp == NULL)
+				close(fd);
 			break;
-		count++;
+		}
+		if (errno != EEXIST || ++count > 999)
+			break;
 	}
-	dw->fp = fopen(dw->path, "wb");
 	if (dw->fp == NULL) {
 		dw->state = FAILED;
 		snprintf(dw->reason, sizeof(dw->reason), "cannot write to Downloads");

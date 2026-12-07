@@ -62,6 +62,11 @@ int zx_tabs_count(void)
 	return tab_count;
 }
 
+bool zx_tabs_full(void)
+{
+	return tab_count >= MAX_TABS;
+}
+
 struct gui_window *zx_tabs_active(void)
 {
 	return active;
@@ -92,18 +97,18 @@ void zx_tabs_add(struct gui_window *gw, bool activate)
 {
 	int at = tab_count;
 
-	if (tab_count >= MAX_TABS) {
-		activate = true;	/* it still has to be somewhere */
-	} else {
-		/* after the active tab, as links opened in a new tab are */
-		for (int i = 0; i < tab_count; i++) {
-			if (tabs[i] == active && !gw->newtab)
-				at = i + 1;
-		}
-		memmove(&tabs[at + 1], &tabs[at], (tab_count - at) * sizeof(tabs[0]));
-		tabs[at] = gw;
-		tab_count++;
+	/* gui_window_create refuses a window when there is no room, so every
+	 * window is a tab and the active one is always among them */
+	if (tab_count >= MAX_TABS)
+		return;
+	/* after the active tab, as links opened in a new tab are */
+	for (int i = 0; i < tab_count; i++) {
+		if (tabs[i] == active && !gw->newtab)
+			at = i + 1;
 	}
+	memmove(&tabs[at + 1], &tabs[at], (tab_count - at) * sizeof(tabs[0]));
+	tabs[at] = gw;
+	tab_count++;
 	if (activate || active == NULL) {
 		zx_tabs_activate(gw);
 	} else {
@@ -120,8 +125,12 @@ void zx_tabs_remove(struct gui_window *gw)
 		if (tabs[i] == gw)
 			at = i;
 	}
-	if (at < 0)
+	if (at < 0) {
+		/* not a tab: still never leave a pointer to it behind */
+		if (gw == active)
+			active = tab_count > 0 ? tabs[0] : NULL;
 		return;
+	}
 	if (zx_popup_shown() != ZX_POPUP_NONE)
 		zx_popup_close();
 	memmove(&tabs[at], &tabs[at + 1], (tab_count - at - 1) * sizeof(tabs[0]));

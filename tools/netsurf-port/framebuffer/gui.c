@@ -1350,6 +1350,10 @@ gui_window_create(struct browser_window *bw,
 {
 	struct gui_window *gw;
 
+	/* Zandex: no room for another tab (48): no window */
+	if (zx_tabs_full())
+		return NULL;
+
 	gw = calloc(1, sizeof(struct gui_window));
 
 	if (gw == NULL)
