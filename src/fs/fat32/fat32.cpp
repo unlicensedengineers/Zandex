@@ -563,10 +563,14 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
         FAT32DirEntry* entries = (FAT32DirEntry*)buffer;
         uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
         
+        bool clusterEnded = false;
         for (uint32_t i = 0; i < entriesPerCluster; i++) {
             if (entries[i].name[0] == 0x00) {
-                kfree(buffer);
-                return false;
+                // The end of this cluster's entries; a later cluster of the
+                // directory may still hold some (written before createEntry
+                // marked the slots it skipped).
+                clusterEnded = true;
+                break;
             }
             
             if (static_cast<uint8_t>(entries[i].name[0]) == 0xE5) {
@@ -621,7 +625,8 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
             
             longName[0] = '\0';
         }
-        
+        (void)clusterEnded;
+        lfn.reset();
         kfree(buffer);
         cluster = getNextCluster(cluster);
     }
@@ -752,8 +757,7 @@ bool FAT32FS::shortNameTaken(uint32_t dirCluster, const char* shortName) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
             if (first == 0x00) {
-                done = true;
-                break;
+                break;   // this cluster's end; later clusters are looked at too
             }
             if (first == 0xE5 || entries[i].attr == FAT32_ATTR_LONG_NAME) continue;
             if (memcmp(entries[i].name, shortName, 11) == 0) {
@@ -884,6 +888,22 @@ bool FAT32FS::createEntry(uint32_t dirCluster, const char* name, uint8_t attr, u
                 return result;
             }
         }
+        // The entry goes into a later cluster: this one's free slots must
+        // not end the directory (0x00) before it, or listings stop here and
+        // never see it. They become deleted slots (0xE5) instead.
+        {
+            bool marked = false;
+            for (uint32_t i = 0; i < entriesPerCluster; ++i) {
+                if (entries[i].name[0] == 0x00) {
+                    entries[i].name[0] = static_cast<char>(0xE5);
+                    marked = true;
+                }
+            }
+            if (marked && !writeCluster(currentCluster, buffer)) {
+                kfree(buffer);
+                return false;
+            }
+        }
         lastCluster = currentCluster;
         currentCluster = getNextCluster(currentCluster);
     }
@@ -922,8 +942,7 @@ bool FAT32FS::deleteEntry(uint32_t dirCluster, const char* name) {
         for (uint32_t i = 0; i < entriesPerCluster; ++i) {
             const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
             if (first == 0x00) {
-                kfree(buffer);
-                return false;
+                break;   // this cluster's end (see findEntry)
             }
             if (first == 0xE5) {
                 lfn.reset();
@@ -1228,9 +1247,7 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
         
         for (uint32_t i = 0; i < entriesPerCluster && entryCount < count; i++) {
             if (dirEntries[i].name[0] == 0x00) {
-                kfree(buffer);
-                *read = entryCount;
-                return 0;
+                break;   // this cluster's end; a later one may hold more (see findEntry)
             }
             
             if (static_cast<uint8_t>(dirEntries[i].name[0]) == 0xE5) {
@@ -1280,7 +1297,7 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
             entryCount++;
             longName[0] = '\0';
         }
-        
+        lfn.reset();
         kfree(buffer);
         cluster = fs->getNextCluster(cluster);
     }
