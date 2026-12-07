@@ -87,7 +87,7 @@ and dialogs (the Add a user one) are the design's.
 | 07 System monitor | partial | tabs, cards, filter and End task as designed; the process table keeps its groups and heat columns (per-process disk and network, and "not responding", need the kernel to report them); no temperature sensor |
 | 08 Notes · Editor | done | new app, Markdown notes in ~/Notes; the picture tool is off (no picture blocks yet); inline chips such as "Known issue" are not a block kind |
 
-Todo: 08 Notes · Editor (new app), 09 Terminal
+Todo: 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
 app), 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
 Weather (new app): todo.
