@@ -90,9 +90,9 @@ and dialogs (the Add a user one) are the design's.
 | 10 Browser · New tab & downloads | todo | the browser is NetSurf's framebuffer frontend: proportional fonts need a FreeType port, tabs and downloads are not in that frontend; left for last |
 | 11 Calendar · Week | done | new app; week, day, month; event sheet; events in ~/.local/share/calendar/events.tsv |
 | 12 Calculator & Clock | done | two new apps; numbers with a space between thousands and a decimal comma as designed; alarms ring while Clock is open (there is no background alarm service) |
+| 13 Mail · Inbox | partial | new app on the mail in ~/Mail (.eml): reading, filing, starring, saving files, drafts all work; no IMAP/SMTP service exists, so accounts and sending say they are unavailable and replies wait in Drafts |
 
-Todo: 13 Mail · Inbox (new app), 14
-Weather (new app): todo.
+Todo: 14 Weather (new app): todo.
 
 ### Setup & sign-in
 | Frame | Status | Notes |
