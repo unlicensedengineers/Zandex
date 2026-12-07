@@ -87,9 +87,10 @@ and dialogs (the Add a user one) are the design's.
 | 07 System monitor | partial | tabs, cards, filter and End task as designed; the process table keeps its groups and heat columns (per-process disk and network, and "not responding", need the kernel to report them); no temperature sensor |
 | 08 Notes · Editor | done | new app, Markdown notes in ~/Notes; the picture tool is off (no picture blocks yet); inline chips such as "Known issue" are not a block kind |
 | 09 Terminal · Split panes | done | tabs, split (draggable), find on the screen; tab names are the shell's title (the folder), not a session name; no scrollback to search yet |
+| 10 Browser · New tab & downloads | todo | the browser is NetSurf's framebuffer frontend: proportional fonts need a FreeType port, tabs and downloads are not in that frontend; left for last |
+| 11 Calendar · Week | done | new app; week, day, month; event sheet; events in ~/.local/share/calendar/events.tsv |
 
-Todo: 10 Browser · New tab & downloads, 11 Calendar · Week (new
-app), 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
+Todo: 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
 Weather (new app): todo.
 
 ### Setup & sign-in
