@@ -84,8 +84,9 @@ and dialogs (the Add a user one) are the design's.
 | 04 Store · App detail · Installing | done | the catalog has no screenshots or permissions: About sits beside a details card instead; Cancel waits for the store tool to cancel |
 | 05 Music · Library | done | new app; WAV only (no MP3/OGG decoder yet); Quick settings' media card doesn't read media.* yet |
 | 06 Photos · Viewer | done | new app; rotate is in the view (not saved); Crop, Share and Edit wait for picture editing; the place (where it was taken) needs EXIF |
+| 07 System monitor | partial | tabs, cards, filter and End task as designed; the process table keeps its groups and heat columns (per-process disk and network, and "not responding", need the kernel to report them); no temperature sensor |
 
-Todo: 07 System monitor, 08 Notes · Editor (new app), 09 Terminal
+Todo: 08 Notes · Editor (new app), 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
 app), 12 Calculator & Clock (new apps), 13 Mail · Inbox (new app), 14
 Weather (new app): todo.
