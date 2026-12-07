@@ -85,6 +85,7 @@ and dialogs (the Add a user one) are the design's.
 | 05 Music · Library | done | new app; WAV only (no MP3/OGG decoder yet); Quick settings' media card doesn't read media.* yet |
 | 06 Photos · Viewer | done | new app; rotate is in the view (not saved); Crop, Share and Edit wait for picture editing; the place (where it was taken) needs EXIF |
 | 07 System monitor | partial | tabs, cards, filter and End task as designed; the process table keeps its groups and heat columns (per-process disk and network, and "not responding", need the kernel to report them); no temperature sensor |
+| 08 Notes · Editor | done | new app, Markdown notes in ~/Notes; the picture tool is off (no picture blocks yet); inline chips such as "Known issue" are not a block kind |
 
 Todo: 08 Notes · Editor (new app), 09 Terminal
 · Split panes, 10 Browser · New tab & downloads, 11 Calendar · Week (new
