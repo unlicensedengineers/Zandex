@@ -53,10 +53,22 @@ Status: done (matches the frame), partial (what is missing is listed), todo.
 | 11 Volume overlay & low battery | done | banners for every new notification; the low-battery one itself needs a battery driver |
 
 ### Settings
-01 Home, 02 System · Display, 03 System · Sound, 04 Network · Wi-Fi,
-05 Bluetooth & devices, 06 Appearance, 07 Accounts · Add user, 08 Time &
-language · Date & time, 09 Updates · Downloading, 10 Privacy & security,
-11 Apps · Installed, 12 Accessibility, 13 Search results: todo.
+Shared: the window is 1160 x 784; the sidebar has the design's categories
+(Network before Bluetooth & devices, Appearance, Updates); a top page's
+title is 24 down, a sub-page has its breadcrumb; rows, toggles (with their
+On/Off), selects, sliders, chips, the top card, group headings with a link
+and dialogs (the Add a user one) are the design's.
+
+| Frame | Status | Notes |
+| --- | --- | --- |
+| 01 Home | done | Rename opens About (no rename dialog yet); the version tile has no updates to offer (no update system) |
+| 02 System · Display | done | one display: the arrangement shows it alone, Identify shows its number; resolution, scale and refresh offer the mode in use; brightness is the desktop's software dimming; Night light is on/off (no schedule yet); HDR unavailable. Graphics (presentation) stays below |
+| 03 System · Sound | done | outputs as radios, the volume on the one in use; the volume mixer is real (audio-manager names streams by program, `audio.app.NAME`, `audio.playing`); Input says recording isn't supported yet; latency stays under Advanced |
+| 04 Network · Wi-Fi | done | no Wi-Fi driver: the page says so in the design's places; Ethernet uses the same top card |
+| 05 Bluetooth & devices | done | no Bluetooth stack: the switch is off; the cards are the keyboard, pointer and sound output; Other devices lists the disks |
+| 06 Appearance | done | Match sunset and Change every day come later; Text size needs UI scaling; accent colour and Start under More |
+| 07 Accounts · Add user | done | rows open a question (password, access, remove); Guest access comes later |
+| 08-13 | todo | |
 
 ### Apps
 01 Files · Grid & preview, 02 Files · Copy conflict, 03 Store · Discover,
