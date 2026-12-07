@@ -58,7 +58,9 @@ nserror fb_font_position(const struct plot_font_style *fstyle, const char *strin
 nserror fb_font_width(const struct plot_font_style *fstyle, const char *string, size_t length, int *width);
 
 
-#ifdef FB_USE_FREETYPE
+#if defined(FB_USE_STB)
+#include "framebuffer/font_stb.h"
+#elif defined(FB_USE_FREETYPE)
 #include "framebuffer/font_freetype.h"
 #else
 #include "framebuffer/font_internal.h"

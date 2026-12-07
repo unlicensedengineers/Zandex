@@ -29,6 +29,7 @@
 
 #include "utils/log.h"
 #include "netsurf/browser_window.h"
+#include "netsurf/browser.h"
 #include "netsurf/plotters.h"
 
 #include "framebuffer/gui.h"
@@ -62,7 +63,21 @@ fb_text_font_style(fbtk_widget_t *widget, int *font_height, int *padding,
 	else
 		*padding = 0;
 
-#ifdef FB_USE_FREETYPE
+#ifdef FB_USE_STB
+	if (widget->u.text.px > 0) {
+		/* Zandex: Inter at the given size, no padding */
+		*font_height = widget->u.text.px;
+		font_style->family = PLOT_FONT_FAMILY_SANS_SERIF;
+		font_style->size = (widget->u.text.px * 72 * PLOT_STYLE_SCALE) / browser_get_dpi();
+		font_style->weight = 400;
+		font_style->flags = FONTF_NONE;
+		font_style->background = widget->bg;
+		font_style->foreground = widget->fg;
+		return;
+	}
+	*padding += widget->height / 6;
+	*font_height = widget->height - *padding - *padding;
+#elif defined(FB_USE_FREETYPE)
 	*padding += widget->height / 6;
 	*font_height = widget->height - *padding - *padding;
 #else
@@ -109,6 +124,57 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 	if (fbtk_get_caret(widget, &caret_x, &caret_y, &caret_h)) {
 		caret = true;
 	}
+
+#ifdef FB_USE_STB
+	if (widget->u.text.px > 0) {
+		/* Zandex: centred on the font's own height, a placeholder while
+		 * empty, the text scrolled to keep the caret in view. */
+		nsfb_t *nsfb = fbtk_get_nsfb(widget);
+		float px = (float)widget->u.text.px;
+		int ascent, descent, baseline, scroll;
+
+		root = fbtk_get_root_widget(widget);
+		fbtk_get_bbox(widget, &bbox);
+		nsfb_claim(root->u.root.fb, &bbox);
+		if ((widget->bg & 0xFF000000) != 0) {
+			nsfb_plot_rectangle_fill(root->u.root.fb, &bbox, widget->bg);
+		}
+		zx_text_metrics(ZX_SANS, px, &ascent, &descent);
+		baseline = bbox.y0 + (widget->height - ascent - descent + 1) / 2 + ascent;
+
+		scroll = widget->u.text.scroll;
+		if (caret) {
+			if (caret_x - scroll > widget->width - 2)
+				scroll = caret_x - (widget->width - 2);
+			if (caret_x - scroll < 0)
+				scroll = caret_x;
+		} else {
+			scroll = 0;
+		}
+		if (scroll < 0)
+			scroll = 0;
+		widget->u.text.scroll = scroll;
+
+		if (widget->u.text.len > 0 && widget->u.text.text != NULL) {
+			zx_text_draw(nsfb, ZX_SANS, px, bbox.x0 - scroll, baseline,
+					widget->u.text.text, widget->u.text.len, widget->fg);
+		} else if (widget->u.text.placeholder != NULL) {
+			zx_text_draw_clipped(nsfb, ZX_SANS, px, bbox.x0, baseline, widget->width,
+					widget->u.text.placeholder, widget->u.text.placeholder_fg);
+		}
+		if (caret) {
+			nsfb_bbox_t line;
+			int h = widget->u.text.px + 4;
+			line.x0 = bbox.x0 + caret_x - scroll;
+			line.x1 = line.x0 + 1;
+			line.y0 = bbox.y0 + (widget->height - h) / 2;
+			line.y1 = line.y0 + h;
+			nsfb_plot_rectangle_fill(nsfb, &line, widget->u.text.caret);
+		}
+		nsfb_update(root->u.root.fb, &bbox);
+		return 0;
+	}
+#endif
 
 	root = fbtk_get_root_widget(widget);
 
@@ -194,6 +260,7 @@ static int fb_destroy_text(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	if (widget->u.text.text != NULL) {
 		free(widget->u.text.text);
 	}
+	free(widget->u.text.placeholder);
 
 	return 0;
 }
@@ -522,8 +589,10 @@ text_input_click(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 
 	widget->u.text.idx = widget->u.text.len;
 
+	if (widget->u.text.text == NULL)
+		widget->u.text.text = calloc(1, 1);
 	fb_font_position(&font_style, widget->u.text.text,
-			widget->u.text.len, cbi->x - border,
+			widget->u.text.len, cbi->x - border + widget->u.text.scroll,
 			&idx,
 			&widget->u.text.idx_offset);
 	widget->u.text.idx = idx;
@@ -560,6 +629,31 @@ fbtk_writable_text(fbtk_widget_t *widget, fbtk_enter_t enter, void *pw)
 	widget->u.text.pw = pw;
 
 	fbtk_set_handler(widget, FBTK_CBT_INPUT, text_input, widget);
+}
+
+/* exported function documented in fbtk.h */
+void
+fbtk_set_text_style(fbtk_widget_t *widget, int px, const char *placeholder,
+		colour placeholder_fg, colour caret)
+{
+	if ((widget == NULL) || (widget->type != FB_WIDGET_TYPE_TEXT))
+		return;
+	widget->u.text.px = px;
+	free(widget->u.text.placeholder);
+	widget->u.text.placeholder = placeholder ? strdup(placeholder) : NULL;
+	widget->u.text.placeholder_fg = placeholder_fg;
+	widget->u.text.caret = caret;
+	fbtk_request_redraw(widget);
+}
+
+/* exported function documented in fbtk.h */
+const char *
+fbtk_get_text(fbtk_widget_t *widget)
+{
+	if ((widget == NULL) || (widget->type != FB_WIDGET_TYPE_TEXT) ||
+			widget->u.text.text == NULL)
+		return "";
+	return widget->u.text.text;
 }
 
 /* exported function documented in fbtk.h */

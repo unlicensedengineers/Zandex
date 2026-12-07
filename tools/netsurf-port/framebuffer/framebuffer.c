@@ -397,7 +397,23 @@ framebuffer_plot_bitmap(const struct redraw_context *ctx,
 }
 
 
-#ifdef FB_USE_FREETYPE
+#if defined(FB_USE_STB)
+/* Text plotting in Zandex's fonts (font_stb.c); y is the baseline. */
+static nserror
+framebuffer_plot_text(const struct redraw_context *ctx,
+		const struct plot_font_style *fstyle,
+		int x,
+		int y,
+		const char *text,
+		size_t length)
+{
+	float px;
+	enum zx_face face = zx_face_for(fstyle, &px);
+	zx_text_draw(nsfb, face, px, x, y, text, length, fstyle->foreground);
+	return NSERROR_OK;
+}
+
+#elif defined(FB_USE_FREETYPE)
 /**
  * Text plotting.
  *

@@ -50,6 +50,11 @@ ifeq ($(NETSURF_FB_FONTLIB),freetype)
   endif
 endif
 
+# Zandex: stb_truetype in Zandex's fonts (font_stb.c), nothing to find
+ifeq ($(NETSURF_FB_FONTLIB),stb)
+  CFLAGS += -DFB_USE_STB
+endif
+
 # non optional pkg-configed libs
 LDFLAGS += -Wl,--whole-archive
 $(eval $(call pkg_config_find_and_add,libnsfb,libnsfb))
