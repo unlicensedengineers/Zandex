@@ -178,6 +178,7 @@ $(eval $(foreach V,$(filter FB_FONT_$(NETSURF_FB_FONTLIB)_%,$(.VARIABLES)),$(cal
 
 # S_FRONTEND are sources purely for the framebuffer build
 S_FRONTEND := gui.c framebuffer.c schedule.c bitmap.c fetch.c	\
+	zx_draw.c zx_chrome.c zx_newtab.c zx_downloads.c	\
 	findfile.c corewindow.c local_history.c clipboard.c
 
 # toolkit sources

@@ -48,6 +48,19 @@ struct gui_window {
 
 	int throbber_index;
 
+	/* Zandex (zx_chrome.h) */
+	char *title;		/* the page's */
+	char *url_text;		/* its address */
+	bool loading;
+	bool newtab;		/* shows the new tab page */
+	bool was_newtab;	/* left it, and no page has come yet */
+	bool url_editing;	/* the address is being typed */
+	bool adding_shortcut;	/* the new tab page asks for an address */
+	int hover;		/* what of the chrome the pointer is over */
+	int newtab_hover;	/* the same on the new tab page */
+	struct fbtk_widget_s *search;	/* the new tab page's field */
+	int bars;		/* scroll bars shown: 1 vertical, 2 horizontal, -1 not laid out */
+
 	struct gui_window *next;
 	struct gui_window *prev;
 };

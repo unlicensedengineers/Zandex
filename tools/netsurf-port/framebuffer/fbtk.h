@@ -594,6 +594,9 @@ void fbtk_set_text(fbtk_widget_t *widget, const char *text);
 void fbtk_set_text_style(fbtk_widget_t *widget, int px, const char *placeholder,
 		colour placeholder_fg, colour caret);
 
+/** Zandex: a widget's colours (the theme changed). */
+void fbtk_set_colours(fbtk_widget_t *widget, colour bg, colour fg);
+
 /** Zandex: the text of a text widget ("" when it has none). */
 const char *fbtk_get_text(fbtk_widget_t *widget);
 

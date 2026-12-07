@@ -647,6 +647,17 @@ fbtk_set_text_style(fbtk_widget_t *widget, int px, const char *placeholder,
 }
 
 /* exported function documented in fbtk.h */
+void
+fbtk_set_colours(fbtk_widget_t *widget, colour bg, colour fg)
+{
+	if (widget == NULL)
+		return;
+	widget->bg = bg;
+	widget->fg = fg;
+	fbtk_request_redraw(widget);
+}
+
+/* exported function documented in fbtk.h */
 const char *
 fbtk_get_text(fbtk_widget_t *widget)
 {
