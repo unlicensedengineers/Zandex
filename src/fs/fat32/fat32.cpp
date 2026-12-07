@@ -1321,6 +1321,13 @@ int FAT32FS::nodeCreate(VNode* parent, const char* name, uint32_t mode, VNode** 
     if (!parentNode || !parentNode->isDirectory) return -1;
     
     FAT32FS* fs = (FAT32FS*)parent->getFS();
+
+    // A name that is there already (another mkdir of /config each boot made
+    // a new directory of the same name every time).
+    {
+        FAT32DirEntry existing;
+        if (fs->findEntry(parentNode->cluster, name, &existing, nullptr, nullptr)) return -1;
+    }
     
     uint32_t newCluster = fs->allocateCluster();
     if (newCluster == 0) return -1;
@@ -1354,6 +1361,13 @@ int FAT32FS::nodeMkdir(VNode* parent, const char* name, uint32_t mode, VNode** r
     if (!parentNode || !parentNode->isDirectory) return -1;
     
     FAT32FS* fs = (FAT32FS*)parent->getFS();
+
+    // A name that is there already (another mkdir of /config each boot made
+    // a new directory of the same name every time).
+    {
+        FAT32DirEntry existing;
+        if (fs->findEntry(parentNode->cluster, name, &existing, nullptr, nullptr)) return -1;
+    }
     
     uint32_t newCluster = fs->allocateCluster();
     if (newCluster == 0) return -1;
