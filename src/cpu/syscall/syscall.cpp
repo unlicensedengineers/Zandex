@@ -435,6 +435,10 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_window_post_event(arg1, arg2);
         case WindowShare:
             return sys_window_share(arg1, arg2);
+        case Vmo:
+            return sys_vmo(arg1, arg2, arg3, arg4, arg5);
+        case Handle:
+            return sys_handle(arg1, arg2, arg3, arg4);
         case KernelLog:
             return sys_kernel_log(arg1, arg2);
         case GpuTest:

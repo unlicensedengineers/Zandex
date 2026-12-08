@@ -16,5 +16,11 @@ uint64_t mapDmaBufIntoCurrent(VNode* dmaBuf, uint64_t length);
 // read+write, write-back, held by `object` (an audio device's ring). The
 // address, or 0.
 uint64_t mapFramesIntoCurrent(MappedObject* object, uint64_t firstPhys, uint64_t pages);
+// Maps `length` bytes (rounded up to pages) of `object` from `offset`, its
+// pages made on fault (MappedObject::faultPage), at `addr` when `fixed`
+// (replacing what was there) or anywhere: a VMO's mapping. The address, or
+// -errno.
+int64_t mapObjectIntoCurrent(MappedObject* object, uint64_t addr, uint64_t length, uint64_t offset,
+                             uint64_t prot, uint64_t denyProt, bool fixed);
 // Takes such a mapping (or any range) out of the current process.
 void unmapRangeOfCurrent(uint64_t address, uint64_t length);

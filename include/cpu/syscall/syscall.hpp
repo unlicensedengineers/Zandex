@@ -678,6 +678,90 @@ enum class SyscallNumber : uint64_t {
     Epoll,                 // 190: (op, a, b, c, d) Linux's epoll: 0 create(flags), 1 ctl(ep, op, handle, event*), 2 wait(ep, events*, max, ms)
     EventFd,               // 191: (initial, flags) Linux's eventfd: a counter read and written as 8 bytes
     WindowShare,           // 192: (op, arg) 0: the id of the caller's window handle arg; 1: a drawing handle to window id arg (its owner process or a descendant)
+    Vmo,                   // 193: (op, a, b, c, d) virtual memory objects (VmoOp; plans/objects.md)
+    Handle,                // 194: (op, a, b, c) handles themselves (HandleOp): duplicate with fewer rights, replace, send, info
+};
+
+// Vmo (193): memory as an object held by handle (<instantos/vmo.h>). A new
+// VMO's handle has every right; Read/Write/Map/Execute/Resize/Duplicate/
+// Transfer limit what a handle may do, and a mapping's protection is limited
+// by its handle's rights, also later (mprotect answers EACCES). Errors are
+// -errno: EBADF (not a VMO), EACCES (a right missing), EPERM (a memfd's seal),
+// EINVAL, ENOMEM.
+enum class VmoOp : uint64_t {
+    Create = 0,    // (size, flags 0) -> handle
+    Read = 1,      // (handle, buffer, count, offset) -> bytes read (short at the end)
+    Write = 2,     // (handle, buffer, count, offset) -> bytes written (grows it)
+    GetSize = 3,   // (handle) -> size
+    SetSize = 4,   // (handle, size): Write and Resize; a mapping past the end reads zeros
+    Map = 5,       // (handle, VmoMapArgs*) -> address; unmap with Munmap
+    FromFd = 6,    // (fd) -> a memfd's or RamFS file's pages, or a regular file's (read-only)
+    Info = 7,      // (handle, VmoInfo*)
+    SetName = 8,   // (handle, name, length): Write
+    CreateChild = 9,   // (handle, VmoChildArgs*) -> handle: Read and Duplicate
+    OpRange = 10,      // (handle, VmoRangeOp, offset, length): Write
+};
+
+// A child (step 2). A snapshot (kVmoChildSnapshot) is copy-on-write: it reads
+// as the parent until a page of its own is made, by a write or a mapping
+// touching it (what the parent writes later may or may not show: Zircon's
+// "snapshot at least on write"); its handle gets Write and Resize. A slice
+// (kVmoChildSlice) is a window onto the same memory that cannot change size
+// and must lie inside the parent. Offsets page-aligned, sizes rounded up.
+constexpr uint64_t kVmoChildSnapshot = 1;
+constexpr uint64_t kVmoChildSlice = 2;
+// A strict snapshot: the parent's contents at this moment exactly (step 4).
+constexpr uint64_t kVmoChildSnapshotStrict = 4;
+// VmoInfo::flags: a file's pages (VmoOp::FromFd of a regular file, step 3).
+constexpr uint32_t kVmoInfoFile = 4;
+struct VmoChildArgs {
+    uint64_t flags;
+    uint64_t offset;
+    uint64_t size;
+};
+// Commit makes the pages now; Decommit gives them back (they read as zeros;
+// not on a snapshot); Zero zeroes them.
+enum class VmoRangeOp : uint64_t {
+    Commit = 1,
+    Decommit = 2,
+    Zero = 3,
+};
+
+// Protection is MemoryProtRead/Write/Execute (at least one) or MemoryProtNone;
+// 0 is refused. Without kVmoMapFixed, addr is ignored.
+constexpr uint64_t kVmoMapFixed = 1;
+struct VmoMapArgs {
+    uint64_t addr;
+    uint64_t offset;   // page-aligned, into the VMO
+    uint64_t length;   // rounded up to pages
+    uint64_t prot;
+    uint64_t flags;
+};
+
+struct VmoInfo {
+    uint64_t id;          // the object's id, as HandleInfo's
+    uint64_t size;
+    uint64_t committed;   // bytes of memory it holds now
+    uint32_t rights;      // the handle's
+    uint32_t flags;       // kVmoChildSnapshot, kVmoChildSlice: what kind of child it is
+    char name[32];
+    uint64_t mappings;    // regions of any process that map its pages
+};
+
+// Handle (194). Only VMO handles may be duplicated, replaced or sent for now;
+// Info answers for any handle.
+enum class HandleOp : uint64_t {
+    Duplicate = 0,   // (handle, rights) -> a new handle with those rights (a subset; kHandleSameRights)
+    Replace = 1,     // (handle, rights) -> a new handle, the old one closed
+    Send = 2,        // (handle, pid, flags kHandleSendMove) -> its value in process pid (needs Transfer)
+    Info = 3,        // (handle, HandleInfo*)
+};
+constexpr uint64_t kHandleSameRights = 0xFFFFFFFFULL;
+constexpr uint64_t kHandleSendMove = 1;
+struct HandleInfo {
+    uint32_t type;     // HandleType
+    uint32_t rights;
+    uint64_t id;       // the object's id, 0 for objects without one yet
 };
 
 // WindowShare (192): another process draws into a window. Op 1 gives the
@@ -1361,6 +1445,8 @@ private:
     uint64_t sys_set_unix_time(uint64_t unix_ns);
     uint64_t sys_window_post_event(uint64_t window_id, uint64_t event_ptr);
     uint64_t sys_window_share(uint64_t op, uint64_t arg);
+    uint64_t sys_vmo(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+    uint64_t sys_handle(uint64_t op, uint64_t a, uint64_t b, uint64_t c);
     uint64_t sys_kernel_log(uint64_t buffer, uint64_t length);
     uint64_t sys_gpu_test(uint64_t command, uint64_t buffer, uint64_t length);
     uint64_t sys_audio_test(uint64_t command, uint64_t a, uint64_t b, uint64_t c, uint64_t d);

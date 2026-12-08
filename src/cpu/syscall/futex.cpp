@@ -18,7 +18,8 @@
 // A waiter is queued under a key: the address space and the address, or, for a
 // page shared between processes (kSharedFrame: IPC shared memory, a dma-buf),
 // the physical address. Private memory cannot use the physical address: a fork
-// makes it copy-on-write, so a write between a wait and its wake may move it.
+// makes it copy-on-write, so a write between a wait and its wake may move it
+// (private file mappings and borrowed snapshot pages too, though kSharedFrame).
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/klock.hpp>
@@ -45,7 +46,10 @@ bool present(uint64_t entry) {
 }
 
 Key keyFor(Process* process, uint64_t address, uint64_t entry) {
-    if (present(entry) && (entry & kSharedFrame)) {
+    // A private mapping's page (kPrivateObject) and a borrowed one (a VMO
+    // snapshot's page that is still its parent's) are private memory: the
+    // frame moves on the first write, so a waiter keyed by it was never found.
+    if (present(entry) && (entry & kSharedFrame) && !(entry & (kPrivateObject | kBorrowedFrame))) {
         return {0, (entry & ADDR_MASK) | (address & (PAGE_SIZE - 1))};
     }
     return {reinterpret_cast<uint64_t>(process->getPageTable()), address};

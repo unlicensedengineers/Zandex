@@ -368,7 +368,7 @@ bool HandleTable::decodeHandle(uint64_t handle, HandleType* type, int* slot) {
     uint64_t rawType = handle >> TypeShift;
     uint64_t rawSlot = handle & SlotMask;
     if (rawType == static_cast<uint64_t>(HandleType::None) ||
-        rawType > static_cast<uint64_t>(HandleType::Audio) ||   // the last type
+        rawType > static_cast<uint64_t>(HandleType::Vmo) ||     // the last type
         rawSlot >= MaxHandles) {
         return false;
     }

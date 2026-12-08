@@ -509,6 +509,7 @@ const char* handleTypeName(HandleType type) {
         case HandleType::Service: return "Service";
         case HandleType::Timer: return "Timer";
         case HandleType::SharedMemory: return "SharedMemory";
+        case HandleType::Vmo: return "Vmo";
         case HandleType::GpuContext: return "GpuContext";
         case HandleType::Font: return "Font";
         case HandleType::Pipe: return "Pipe";

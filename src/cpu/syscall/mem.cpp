@@ -8,6 +8,7 @@
 #include <fs/vfs/vfs.hpp>
 #include <cpu/syscall/shm.hpp>
 #include <cpu/syscall/user_mapping.hpp>
+#include <memory/file_cache.hpp>
 #include <memory/shared_pages.hpp>
 
 namespace {
@@ -198,6 +199,7 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
     // Memory that is the same in every process that maps it: a memfd or RamFS
     // file mapped MAP_SHARED, or anonymous shared memory (a new object).
     SharedPages* pagesObject = nullptr;
+    bool fileVmo = false;
     if (flags & kMapShared) {
         if (anonymous) {
             if (length > SharedPages::kMaxSize) return syscall_error(SysErrNoMemory);
@@ -212,6 +214,17 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
                 if (!sharedPagesMayWrite(node)) return syscall_error(SysErrPermission);
             }
             pagesObject->retainFile();   // until the region holds it
+        } else if (!(prot & MemoryProtWrite) && FileCache::caches(node) &&
+                   !current->getFD(args.fd, HandleRightWrite)) {
+            // A file on a disk or the initrd mapped shared and read-only
+            // through a handle that cannot write: the file's VMO, so every
+            // such mapping is the same pages and sees the file's later writes
+            // (plans/objects.md, step 4 stage 3).
+            if (offset >= SharedPages::kMaxSize || aligned_length > SharedPages::kMaxSize - offset) {
+                return syscall_error(SysErrInvalid);
+            }
+            pagesObject = SharedPages::forFile(file);   // with a file reference: until the region holds it
+            fileVmo = pagesObject != nullptr;
         }
     }
     struct DropPages {
@@ -251,7 +264,8 @@ uint64_t Syscall::sys_mmap_file(uint64_t argsPtr) {
 
     if (pagesObject) {
         // Its pages are mapped as they are touched (Process::handleDemandFault).
-        if (!current->mmapAddObjectRegion(virt, aligned_length, prot, pagesObject, anonymous ? 0 : offset)) {
+        if (!current->mmapAddObjectRegion(virt, aligned_length, prot, pagesObject, anonymous ? 0 : offset,
+                                          fileVmo ? MemoryProtWrite : 0)) {
             return syscall_error(SysErrNoMemory);
         }
         return virt;
@@ -327,7 +341,9 @@ uint64_t Syscall::sys_mprotect(uint64_t addr, uint64_t length, uint64_t prot) {
     // meanwhile then gets the new protection, or is there to be changed below
     // (the other way round, a guard page made PROT_NONE could come back
     // writable).
-    current->mmapProtectRange(addr, pages * PAGE_SIZE, prot);
+    if (const int denied = current->mmapProtectRange(addr, pages * PAGE_SIZE, prot)) {
+        return static_cast<uint64_t>(static_cast<int64_t>(denied));
+    }
     MmLockGuard mm(current->mmLock());
     const uint64_t end = addr + pages * PAGE_SIZE;
     uint64_t va = VMM::NextMappedIn(pageTable, addr, end);
@@ -460,6 +476,45 @@ uint64_t mapFramesIntoCurrent(MappedObject* object, uint64_t firstPhys, uint64_t
         return 0;
     }
     return virt;
+}
+
+int64_t mapObjectIntoCurrent(MappedObject* object, uint64_t addr, uint64_t length, uint64_t offset,
+                             uint64_t prot, uint64_t denyProt, bool fixed) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current || !object || length == 0) {
+        return -SysErrInvalid;
+    }
+    const uint64_t aligned = (length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (aligned < length) {
+        return -SysErrInvalid;
+    }
+    uint64_t virt = addr;
+    if (fixed) {
+        if ((addr & (PAGE_SIZE - 1)) != 0 || addr == 0) {
+            return -SysErrInvalid;
+        }
+    } else {
+        virt = current->reserveMmapRegion(aligned);
+        if (virt == 0) {
+            return -SysErrNoMemory;
+        }
+    }
+    if (virt >= 0x0000800000000000ULL || virt + aligned < virt || virt + aligned > 0x0000800000000000ULL) {
+        return -SysErrNoMemory;
+    }
+    if (fixed) {
+        // What was there goes, as with a fixed mmap: the region first.
+        current->mmapSyncRange(virt, aligned);
+        current->mmapRemoveRange(virt, aligned);
+        KernelAsScope kas;
+        MmLockGuard mm(current->mmLock());
+        unmapUserPages(current->getPageTable(), virt, aligned / PAGE_SIZE);
+    }
+    // The pages are mapped as they are touched (Process::handleDemandFault).
+    if (!current->mmapAddObjectRegion(virt, aligned, prot, object, offset, denyProt)) {
+        return -SysErrNoMemory;
+    }
+    return static_cast<int64_t>(virt);
 }
 
 void unmapRangeOfCurrent(uint64_t address, uint64_t length) {

@@ -315,7 +315,7 @@ uint64_t Syscall::sys_fork() {
     // Run the copy on the kernel address space so all phys pointers are usable.
     uint64_t userCR3;
     asm volatile("mov %%cr3, %0" : "=r"(userCR3));
-    PageTable* kernelPML4 = VMM::GetAddressSpace();
+    PageTable* kernelPML4 = VMM::GetKernelAddressSpace();
     VMM::SetAddressSpace(kernelPML4);
 
     uint32_t childPid = Scheduler::get().allocatePID();
@@ -407,7 +407,7 @@ uint64_t Syscall::sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     uint64_t userCR3;
     asm volatile("mov %%cr3, %0" : "=r"(userCR3));
 
-    PageTable* kernelPML4 = VMM::GetAddressSpace();
+    PageTable* kernelPML4 = VMM::GetKernelAddressSpace();
     VMM::SetAddressSpace(kernelPML4);
 
     Process* newProc = ProcessExecutor::loadUserBinaryWithArgs(absolutePath, argc, kernelArgv, envc, kernelEnvp);

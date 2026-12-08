@@ -166,7 +166,16 @@ static void handleException(InterruptFrame* frame) {
     // mmap region is populated with a fresh zero page on first touch. Handles
     // both user faults and kernel-side accesses (copyToUser, driver reads) into
     // demand-paged buffers.
-    if (frame->interrupt == 0x0E && (frame->errCode & 0x1) == 0) {
+    // Not present, or a write to a page a VMO snapshot borrowed (read-only
+    // until it has its own copy; handleDemandFault makes it).
+    bool borrowedWrite = false;
+    if (frame->interrupt == 0x0E && (frame->errCode & 0x3) == 0x3) {
+        uint64_t addr;
+        asm volatile("mov %%cr2, %0" : "=r"(addr));
+        Process* p = Scheduler::get().getCurrentProcess();
+        borrowedWrite = p && p->getPageTable() && (VMM::LeafEntryIn(p->getPageTable(), addr) & (kBorrowedFrame | kPrivateObject));
+    }
+    if (frame->interrupt == 0x0E && ((frame->errCode & 0x1) == 0 || borrowedWrite)) {
         uint64_t cr2;
         asm volatile("mov %%cr2, %0" : "=r"(cr2));
         Process* faulting = Scheduler::get().getCurrentProcess();
