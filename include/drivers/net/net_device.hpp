@@ -99,3 +99,9 @@ struct InterruptFrame;
 // process woken by them is switched to straight away; only for a handler that
 // has already sent its EOI.
 void netDeviceInterrupt(InterruptFrame* frame, bool mayReschedule);
+
+// The computer's name: "zandex" unless the installer named it
+// (/config/hostname, read at boot by netLoadHostName). DHCP sends it, so other
+// devices see it on the network, and /etc/hostname holds it.
+const char* netHostName();
+void netLoadHostName();

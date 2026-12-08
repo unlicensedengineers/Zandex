@@ -1,5 +1,6 @@
 #include <cpu/stats.hpp>
 #include <cpu/syscall/syscall.hpp>
+#include <fs/vfs/vfs.hpp>
 #include <drivers/net/net_device.hpp>
 #include <cpu/syscall/tcp_internal.hpp>
 #include <common/string.hpp>
@@ -893,11 +894,12 @@ bool dhcpSend(NetDevice& net, uint8_t messageType) {
     *opt++ = 2;
     *opt++ = static_cast<uint8_t>(576 >> 8);
     *opt++ = static_cast<uint8_t>(576 & 0xFF);
-    static const char kHostName[] = "zandex";
+    const char* hostName = netHostName();
+    const size_t hostLength = strlen(hostName);
     *opt++ = kOptHostName;
-    *opt++ = sizeof(kHostName) - 1;
-    memcpy(opt, kHostName, sizeof(kHostName) - 1);
-    opt += sizeof(kHostName) - 1;
+    *opt++ = static_cast<uint8_t>(hostLength);
+    memcpy(opt, hostName, hostLength);
+    opt += hostLength;
     static const uint8_t kWanted[] = {
         kOptSubnetMask, kOptRouter, kOptDns, kOptDomainName, kOptNtpServers,
         kOptLeaseTime, kOptServerId, kOptRenewalTime, kOptRebindingTime,
@@ -2082,4 +2084,48 @@ uint64_t Syscall::sys_net_get_ping_reply(uint64_t replyPtr) {
     }
     gHasPingReply = false;
     return 0;
+}
+
+// ---- the computer's name ---------------------------------------------------------
+
+namespace {
+char gHostName[64] = "zandex";
+}
+
+const char* netHostName() {
+    return gHostName;
+}
+
+// /config/hostname, one line (the installer writes it): lower-case letters,
+// digits and '-' are kept, anything else ends the name; an empty or missing
+// file keeps "zandex".
+void netLoadHostName() {
+    FileDescriptor* fd = nullptr;
+    if (VFS::get().open("/config/hostname", 0, &fd, 0) != 0 || !fd) {
+        return;
+    }
+    char text[64] = {};
+    const int64_t got = VFS::get().read(fd, text, sizeof(text) - 1);
+    VFS::get().close(fd);
+    if (got <= 0) {
+        return;
+    }
+    char name[64] = {};
+    size_t n = 0;
+    for (int64_t i = 0; i < got && n + 1 < sizeof(name); ++i) {
+        char c = text[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+            name[n++] = c;
+        } else {
+            break;
+        }
+    }
+    if (n == 0) {
+        return;
+    }
+    memcpy(gHostName, name, n + 1);
+    Cereal::get().write("[net] host name: ");
+    Cereal::get().write(gHostName);
+    Cereal::get().write("\n");
 }
