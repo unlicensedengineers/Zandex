@@ -87,23 +87,23 @@ and dialogs (the Add a user one) are the design's.
 | 07 System monitor | partial | tabs, cards, filter and End task as designed; the process table keeps its groups and heat columns (per-process disk and network, and "not responding", need the kernel to report them); no temperature sensor |
 | 08 Notes · Editor | done | new app, Markdown notes in ~/Notes; the picture tool is off (no picture blocks yet); inline chips such as "Known issue" are not a block kind |
 | 09 Terminal · Split panes | done | tabs, split (draggable), find on the screen; tab names are the shell's title (the folder), not a session name; no scrollback to search yet |
-| 10 Browser · New tab & downloads | todo | the browser is NetSurf's framebuffer frontend: proportional fonts need a FreeType port, tabs and downloads are not in that frontend; left for last |
+| 10 Browser · New tab & downloads | done | NetSurf's framebuffer frontend with Zandex chrome (tools/netsurf-port/framebuffer): Inter through stb_truetype, tabs (48 at most), the new tab page (shortcuts, Pick up where you left off), the downloads panel into ~/Downloads; a download can be cancelled, not paused (NetSurf can't); no JavaScript |
 | 11 Calendar · Week | done | new app; week, day, month; event sheet; events in ~/.local/share/calendar/events.tsv |
 | 12 Calculator & Clock | done | two new apps; numbers with a space between thousands and a decimal comma as designed; alarms ring while Clock is open (there is no background alarm service) |
 | 13 Mail · Inbox | partial | new app on the mail in ~/Mail (.eml): reading, filing, starring, saving files, drafts all work; no IMAP/SMTP service exists, so accounts and sending say they are unavailable and replies wait in Drafts |
 | 14 Weather | done | new app on Open-Meteo through /bin/curl; the design's rain note is generated from the hourly chance of rain |
 
-Todo: 10 Browser (NetSurf frontend work), then the Setup screens.
+All app frames are ported.
 
 ### Setup & sign-in
 | Frame | Status | Notes |
 | --- | --- | --- |
-| 01 Boot | partial | dark splash done; the light one needs the mode before sign-in |
-| 02-06 Installer | todo | |
-| 07-09 First start | todo | |
+| 01 Boot | done | iboot and the kernel draw it (iboot/splash.hpp): the mark, a spinner, Starting Zandex; light or dark from the firmware variable ZandexBootLook, which settings-manager sets when anyone changes theme.mode. Not drawn: the version and boot time line (no version string at boot yet) |
+| 02-06 Installer | done | Install Zandex, full screen. Language: English only, the others greyed ("Coming later"), US layout. Disk: real partitions (a partition, not a whole disk: Zandex can't partition yet, so "Erase the whole disk" and encryption are shown unavailable), update an installed Zandex or erase. Account: handed to the new system (instant-install --account, --hostname); its first start makes it. Restarting from Done hangs under QEMU/WHPX like every restart there (kernel ACPI reset, not the installer) |
+| 07-09 First start | done | /bin/welcome, opened by the greeter on the first sign-in of an account made this boot. Light or dark applies at once; Match sunset and bigger text greyed (later); the privacy choices are kept as user.NAME.privacy.* / updates.overnight, nothing reads them yet (the card says so) |
 | 10 Sign-in · Wrong password | done | "Use recovery key" says there is no key (no recovery keys yet) |
 | 11 Sign-in · Choose user | done | |
-| 12 Restart · Installing update | todo | |
+| 12 Restart · Installing update | not built | there is no update service to install anything on restart (Settings › Updates says so); updating is the installer's Update Zandex from a newer image. Built when updates exist |
 
 Not designed but needed: what the accessibility button on the sign-in
 screen opens.
