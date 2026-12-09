@@ -11,6 +11,7 @@ namespace {
 
 iFramebuffer* gFramebuffer = nullptr;
 bool gActive = false;
+bool gLight = false;   // iboot's light boot screen (BootInfo splashState bit 8)
 int gPermille = 0;
 
 iboot::splash::Target target() {
@@ -20,6 +21,7 @@ iboot::splash::Target target() {
     t.height = static_cast<int>(gFramebuffer->getHeight());
     t.pitch = static_cast<int>(gFramebuffer->getPitch());
     t.rgb = false;   // the kernel's framebuffer is 0x00RRGGBB
+    t.light = gLight;
     return t;
 }
 
@@ -37,7 +39,8 @@ void begin(iFramebuffer& framebuffer, const BootInfo* bootInfo) {
     int state = 1;   // an older iboot left text: the kernel's picture replaces it
     int permille = 0;
     if (bootInfo->splashMagic == kBootSplashMagic) {
-        state = static_cast<int>(bootInfo->splashState);
+        state = static_cast<int>(bootInfo->splashState & 0xFF);
+        gLight = (bootInfo->splashState & 0x100) != 0;
         permille = static_cast<int>(bootInfo->splashPermille);
     }
     if (state != 1) {
@@ -58,9 +61,10 @@ void progress(int permille) {
     if (!gActive || permille <= gPermille) return;
     gPermille = permille > 1000 ? 1000 : permille;
     const iboot::splash::Target t = target();
-    iboot::splash::bar(t, gPermille);
+    iboot::splash::spinner(t, gPermille);
     const iboot::splash::Layout l = iboot::splash::layout(t.width, t.height);
-    flush(l.barX, l.barY, iboot::splash::kBarWidth, iboot::splash::kBarHeight);
+    const int half = iboot::splash::kSpinnerSize / 2 + 1;
+    flush(l.spinX - half, l.spinY - half, 2 * half, 2 * half);
 }
 
 void redraw() {

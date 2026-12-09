@@ -1384,8 +1384,19 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                     FileSystem* rootFs = VFS::get().rootFileSystem();
                     UserManager::get().startStorage(rootFs && !rootFs->isReadOnly());
                 }
-                writeSystemFile("/etc/hostname",
-                    "instantos\n");
+                // The computer's name: the installer's (/config/hostname) or "zandex".
+                netLoadHostName();
+                {
+                    char hostLine[72] = {};
+                    const char* host = netHostName();
+                    size_t n = 0;
+                    while (host[n] && n + 2 < sizeof(hostLine)) {
+                        hostLine[n] = host[n];
+                        ++n;
+                    }
+                    hostLine[n] = '\n';
+                    writeSystemFile("/etc/hostname", hostLine);
+                }
                 // /etc/resolv.conf is written by network-manager once DHCP
                 // hands out the name servers (or NetSetConfig sets them).
                 // /etc/services: the DNS resolver looks up the "domain"

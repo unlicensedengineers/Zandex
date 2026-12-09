@@ -88,6 +88,7 @@ int FAT32FS::mount(const char* path) {
     rootData->attr = FAT32_ATTR_DIRECTORY;
     rootData->isDirectory = true;
     rootData->parentCluster = 0;
+    rootData->mtime = 0;
     
     rootNode = new VNode(this, rootDirCluster, FileType::Directory);
     if (!rootNode) {
@@ -360,6 +361,25 @@ bool FAT32FS::freeClusterChain(uint32_t startCluster) {
 
 // Update a file's directory entry on disk: its size and first-cluster fields.
 // Used after writes/truncates so the on-disk metadata stays consistent.
+static void fatNow(uint16_t* date, uint16_t* time);
+
+// Seconds since 1970 of a FAT date and time (0 for none).
+static uint64_t fatToUnix(uint16_t date, uint16_t time) {
+    if (date == 0) return 0;
+    int64_t y = 1980 + (date >> 9);
+    const uint32_t m = (date >> 5) & 15, d = date & 31;
+    if (m < 1 || m > 12 || d < 1) return 0;
+    // Days from civil (Howard Hinnant's algorithm).
+    y -= m <= 2;
+    const int64_t era = y / 400;
+    const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+    const uint32_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const uint32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = era * 146097 + static_cast<int64_t>(doe) - 719468;
+    const uint64_t secs = static_cast<uint64_t>((time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2);
+    return static_cast<uint64_t>(days) * 86400 + secs;
+}
+
 bool FAT32FS::updateDirEntry(uint32_t parentCluster, const char* name, uint32_t newSize, uint32_t firstCluster) {
     FAT32DirEntry entry;
     uint32_t entryCluster = 0;
@@ -368,8 +388,10 @@ bool FAT32FS::updateDirEntry(uint32_t parentCluster, const char* name, uint32_t 
         return false;
     }
     const uint32_t oldCluster = ((uint32_t)entry.fstClusHI << 16) | entry.fstClusLO;
-    if (entry.fileSize == newSize && oldCluster == firstCluster) {
-        return true;   // a write inside the file: nothing to record
+    uint16_t date = 0, time = 0;
+    fatNow(&date, &time);
+    if (entry.fileSize == newSize && oldCluster == firstCluster && entry.wrtDate == date && entry.wrtTime == time) {
+        return true;   // nothing new to record (FAT keeps the time in 2 s steps)
     }
 
     // Only the sector that holds the entry is rewritten, not its cluster.
@@ -383,6 +405,9 @@ bool FAT32FS::updateDirEntry(uint32_t parentCluster, const char* name, uint32_t 
 
     FAT32DirEntry* e = (FAT32DirEntry*)(buffer + entryOffset % bpb.bytesPerSector);
     e->fileSize = newSize;
+    e->wrtDate = date;
+    e->wrtTime = time;
+    e->lstAccDate = date;
     e->fstClusHI = (firstCluster >> 16) & 0xFFFF;
     e->fstClusLO = firstCluster & 0xFFFF;
 
@@ -463,6 +488,7 @@ FAT32Node* FAT32FS::createNodeFromEntry(FAT32DirEntry* entry, const char* longNa
     node->attr = entry->attr;
     node->isDirectory = (entry->attr & FAT32_ATTR_DIRECTORY) != 0;
     node->parentCluster = 0;
+    node->mtime = fatToUnix(entry->wrtDate, entry->wrtTime);
     
     return node;
 }
@@ -563,10 +589,14 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
         FAT32DirEntry* entries = (FAT32DirEntry*)buffer;
         uint32_t entriesPerCluster = clusterSize / sizeof(FAT32DirEntry);
         
+        bool clusterEnded = false;
         for (uint32_t i = 0; i < entriesPerCluster; i++) {
             if (entries[i].name[0] == 0x00) {
-                kfree(buffer);
-                return false;
+                // The end of this cluster's entries; a later cluster of the
+                // directory may still hold some (written before createEntry
+                // marked the slots it skipped).
+                clusterEnded = true;
+                break;
             }
             
             if (static_cast<uint8_t>(entries[i].name[0]) == 0xE5) {
@@ -621,7 +651,8 @@ bool FAT32FS::findEntry(uint32_t dirCluster, const char* name, FAT32DirEntry* en
             
             longName[0] = '\0';
         }
-        
+        (void)clusterEnded;
+        lfn.reset();
         kfree(buffer);
         cluster = getNextCluster(cluster);
     }
@@ -752,8 +783,7 @@ bool FAT32FS::shortNameTaken(uint32_t dirCluster, const char* shortName) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
             if (first == 0x00) {
-                done = true;
-                break;
+                break;   // this cluster's end; later clusters are looked at too
             }
             if (first == 0xE5 || entries[i].attr == FAT32_ATTR_LONG_NAME) continue;
             if (memcmp(entries[i].name, shortName, 11) == 0) {
@@ -884,6 +914,22 @@ bool FAT32FS::createEntry(uint32_t dirCluster, const char* name, uint8_t attr, u
                 return result;
             }
         }
+        // The entry goes into a later cluster: this one's free slots must
+        // not end the directory (0x00) before it, or listings stop here and
+        // never see it. They become deleted slots (0xE5) instead.
+        {
+            bool marked = false;
+            for (uint32_t i = 0; i < entriesPerCluster; ++i) {
+                if (entries[i].name[0] == 0x00) {
+                    entries[i].name[0] = static_cast<char>(0xE5);
+                    marked = true;
+                }
+            }
+            if (marked && !writeCluster(currentCluster, buffer)) {
+                kfree(buffer);
+                return false;
+            }
+        }
         lastCluster = currentCluster;
         currentCluster = getNextCluster(currentCluster);
     }
@@ -922,8 +968,7 @@ bool FAT32FS::deleteEntry(uint32_t dirCluster, const char* name) {
         for (uint32_t i = 0; i < entriesPerCluster; ++i) {
             const uint8_t first = static_cast<uint8_t>(entries[i].name[0]);
             if (first == 0x00) {
-                kfree(buffer);
-                return false;
+                break;   // this cluster's end (see findEntry)
             }
             if (first == 0xE5) {
                 lfn.reset();
@@ -1133,6 +1178,7 @@ int64_t FAT32FS::nodeWrite(VNode* node, const void* buffer, uint64_t size, uint6
     if (offset + bytesWritten > fatNode->size) {
         fatNode->size = offset + bytesWritten;
     }
+    fatNode->mtime = time_get_unix_ns() / 1000000000ULL;
 
     // Persist the updated size and first cluster to the directory entry so the
     // file metadata survives and reads see the correct length.
@@ -1161,6 +1207,7 @@ int FAT32FS::nodeTruncate(VNode* node, uint64_t size) {
             fs->setNextCluster(fatNode->cluster, FAT32_EOC);
         }
         fatNode->size = 0;
+        fatNode->mtime = time_get_unix_ns() / 1000000000ULL;
         fs->updateDirEntry(fatNode->parentCluster, fatNode->name, 0, fatNode->cluster);
         return 0;
     }
@@ -1183,9 +1230,9 @@ int FAT32FS::nodeStat(VNode* node, FileStats* stats) {
     stats->inode = fatNode->cluster;
     stats->mode = 0644;
     stats->links = 1;
-    stats->atime = 0;
-    stats->mtime = 0;
-    stats->ctime = 0;
+    stats->atime = fatNode->mtime;
+    stats->mtime = fatNode->mtime;
+    stats->ctime = fatNode->mtime;
     stats->uid = 0;
     stats->gid = 0;
     stats->rdev = 0;
@@ -1228,9 +1275,7 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
         
         for (uint32_t i = 0; i < entriesPerCluster && entryCount < count; i++) {
             if (dirEntries[i].name[0] == 0x00) {
-                kfree(buffer);
-                *read = entryCount;
-                return 0;
+                break;   // this cluster's end; a later one may hold more (see findEntry)
             }
             
             if (static_cast<uint8_t>(dirEntries[i].name[0]) == 0xE5) {
@@ -1280,7 +1325,7 @@ int FAT32FS::nodeReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_
             entryCount++;
             longName[0] = '\0';
         }
-        
+        lfn.reset();
         kfree(buffer);
         cluster = fs->getNextCluster(cluster);
     }
@@ -1321,6 +1366,13 @@ int FAT32FS::nodeCreate(VNode* parent, const char* name, uint32_t mode, VNode** 
     if (!parentNode || !parentNode->isDirectory) return -1;
     
     FAT32FS* fs = (FAT32FS*)parent->getFS();
+
+    // A name that is there already (another mkdir of /config each boot made
+    // a new directory of the same name every time).
+    {
+        FAT32DirEntry existing;
+        if (fs->findEntry(parentNode->cluster, name, &existing, nullptr, nullptr)) return -1;
+    }
     
     uint32_t newCluster = fs->allocateCluster();
     if (newCluster == 0) return -1;
@@ -1354,6 +1406,13 @@ int FAT32FS::nodeMkdir(VNode* parent, const char* name, uint32_t mode, VNode** r
     if (!parentNode || !parentNode->isDirectory) return -1;
     
     FAT32FS* fs = (FAT32FS*)parent->getFS();
+
+    // A name that is there already (another mkdir of /config each boot made
+    // a new directory of the same name every time).
+    {
+        FAT32DirEntry existing;
+        if (fs->findEntry(parentNode->cluster, name, &existing, nullptr, nullptr)) return -1;
+    }
     
     uint32_t newCluster = fs->allocateCluster();
     if (newCluster == 0) return -1;

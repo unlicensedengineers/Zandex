@@ -292,7 +292,7 @@ static int instant_initialise(nsfb_t *nsfb)
         goto fail;
 
     inst_syscall(SYS_WINDOW_SET_TITLE, priv->window,
-                 (uint64_t)(uintptr_t)"NetSurf", 0, 0, 0);
+                 (uint64_t)(uintptr_t)"Browser", 0, 0, 0);
 
     if (sys_failed(inst_syscall(SYS_WINDOW_ATTACH_SURFACE,
                                 priv->window, priv->surface, 0, 0, 0)))

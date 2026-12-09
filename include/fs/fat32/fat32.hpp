@@ -79,6 +79,7 @@ struct FAT32Node {
     uint8_t attr;
     bool isDirectory;
     uint32_t parentCluster;
+    uint64_t mtime;          // last written, seconds since 1970 (the entry's write date and time)
 };
 
 // BlockDevice now lives in <fs/block/blockdevice.hpp> (included above) so it can

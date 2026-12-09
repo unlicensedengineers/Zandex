@@ -1,0 +1,122 @@
+# Builds Zandex (tools/build-world.sh: the ports, then the ISO) on every push
+# and publishes the ISO to pkg.zandex.org/releases as an alpha image.
+#
+# Needs one secret, ZANDEX_TOKEN: a token made at https://dev.zandex.org/#/tokens
+# that may send Zandex images and is a trusted source (so the image is
+# published without waiting for review). Put it in the "alpha" environment
+# (Settings > Environments) limited to main and zandex-design. Without it the
+# ISO is still built and kept as a run artifact.
+#
+# The token is only in the publish job: it runs no build scripts, only on
+# main or zandex-design, and uploads the ISO the build job made.
+name: Alpha build
+
+on:
+  push:
+    branches: [main, zandex-design]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to pkg.zandex.org
+        type: boolean
+        default: true
+
+# one alpha at a time per branch; a newer push replaces a waiting one
+concurrency:
+  group: alpha-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  VERSION_BASE: 0.1.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      notes: ${{ steps.v.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install the build tools
+        run: bash tools/ci/deps.sh
+
+      # The ports (mlibc, bash, coreutils, OpenSSL, curl, NetSurf, ...) take
+      # most of the time; build-world.sh skips each one whose output exists.
+      # Any change to the port scripts, mlibc's Zandex sysdeps, the build
+      # tools or this workflow builds them all again. Caches are per branch
+      # and only this repository's workflows write them.
+      - name: Ports from the cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build
+            !build/*.iso
+          key: ports-v1-${{ hashFiles('tools/build-*.sh', 'tools/fetch-*.sh', 'tools/netsurf-port/**', 'tools/ci/deps.sh', '.github/workflows/alpha.yml', 'outside/iUserApps/outside/mlibc-sysdeps/**') }}
+
+      - name: Build Zandex
+        run: bash tools/build-world.sh
+
+      - name: Build logs
+        if: always()
+        run: |
+          cat ~/zandex-world/summary.txt 2>/dev/null || true
+          for log in ~/zandex-world/*.log; do
+            name=$(basename "$log" .log)
+            if grep -q "^FAIL  $name " ~/zandex-world/summary.txt 2>/dev/null; then
+              echo "::group::$name"; tail -60 "$log"; echo "::endgroup::"
+            fi
+          done
+
+      - name: Version
+        id: v
+        run: |
+          echo "version=${VERSION_BASE}-alpha.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "notes=$(git log -1 --format='%h %s' | tr -cd '[:print:]' | cut -c1-200)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the ISO with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: iso
+          path: build/iboot.iso
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: (github.event_name == 'push' || inputs.publish) && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/zandex-design')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: alpha
+    steps:
+      # only the upload script, from this same commit; nothing is built here
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci/publish-alpha.sh
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: iso
+          path: build
+
+      - name: Publish to pkg.zandex.org
+        env:
+          ZANDEX_TOKEN: ${{ secrets.ZANDEX_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          NOTES: ${{ needs.build.outputs.notes }}
+        run: |
+          if [ -z "$ZANDEX_TOKEN" ]; then
+            echo "::warning::No ZANDEX_TOKEN secret: built, not published"
+            exit 0
+          fi
+          bash tools/ci/publish-alpha.sh

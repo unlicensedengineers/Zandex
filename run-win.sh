@@ -6,6 +6,8 @@
 #   - accel: whpx instead of kvm (fallback to tcg with QEMU_ACCEL=tcg)
 #   - OVMF firmware taken from the QEMU for Windows install
 #   - no virtio-gpu GL/venus modes (host GL contexts unsupported here)
+#   - one virtio-vga card instead of std VGA + virtio-gpu-pci: with two cards the
+#     window shows the VGA output, which freezes on the boot splash
 set -euo pipefail
 
 QEMU_DIR="${QEMU_DIR:-/c/Program Files/qemu}"
@@ -59,7 +61,7 @@ fi
   -drive if=pflash,format=raw,file="$OVMF_VARS" \
   -drive file=build/iboot.iso,media=cdrom \
   -display "$QEMU_DISPLAY" \
-  -device virtio-gpu-pci \
+  -vga none -device virtio-vga \
   -accel "$QEMU_ACCEL" \
   -cpu max,vmx=off,svm=off,lmce=off,sgx=off,sgx1=off,sgxlc=off \
   -drive id=ahci_disk,file="$DISK_IMG",if=none,format=raw \

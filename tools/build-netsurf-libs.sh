@@ -88,7 +88,8 @@ fetch() {
     # occasionally returns a short/empty body).
     local tries=0
     while [ "$tries" -lt 4 ]; do
-      curl -fsSL "$BASEURL/${tarball}.tar.gz" -o "$archive" 2>/dev/null || true
+      # a stalled transfer (under 1 KB/s for 30 s) is dropped and tried again
+      curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 30 "$BASEURL/${tarball}.tar.gz" -o "$archive" 2>/dev/null || true
       if gzip -t "$archive" 2>/dev/null; then break; fi
       tries=$((tries+1))
       sleep 1

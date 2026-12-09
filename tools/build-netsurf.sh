@@ -4,7 +4,7 @@
 # Uses the NetSurf buildsystem (TARGET=framebuffer) with a minimal feature set:
 # http(s) through libcurl + OpenSSL (CA bundle /etc/ssl/certs/ca-certificates.crt;
 # with WITH_OPENSSL NetSurf checks certificates itself and shows them),
-# no JS (duktape), internal bitmap font, our 'instant' libnsfb surface backend.
+# no JS (duktape), Zandex's fonts via stb_truetype, our 'instant' libnsfb surface.
 # Links against the NetSurf core libs (build-netsurf-libs.sh) and the image
 # stack (zlib/png/jpeg). Rerun cmake afterwards to bundle /bin/nsfb.
 #
@@ -39,8 +39,7 @@ if [ ! -d "$SRC_DIR" ]; then
   tar -C "$WORK_DIR" -xf "$WORK_DIR/$NS_VERSION-src.tar.gz"
 fi
 
-# Apply the tracked InstantOS NetSurf patches (idempotent):
-#   - gui.c:   call nsfb_instant_register() so the 'instant' surface exists
+# Apply the tracked NetSurf patches to the core (idempotent):
 #   - fetch.c: guard the curl fetcher include behind WITH_CURL (curl not ported)
 PORT_DIR="$ROOT/tools/netsurf-port"
 apply_patch_once() {
@@ -51,14 +50,17 @@ apply_patch_once() {
   fi
   patch -p1 -d "$dir" --forward < "$patchfile"
 }
-apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-gui.patch"
 apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-fetch.patch"
 apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-config-mmap.patch"
-apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-cabundle.patch"
-apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-textinput.patch"
 # An https:// URL whose host is an IP address: NetSurf looked for it among the
 # certificate's DNS names and refused every such certificate.
 apply_patch_once "$SRC_DIR" "$PORT_DIR/patches/netsurf-ip-certificate.patch"
+
+# The framebuffer frontend is Zandex's own from here on (tools/netsurf-port/
+# framebuffer, copied over NetSurf's): the browser in the Zandex design (tabs,
+# toolbar, downloads, new tab page), text in Inter and JetBrains Mono through
+# stb_truetype, the 'instant' surface registered, the CA bundle, text input.
+cp -R "$PORT_DIR/framebuffer/." "$SRC_DIR/frontends/framebuffer/"
 
 # pkg-config must find our cross .pc files and NOTHING from the host. Point it
 # exclusively at the NetSurf+mlibc sysroots.
@@ -96,7 +98,7 @@ make \
   NETSURF_USE_GIF=YES \
   NETSURF_USE_NSPSL=YES \
   NETSURF_USE_NSLOG=YES \
-  NETSURF_FB_FONTLIB=internal \
+  NETSURF_FB_FONTLIB=stb \
   NETSURF_FRAMEBUFFER_RESOURCES=/netsurf/res/ \
   "$@"
 

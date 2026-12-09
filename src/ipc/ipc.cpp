@@ -1116,6 +1116,10 @@ bool IPCManager::postKeyEventToFocusedWindow(const Event& event) {
     if (event.type != EventType::Key) {
         return false;
     }
+    // Alt+Tab is the desktop's (the window switcher), never a window's.
+    if (event.key.keycode == KeyTab && (event.key.modifiers & KeyModifierAlt) != 0) {
+        return false;
+    }
     if (keyboardGrabPID != 0) {
         Process* holder = Scheduler::get().getProcessByPID(keyboardGrabPID);
         if (holder && holder->getState() != ProcessState::Terminated) {
