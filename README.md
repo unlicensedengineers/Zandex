@@ -130,6 +130,10 @@ The kernel's log goes to `serial.log`. Both scripts pass `-no-reboot -no-shutdow
 - Apps, packages, themes and drivers reach the Store through [dev.zandex.org](https://dev.zandex.org/): see [Write an app](https://preview.zandex.org/docs/write-an-app/) and [Publish an app](https://preview.zandex.org/docs/publish-an-app/).
 - Found a bug, or hardware that doesn't work? [Open an issue](https://github.com/unlicensedengineers/Zandex/issues) with the log (see [Report a bug](https://preview.zandex.org/docs/report-a-bug/)). Security problems go through the repository's Security tab, not a public issue.
 
+## Licence
+
+Zandex's own code is released into the public domain under [the Unlicense](LICENSE): copy, change, publish, sell or build on it, for anything. The ports and bundled projects below keep their own licences.
+
 ## Credits
 
 Zandex stands on the work of the projects it ports and bundles, each under its own licence: [mlibc](https://github.com/managarm/mlibc), GNU bash, coreutils, make, sed, grep, gawk, tar, gzip, diffutils, findutils and m4, [ncurses](https://invisible-island.net/ncurses/), [zlib](https://zlib.net/), [OpenSSL](https://www.openssl.org/), [curl](https://curl.se/), [NetSurf](https://www.netsurf-browser.org/), libpng, libjpeg, [e2fsprogs](https://e2fsprogs.sourceforge.net/), [Lua](https://www.lua.org/), [TinyCC](https://repo.or.cz/tinycc.git), [stb](https://github.com/nothings/stb), and the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts.
