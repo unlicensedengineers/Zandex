@@ -28,6 +28,7 @@ extern "C" {
 #endif
 int madvise(void *__addr, size_t __length, int __advice);
 void *mremap(void *__old, size_t __old_size, size_t __new_size, int __flags, ...);
+int mincore(void *__addr, size_t __length, unsigned char *__vec);
 #ifdef __cplusplus
 }
 #endif

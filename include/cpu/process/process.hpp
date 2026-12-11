@@ -361,6 +361,9 @@ public:
   // scheduler queues below the threads that sleep and wake (a player, the
   // desktop): Scheduler::effectivePriority.
   uint64_t burstCycles = 0;
+  // All the CPU time this thread has had (TSC cycles): its CPU-time clock
+  // (SysStats op SysStatsCpuTime, CLOCK_THREAD_CPUTIME_ID).
+  uint64_t threadCycles = 0;
   // The ready queue it is in (-1: none) and since when (aging).
   int8_t queuedIn = -1;
   uint64_t queuedAtMs = 0;

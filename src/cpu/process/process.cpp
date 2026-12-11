@@ -1433,6 +1433,18 @@ void Process::logStuckState(uint64_t nowMs, uint64_t userRip, uint64_t userRsp) 
         line.flush();
     }
 
+    // In a futex wait: the word now, and whether this thread is still queued.
+    // A word that moved while the thread is queued is a lost wake-up.
+    if (trace.number == static_cast<uint64_t>(SyscallNumber::FutexWait) && (trace.arg1 & 3) == 0 &&
+        trace.arg1 < 0x0000800000000000ULL && VMM::IsMapped(trace.arg1 & ~0xFFFULL)) {
+        const uint32_t now = *reinterpret_cast<const volatile uint32_t*>(trace.arg1);
+        line.put("[hang]     futex word now ");
+        line.hex(now);
+        line.put(now == static_cast<uint32_t>(trace.arg2) ? " (unchanged)" : " (CHANGED)");
+        line.put(futex.queued ? ", queued" : ", not queued");
+        line.flush();
+    }
+
     line.put("[hang]     stack:");
     uint32_t found = 0;
     uint64_t lastPrinted = 0;
@@ -2182,6 +2194,7 @@ uint64_t Process::mmapRegionCount() const {
 
 void Process::chargeCpu(uint64_t cycles) {
     burstCycles += cycles;
+    __atomic_add_fetch(&threadCycles, cycles, __ATOMIC_RELAXED);
     if (sharedState) {
         __atomic_add_fetch(&sharedState->cpuCycles, cycles, __ATOMIC_RELAXED);
     }

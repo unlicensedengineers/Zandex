@@ -1,0 +1,106 @@
+diff --git a/options/internal/include/mlibc/time.hpp b/options/internal/include/mlibc/time.hpp
+index 4dd6671c..9154f67b 100644
+--- a/options/internal/include/mlibc/time.hpp
++++ b/options/internal/include/mlibc/time.hpp
+@@ -31,6 +31,8 @@ struct StrftimePolicy<char> {
+ 	static constexpr const char *UFormat = "%02d";
+ 	static constexpr const char *rFormat = "%.2i:%.2i:%.2i %s";
+ 	static constexpr const char *zFormat = "%c%04d";
++	static constexpr const char *LLD = "%lld";
++	static constexpr const char *Unknown = "%%%c";
+ 
+ 	static const char *tFmt(localeinfo *l) { return mlibc::nl_langinfo_l(T_FMT, l); }
+ 	static const char *dFmt(localeinfo *l) { return mlibc::nl_langinfo_l(D_FMT, l); }
+@@ -57,6 +59,8 @@ struct StrftimePolicy<wchar_t> {
+ 	static constexpr const wchar_t *UFormat = L"%02d";
+ 	static constexpr const wchar_t *rFormat = L"%.2i:%.2i:%.2i %s";
+ 	static constexpr const wchar_t *zFormat = L"%c%04d";
++	static constexpr const wchar_t *LLD = L"%lld";
++	static constexpr const wchar_t *Unknown = L"%%%lc";
+ 
+ 	static const wchar_t *tFmt(localeinfo *l) {
+ 		return l->time.get(_NL_WT_FMT).asWideString().data();
+@@ -75,6 +79,33 @@ struct StrftimePolicy<wchar_t> {
+ 	}
+ };
+ 
++// ISO 8601 week number (%V) and the year it belongs to (%G), as musl does.
++inline bool strftime_is_leap(long long y) { return !(y % 4) && ((y % 100) || !(y % 400)); }
++inline int strftime_iso_week(const struct tm *tm) {
++	int val = (tm->tm_yday + 7U - (tm->tm_wday + 6U) % 7) / 7;
++	if ((tm->tm_wday + 371U - tm->tm_yday - 2) % 7 <= 2)
++		val++;
++	if (!val) {
++		val = 52;
++		int dec31 = (tm->tm_wday + 7U - tm->tm_yday - 1) % 7;
++		if (dec31 == 4 || (dec31 == 5 && strftime_is_leap(1900LL + tm->tm_year - 1)))
++			val++;
++	} else if (val == 53) {
++		int jan1 = (tm->tm_wday + 371U - tm->tm_yday) % 7;
++		if (jan1 != 4 && (jan1 != 3 || !strftime_is_leap(1900LL + tm->tm_year)))
++			val = 1;
++	}
++	return val;
++}
++inline long long strftime_iso_year(const struct tm *tm) {
++	long long val = tm->tm_year + 1900LL;
++	if (tm->tm_yday < 3 && strftime_iso_week(tm) != 1)
++		val--;
++	else if (tm->tm_yday > 360 && strftime_iso_week(tm) == 1)
++		val++;
++	return val;
++}
++
+ template <typename Char>
+ size_t strftime(
+     Char *__restrict dest,
+@@ -451,8 +482,48 @@ size_t strftime(
+ 				p += chunk;
+ 				break;
+ 			}
++			case 'u': // weekday, Monday 1 .. Sunday 7
++			case 'w': // weekday, Sunday 0 .. Saturday 6
++			case 'W': // week of the year, the first Monday starting week 1
++			case 'V': // ISO 8601 week
++			case 'g': // ISO 8601 week-based year, two digits
++			case 'G': { // ISO 8601 week-based year
++				long long v = 0;
++				const Char *f = P::UFormat;
++				switch (*c) {
++					case 'u': v = tm->tm_wday ? tm->tm_wday : 7; f = P::D; break;
++					case 'w': v = tm->tm_wday; f = P::D; break;
++					case 'W': v = (tm->tm_yday + 7 - (tm->tm_wday + 6) % 7) / 7; break;
++					case 'V': v = strftime_iso_week(tm); break;
++					case 'g': v = ((strftime_iso_year(tm) % 100) + 100) % 100; break;
++					default: v = strftime_iso_year(tm); f = nullptr; break;
++				}
++				chunk = f ? nprintf(p, space, f, static_cast<int>(v)) : nprintf(p, space, P::LLD, v);
++				if (chunk >= space)
++					return 0;
++				p += chunk;
++				c++;
++				break;
++			}
++			case 's': { // seconds since the epoch
++				struct tm copy = *tm;
++				chunk = nprintf(p, space, P::LLD, static_cast<long long>(mktime(&copy)));
++				if (chunk >= space)
++					return 0;
++				p += chunk;
++				c++;
++				break;
++			}
+ 			default:
+-				mlibc::panicLogger() << "mlibc: strftime unknown format type: " << c << frg::endlog;
++				// As glibc and musl: a conversion it does not know (a GNU flag or
++				// width such as %4Y, or a letter it lacks) is copied as it is, never
++				// a reason to abort the program.
++				chunk = nprintf(p, space, P::Unknown, *c);
++				if (chunk >= space)
++					return 0;
++				p += chunk;
++				c++;
++				break;
+ 		}
+ 	}
+ 

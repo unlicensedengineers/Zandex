@@ -1,0 +1,15 @@
+// mpv, /Apps/mpv (tools/build-mpv.sh): mpv.app runs stuff/bin/mpv, which
+// opens the file it is given, or a window that waits for one.
+{
+	"name": "mpv",
+	"description": {
+		"default": "Media player for video and music files and streams",
+	},
+	"launch": "mpv.app",
+	"icon": "mpv.svg",
+	"keywords": ["video", "music", "movie", "player", "media", "mp4", "mkv", "webm", "mp3"],
+	"extra": {
+		"window": "mpv",
+		"note": "Media player",
+	},
+}

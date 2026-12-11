@@ -1,0 +1,15 @@
+// mGBA, /Apps/mGBA (tools/build-sdl-games.sh): the SDL front end in stuff/,
+// mgba.app runs stuff/bin/mgba (a ROM given, else the newest in ~/ROMs).
+{
+	"name": "mGBA",
+	"description": {
+		"default": "Game Boy Advance, Game Boy and Game Boy Color emulator",
+	},
+	"launch": "mgba.app",
+	"icon": "mgba.svg",
+	"keywords": ["game", "emulator", "game boy", "gba", "gbc", "nintendo"],
+	"extra": {
+		"window": "mGBA",
+		"note": "Emulator",
+	},
+}

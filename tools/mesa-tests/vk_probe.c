@@ -193,6 +193,17 @@ int main(void) {
     printf("vk-probe: loader for Vulkan %u.%u.%u\n", VK_API_VERSION_MAJOR(loaderVersion),
            VK_API_VERSION_MINOR(loaderVersion), VK_API_VERSION_PATCH(loaderVersion));
 
+    // What a program sees before it makes an instance (SDL3 needs
+    // VK_KHR_surface and VK_INSTANTOS_surface here to offer Vulkan).
+    VkExtensionProperties instanceExtensions[64];
+    uint32_t instanceExtensionCount = 64;
+    vkEnumerateInstanceExtensionProperties(NULL, &instanceExtensionCount, instanceExtensions);
+    printf("vk-probe: instance extensions:");
+    for (uint32_t i = 0; i < instanceExtensionCount; ++i) printf(" %s", instanceExtensions[i].extensionName);
+    printf("\n");
+    check(has_extension(instanceExtensions, instanceExtensionCount, "VK_INSTANTOS_surface"),
+          "the loader offers VK_INSTANTOS_surface");
+
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "vk-probe",
                              .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo instanceInfo = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};

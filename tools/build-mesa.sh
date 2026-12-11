@@ -105,7 +105,7 @@ meson setup $SETUP_MODE "$OBJ" "$SRC" --cross-file "$CROSS" \
   -Dvideo-codecs=h264dec,h265dec -Dgallium-va=disabled -Dgallium-vdpau=disabled -Dgallium-xa=disabled \
   -Dgallium-nine=false -Dgallium-opencl=disabled -Dgallium-rusticl=false -Dosmesa=false \
   -Dandroid-libbacktrace=disabled -Dvulkan-layers= -Dtools= -Dmicrosoft-clc=disabled -Dallow-kcmp=disabled
-ninja -C "$OBJ"
+ninja -C "$OBJ" ${MESA_JOBS:+-j "$MESA_JOBS"}
 rm -rf "$STAGE"
 DESTDIR="$STAGE" meson install -C "$OBJ" --no-rebuild
 cp -r "$STAGE/usr/include/." "$MLIBC_ROOT/include/"

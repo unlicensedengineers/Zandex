@@ -1,0 +1,5 @@
+#!/bin/sh
+# OpenTyrian with the Tyrian 2.1 data beside it; settings and saves go to
+# ~/.config/opentyrian.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+exec "$here/opentyrian-bin" --data="$here/../share/tyrian" "$@"

@@ -1,0 +1,14 @@
+--- a/options/internal/generic/threads.cpp
++++ b/options/internal/generic/threads.cpp
+@@ -368,7 +368,10 @@
+ }
+ 
+ int thread_mutex_destroy(struct __mlibc_mutex *mutex) {
+-	__ensure(!mutex->__mlibc_state);
++	// Destroying a locked mutex is undefined; glibc and musl let it go, and
++	// programs do it at exit (SDL2's audio). POSIX allows EBUSY.
++	if (mutex->__mlibc_state)
++		return EBUSY;
+ 	return 0;
+ }
+ 

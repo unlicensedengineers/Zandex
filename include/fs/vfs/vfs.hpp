@@ -192,8 +192,9 @@ public:
     void retain(FileDescriptor* fd);
     static void releaseNode(VNode* node);   // FileSystem::releaseNode of its owner
     int close(FileDescriptor* fd);
-    int64_t read(FileDescriptor* fd, void* buffer, uint64_t size);
-    int64_t write(FileDescriptor* fd, const void* buffer, uint64_t size);
+    // at >= 0: at that offset, the descriptor's own offset unchanged (pread/pwrite).
+    int64_t read(FileDescriptor* fd, void* buffer, uint64_t size, int64_t at = -1);
+    int64_t write(FileDescriptor* fd, const void* buffer, uint64_t size, int64_t at = -1);
     int64_t seek(FileDescriptor* fd, int64_t offset, SeekMode mode);
     int truncate(FileDescriptor* fd, uint64_t size);
     int truncate(const char* path, uint64_t size);

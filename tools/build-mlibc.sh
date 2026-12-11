@@ -58,12 +58,26 @@ fi
 # instantos-uio.patch: preadv and pwritev (they were stubs that abort).
 # instantos-unicode.patch: the built-in locale's character classes and case maps
 # for all of Unicode, and wcwidth's tables (made by tools/unicode/gen-tables.py).
+# instantos-strftime.patch: strftime knows %u %V %G %g %s %C %P and widths like
+# %4Y, and copies a conversion it does not know through (it aborted the program).
+# instantos-mutex-destroy.patch: destroying a locked mutex returns EBUSY (it aborted;
+# SDL2 does it at exit).
+# instantos-dlopen.patch: dlopen of a library whose dependencies cannot all be
+# found fails (NULL, dlerror) instead of ending the program (Java probing glibc
+# natives: JNA's, Netty's).
+# instantos-pathconf.patch: pathconf/fpathconf answer every _PC_ name as Linux does
+# (libc++ std::filesystem::current_path threw on _PC_PATH_MAX: OpenAL Soft).
+# instantos-cpuclock.patch: pthread_getcpuclockid/clock_getcpuclockid give
+# Linux-encoded CPU-time clocks (Java asked thousands of times, each printing
+# "always returns ENOENT").
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
              "$ROOT/tools/mlibc/instantos-tls.patch" "$ROOT/tools/mlibc/instantos-stdio-lock.patch" \
              "$ROOT/tools/mlibc/instantos-keys.patch" "$ROOT/tools/mlibc/instantos-uio.patch" \
-             "$ROOT/tools/mlibc/instantos-unicode.patch"; do
+             "$ROOT/tools/mlibc/instantos-unicode.patch" "$ROOT/tools/mlibc/instantos-strftime.patch" \
+             "$ROOT/tools/mlibc/instantos-mutex-destroy.patch" "$ROOT/tools/mlibc/instantos-dlopen.patch" \
+             "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

@@ -565,6 +565,33 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [ ] Step 7: processes, threads and jobs as objects.
 - [ ] Native users: move `SharedAlloc`/`SharedGrant` users (audio-manager's rings, settings-manager's page, capture's slots) to VMOs.
 
+## Linux drivers (started 2026-12-09, plans/linux-drivers.md)
+- [x] Step 1: the LinuxKPI layer (`modules/linuxkpi`), Linux 6.12.121 sources
+      (`tools/linux-port/fetch-linux.sh`), `add_linux_module`.
+- [x] Step 2a: net_device -> NetDevice; Linux's 8139cp drives QEMU's rtl8139
+      (`QEMU_NIC=rtl8139 IDRV_ON_DISK=1`: feature suite 845/845, net suite 121/121).
+- [x] Step 2b: AF_NETLINK + generic netlink controller in the kernel; modules
+      register families (`genlRegister`); Linux's net/netlink.h + nlattr.c over
+      the layer's genetlink (`modules/linux-genltest`);
+      `tools/linux-port/run-netlink-check.sh` 29/29.
+- [x] rtnetlink links for modules' interfaces (RTM_GETLINK/SETLINK, RTM_NEWLINK
+      events; `netifRegister`) and SIOC* interface ioctls on sockets. Addresses
+      and routes (RTM_GETADDR/GETROUTE) still answer empty.
+- [x] Step 3a: `linux-wireless` (cfg80211 with nl80211, mac80211, mac80211_hwsim)
+      in the system image; hwsim's radios only with `/drivers/mac80211_hwsim.conf`
+      on the root disk; `tools/linux-port/run-hwsim-check.sh`: 2 radios, wlan0/wlan1.
+- [x] Step 3b: hostapd + wpa_supplicant 2.11 (`tools/linux-port/build-hostap.sh`,
+      libnl-tiny patched for mlibc's recvmsg) WPA2-PSK across the radios
+      (`WPA=1 tools/linux-port/run-hwsim-check.sh`, 11/11).
+- [ ] mlibc: `if_nametoindex`/`if_indextoname` sysdeps, and recvmsg's address
+      length and MSG_TRUNC (hostap works around them for now).
+- [x] Step 3c: several interfaces in the IPv4 stack (per-interface address, DHCP,
+      ARP, link; routing by bound address, link, then the primary one;
+      SIOCSIFADDR/SIOCGIFADDR); DHCP, ping, UDP and TCP across the hwsim radios.
+- [ ] A routing table (RTM_NEWADDR/RTM_NEWROUTE, `ip`), per-interface DNS.
+- [x] Linux NIC modules (8139too, 8139cp) in the system image; they load after
+      the native ones, which keep the devices they take.
+
 ## Desktop polish (paused 2026-10-28)
 
 The taskbar (tiles per app, tray, clock) and frames were redone since (Aster). Left:

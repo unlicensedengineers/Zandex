@@ -1,0 +1,24 @@
+--- a/nl.c
++++ b/nl.c
+@@ -403,8 +403,10 @@
+ 	};
+ 	struct cmsghdr *cmsg;
+ 
+-	if (sk->s_flags & NL_MSG_PEEK)
+-		flags |= MSG_PEEK;
++	/* Zandex: mlibc reports neither MSG_TRUNC in msg_flags nor a 12-byte
++	 * address, so every read peeks first with MSG_TRUNC (the true length
++	 * comes back) and any address that holds a sockaddr_nl is taken. */
++	flags |= MSG_PEEK | MSG_TRUNC;
+ 
+ 	if (page_size == 0)
+ 		page_size = getpagesize() * 4;
+@@ -455,7 +457,7 @@
+ 		goto retry;
+ 	}
+ 
+-	if (msg.msg_namelen != sizeof(struct sockaddr_nl)) {
++	if (msg.msg_namelen < sizeof(struct sockaddr_nl)) {
+ 		free(msg.msg_control);
+ 		free(*buf);
+ 		*buf = NULL;

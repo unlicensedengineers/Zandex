@@ -1,0 +1,501 @@
+/*
+ * SDL2 video driver for Zandex: each SDL window is a compositor window
+ * (<instantos/window.h>), drawn through a shared-memory surface (the window
+ * framebuffer, so SDL's software renderer and SDL_GetWindowSurface work).
+ * Key events carry USB HID usages, which are SDL's scancodes; text comes with
+ * the key. OpenGL and OpenGL ES go through Mesa's EGL on its InstantOS
+ * platform: a GL window's EGL surface is the compositor window itself (struct
+ * instantos_egl_window), so each frame is a GPU buffer the compositor shows.
+ *
+ * Copied into SDL's src/video/zandex by tools/build-sdl2.sh.
+ */
+#include "../../SDL_internal.h"
+
+#if defined(__INSTANTOS__)
+
+#include "SDL_video.h"
+#include "SDL_mouse.h"
+#include "SDL_hints.h"
+#include "../SDL_sysvideo.h"
+#include "../SDL_pixels_c.h"
+#include "../../events/SDL_events_c.h"
+#include "../../events/SDL_keyboard_c.h"
+#include "../../events/SDL_mouse_c.h"
+#include "../../events/SDL_windowevents_c.h"
+
+#include <instantos/window.h>
+#include <unistd.h>
+
+#ifdef SDL_VIDEO_OPENGL_EGL
+#include "../SDL_egl_c.h"
+#endif
+
+enum {
+    ZX_SYS_FB_INFO = 18,
+    ZX_SYS_SHARED_MAP = 45,
+    ZX_SYS_SHARED_FREE = 46,
+    ZX_SYS_SURFACE_CREATE = 47,
+    ZX_FORMAT_BGRA8 = 1,
+};
+
+/* KeyModifiers in syscall.hpp. */
+enum {
+    ZX_MOD_SHIFT = 1 << 0,
+    ZX_MOD_CONTROL = 1 << 1,
+    ZX_MOD_ALT = 1 << 2,
+    ZX_MOD_CAPS = 1 << 3,
+    ZX_MOD_SUPER = 1 << 4,
+    ZX_MOD_NUM = 1 << 5,
+};
+
+/* Pointer actions and buttons. */
+enum {
+    ZX_POINTER_MOVE = 0,
+    ZX_POINTER_BUTTON = 1,
+    ZX_POINTER_SCROLL = 2,
+};
+
+struct fb_info {
+    uint64_t addr;
+    uint32_t width, height, pitch, pixel_format;
+    uint64_t size;
+    uint32_t red_mask, green_mask, blue_mask;
+};
+
+typedef struct {
+    struct instantos_window win;
+    long surface;          /* the framebuffer's surface */
+    long shown;            /* the surface the window shows */
+    Uint32 *pixels;
+    int width, height;
+    Uint16 buttons;        /* pointer buttons held */
+#ifdef SDL_VIDEO_OPENGL_EGL
+    struct instantos_egl_window native; /* EGL's native window: its size is the next frame's */
+    EGLSurface egl_surface;
+#endif
+} ZX_Window;
+
+static void ZX_FreeSurface(long surface)
+{
+    if (surface) {
+        instantos_syscall(ZX_SYS_SHARED_FREE, surface, 0, 0, 0, 0);
+    }
+}
+
+/* ---- Framebuffer ---- */
+
+static int ZX_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *format, void **pixels, int *pitch)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    int w, h;
+    long surface, mapped;
+
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return SDL_SetError("zandex: empty window");
+    }
+    surface = instantos_syscall(ZX_SYS_SURFACE_CREATE, w, h, ZX_FORMAT_BGRA8, 0, 0);
+    if (instantos_failed(surface)) {
+        return SDL_SetError("zandex: surface_create failed");
+    }
+    mapped = instantos_syscall(ZX_SYS_SHARED_MAP, surface, 0, 0, 0, 0);
+    if (instantos_failed(mapped) || mapped == 0) {
+        ZX_FreeSurface(surface);
+        return SDL_SetError("zandex: shared_map failed");
+    }
+    /* The old one stays on screen until the new one has a frame. */
+    if (data->surface && data->surface != data->shown) {
+        ZX_FreeSurface(data->surface);
+    }
+    data->surface = surface;
+    data->pixels = (Uint32 *)mapped;
+    data->width = w;
+    data->height = h;
+    *format = SDL_PIXELFORMAT_RGB888; /* B, G, R, X in memory */
+    *pixels = data->pixels;
+    *pitch = w * 4;
+    return 0;
+}
+
+static int ZX_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects, int numrects)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    int i, x, y;
+
+    if (!data || !data->pixels) {
+        return SDL_SetError("zandex: no framebuffer");
+    }
+    if (data->shown != data->surface) {
+        /* A new surface goes up whole. */
+        static SDL_Rect all;
+        all.x = all.y = 0;
+        all.w = data->width;
+        all.h = data->height;
+        rects = &all;
+        numrects = 1;
+    }
+    for (i = 0; i < numrects; ++i) {
+        SDL_Rect r = rects[i];
+        if (r.x < 0) { r.w += r.x; r.x = 0; }
+        if (r.y < 0) { r.h += r.y; r.y = 0; }
+        if (r.x + r.w > data->width) r.w = data->width - r.x;
+        if (r.y + r.h > data->height) r.h = data->height - r.y;
+        if (r.w <= 0 || r.h <= 0) continue;
+        /* The window shows alpha; SDL leaves X as it likes. */
+        for (y = r.y; y < r.y + r.h; ++y) {
+            Uint32 *row = data->pixels + (size_t)y * data->width + r.x;
+            for (x = 0; x < r.w; ++x) row[x] |= 0xFF000000u;
+        }
+        if (data->shown != data->surface) {
+            if (instantos_failed(instantos_syscall(INSTANTOS_WSYS_WINDOW_ATTACH_SURFACE,
+                                                   (long)data->win.window, data->surface, 0, 0, 0))) {
+                return SDL_SetError("zandex: window_attach_surface failed");
+            }
+            ZX_FreeSurface(data->shown);
+            data->shown = data->surface;
+        }
+        instantos_syscall(INSTANTOS_WSYS_SURFACE_COMMIT, data->surface, r.x, r.y,
+                          ((long)r.w << 32) | (long)r.h, 0);
+    }
+    return 0;
+}
+
+static void ZX_DestroyWindowFramebuffer(_THIS, SDL_Window *window)
+{
+    /* Kept until the next one is made or the window goes: the window must
+     * keep showing something while SDL resizes. */
+    (void)_this;
+    (void)window;
+}
+
+/* ---- Windows ---- */
+
+static int ZX_CreateWindow(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)SDL_calloc(1, sizeof(ZX_Window));
+    if (!data) {
+        return SDL_OutOfMemory();
+    }
+    if (instantos_window_create(&data->win, window->w, window->h,
+                                window->title ? window->title : "SDL") != 0) {
+        SDL_free(data);
+        return SDL_SetError("zandex: could not make a window (is the compositor running?)");
+    }
+    window->driverdata = data;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    if (window->flags & SDL_WINDOW_OPENGL) {
+        if (!_this->egl_data && SDL_GL_LoadLibrary(NULL) < 0) {
+            instantos_window_destroy(&data->win);
+            SDL_free(data);
+            window->driverdata = NULL;
+            return -1;
+        }
+        data->native.window = data->win.window;
+        data->native.width = window->w;
+        data->native.height = window->h;
+        data->egl_surface = SDL_EGL_CreateSurface(_this, (NativeWindowType)(uintptr_t)&data->native);
+        if (data->egl_surface == EGL_NO_SURFACE) {
+            instantos_window_destroy(&data->win);
+            SDL_free(data);
+            window->driverdata = NULL;
+            return -1; /* SDL_EGL_CreateSurface said why */
+        }
+    }
+#endif
+    if (window->flags & SDL_WINDOW_FULLSCREEN) {
+        instantos_window_control(data->win.window, INSTANTOS_CONTROL_REQUEST_FULLSCREEN);
+    }
+    SDL_SetMouseFocus(window);
+    SDL_SetKeyboardFocus(window);
+    return 0;
+}
+
+static void ZX_DestroyWindow(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    if (!data) return;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    if (data->egl_surface != EGL_NO_SURFACE && _this->egl_data) {
+        /* SDL_DestroyWindow already lets go of a context current on this
+         * window; one current on another window must stay. */
+        SDL_EGL_DestroySurface(_this, data->egl_surface);
+        data->egl_surface = EGL_NO_SURFACE;
+    }
+#endif
+    instantos_window_destroy(&data->win);
+    if (data->surface != data->shown) ZX_FreeSurface(data->surface);
+    ZX_FreeSurface(data->shown);
+    SDL_free(data);
+    window->driverdata = NULL;
+}
+
+static void ZX_SetWindowTitle(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    if (data && window->title) {
+        instantos_syscall(INSTANTOS_WSYS_WINDOW_SET_TITLE, (long)data->win.window, (long)window->title, 0, 0, 0);
+    }
+}
+
+static void ZX_SetWindowFullscreen(_THIS, SDL_Window *window, SDL_VideoDisplay *display, SDL_bool fullscreen)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    (void)display;
+    if (data) {
+        instantos_window_control(data->win.window, fullscreen ? INSTANTOS_CONTROL_REQUEST_FULLSCREEN
+                                                              : INSTANTOS_CONTROL_REQUEST_WINDOWED);
+    }
+}
+
+static void ZX_MinimizeWindow(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    if (data) {
+        instantos_window_control(data->win.window, INSTANTOS_CONTROL_REQUEST_MINIMIZE);
+    }
+}
+
+/* ---- Events ---- */
+
+static void ZX_HandleKey(SDL_Window *window, const struct instantos_event *e)
+{
+    const Uint16 mods = e->key.modifiers;
+    const SDL_Scancode code = (SDL_Scancode)e->key.keycode; /* HID usage = scancode */
+    char text[9];
+
+    SDL_ToggleModState(KMOD_CAPS, (mods & ZX_MOD_CAPS) ? SDL_TRUE : SDL_FALSE);
+    SDL_ToggleModState(KMOD_NUM, (mods & ZX_MOD_NUM) ? SDL_TRUE : SDL_FALSE);
+    if (SDL_GetKeyboardFocus() != window) {
+        SDL_SetKeyboardFocus(window);
+    }
+    if (e->key.action == INSTANTOS_KEY_RELEASE) {
+        if (code > SDL_SCANCODE_UNKNOWN && code < SDL_NUM_SCANCODES) {
+            SDL_SendKeyboardKey(SDL_RELEASED, code);
+        }
+        return;
+    }
+    if (code > SDL_SCANCODE_UNKNOWN && code < SDL_NUM_SCANCODES) {
+        SDL_SendKeyboardKey(SDL_PRESSED, code); /* a repeat is a press of a held key */
+    }
+    if (e->key.text[0] && !(mods & (ZX_MOD_CONTROL | ZX_MOD_ALT | ZX_MOD_SUPER))) {
+        SDL_memcpy(text, e->key.text, 8);
+        text[8] = 0;
+        SDL_SendKeyboardText(text);
+    }
+}
+
+static Uint8 ZX_SDLButton(Uint16 bit)
+{
+    switch (bit) {
+    case 1: return SDL_BUTTON_LEFT;
+    case 2: return SDL_BUTTON_RIGHT;
+    case 4: return SDL_BUTTON_MIDDLE;
+    case 8: return SDL_BUTTON_X1;
+    default: return SDL_BUTTON_X2;
+    }
+}
+
+static void ZX_HandlePointer(SDL_Window *window, ZX_Window *data, const struct instantos_event *e)
+{
+    if (SDL_GetMouseFocus() != window) {
+        SDL_SetMouseFocus(window);
+    }
+    switch (e->pointer.action) {
+    case ZX_POINTER_MOVE:
+        SDL_SendMouseMotion(window, 0, 0, e->pointer.x, e->pointer.y);
+        break;
+    case ZX_POINTER_BUTTON: {
+        const Uint16 now = e->pointer.buttons;
+        const Uint16 changed = now ^ data->buttons;
+        Uint16 bit;
+        SDL_SendMouseMotion(window, 0, 0, e->pointer.x, e->pointer.y);
+        for (bit = 1; bit && bit <= 16; bit <<= 1) {
+            if (changed & bit) {
+                SDL_SendMouseButton(window, 0, (now & bit) ? SDL_PRESSED : SDL_RELEASED, ZX_SDLButton(bit));
+            }
+        }
+        data->buttons = now;
+        break;
+    }
+    case ZX_POINTER_SCROLL:
+        /* Positive is away from the user, as SDL's. */
+        SDL_SendMouseWheel(window, 0, (float)e->pointer.delta_x, (float)e->pointer.delta_y,
+                           SDL_MOUSEWHEEL_NORMAL);
+        break;
+    default:
+        break;
+    }
+}
+
+static void ZX_HandleWindow(SDL_Window *window, ZX_Window *data, const struct instantos_event *e)
+{
+    switch (e->window.action) {
+    case INSTANTOS_WINDOW_FOCUS_GAINED:
+        SDL_SetKeyboardFocus(window);
+        break;
+    case INSTANTOS_WINDOW_FOCUS_LOST:
+        if (SDL_GetKeyboardFocus() == window) SDL_SetKeyboardFocus(NULL);
+        if (data->buttons) {
+            Uint16 bit;
+            for (bit = 1; bit <= 16; bit <<= 1) {
+                if (data->buttons & bit) SDL_SendMouseButton(window, 0, SDL_RELEASED, ZX_SDLButton(bit));
+            }
+            data->buttons = 0;
+        }
+        break;
+    case INSTANTOS_WINDOW_CLOSE_REQUESTED:
+        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+        break;
+    case INSTANTOS_WINDOW_RESIZED:
+        if (e->window.width > 0 && e->window.height > 0) {
+#ifdef SDL_VIDEO_OPENGL_EGL
+            data->native.width = e->window.width; /* the next frame is drawn at this size */
+            data->native.height = e->window.height;
+#endif
+            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_MOVED, e->window.x + INSTANTOS_FRAME_LEFT,
+                                e->window.y + INSTANTOS_FRAME_TOP);
+            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, e->window.width, e->window.height);
+        }
+        break;
+    case INSTANTOS_WINDOW_MOVED:
+        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_MOVED, e->window.x + INSTANTOS_FRAME_LEFT,
+                            e->window.y + INSTANTOS_FRAME_TOP);
+        break;
+    default:
+        break;
+    }
+}
+
+static void ZX_PumpEvents(_THIS)
+{
+    SDL_Window *window;
+    for (window = _this->windows; window; window = window->next) {
+        ZX_Window *data = (ZX_Window *)window->driverdata;
+        struct instantos_event e;
+        int budget = 256;
+        if (!data) continue;
+        while (budget-- > 0 && instantos_window_next_event(&data->win, &e, 0)) {
+            switch (e.type) {
+            case INSTANTOS_EVENT_KEY: ZX_HandleKey(window, &e); break;
+            case INSTANTOS_EVENT_POINTER: ZX_HandlePointer(window, data, &e); break;
+            case INSTANTOS_EVENT_WINDOW: ZX_HandleWindow(window, data, &e); break;
+            default: break;
+            }
+        }
+    }
+}
+
+/* ---- OpenGL ---- */
+
+#ifdef SDL_VIDEO_OPENGL_EGL
+static int ZX_GL_LoadLibrary(_THIS, const char *path)
+{
+    /* Mesa's default platform is InstantOS's, so the default display is it. */
+    return SDL_EGL_LoadLibrary(_this, path, (NativeDisplayType)EGL_DEFAULT_DISPLAY, 0);
+}
+
+static SDL_GLContext ZX_GL_CreateContext(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    return SDL_EGL_CreateContext(_this, data ? data->egl_surface : EGL_NO_SURFACE);
+}
+
+static int ZX_GL_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
+{
+    ZX_Window *data = window ? (ZX_Window *)window->driverdata : NULL;
+    return SDL_EGL_MakeCurrent(_this, data ? data->egl_surface : EGL_NO_SURFACE, context);
+}
+
+static int ZX_GL_SwapWindow(_THIS, SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    return SDL_EGL_SwapBuffers(_this, data->egl_surface);
+}
+#endif
+
+/* ---- Device ---- */
+
+static int ZX_VideoInit(_THIS)
+{
+    SDL_DisplayMode mode;
+    struct fb_info fb;
+    SDL_zero(mode);
+    SDL_zero(fb);
+    mode.format = SDL_PIXELFORMAT_RGB888;
+    mode.w = 1280;
+    mode.h = 720;
+    mode.refresh_rate = 60;
+    if (!instantos_failed(instantos_syscall(ZX_SYS_FB_INFO, (long)&fb, 0, 0, 0, 0)) && fb.width && fb.height) {
+        mode.w = (int)fb.width;
+        mode.h = (int)fb.height;
+    }
+    if (SDL_AddBasicVideoDisplay(&mode) < 0) {
+        return -1;
+    }
+    SDL_AddDisplayMode(&_this->displays[0], &mode);
+    /* SDL_GetWindowSurface draws into the window's shared memory, never
+     * through a GL texture; and without the GPU (softpipe draws a few frames
+     * a second) SDL_CreateRenderer picks the software renderer unless the
+     * program or the user names another (SDL_RENDER_DRIVER=opengles2). */
+    SDL_SetHintWithPriority(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0", SDL_HINT_DEFAULT);
+    if (access("/dev/dri/renderD128", F_OK) != 0) {
+        SDL_SetHintWithPriority(SDL_HINT_RENDER_DRIVER, "software", SDL_HINT_DEFAULT);
+    }
+    return 0;
+}
+
+static int ZX_SetDisplayMode(_THIS, SDL_VideoDisplay *display, SDL_DisplayMode *mode)
+{
+    return 0;
+}
+
+static void ZX_VideoQuit(_THIS)
+{
+}
+
+static void ZX_DeleteDevice(SDL_VideoDevice *device)
+{
+    SDL_free(device);
+}
+
+static SDL_VideoDevice *ZX_CreateDevice(void)
+{
+    SDL_VideoDevice *device = (SDL_VideoDevice *)SDL_calloc(1, sizeof(SDL_VideoDevice));
+    if (!device) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    device->VideoInit = ZX_VideoInit;
+    device->VideoQuit = ZX_VideoQuit;
+    device->SetDisplayMode = ZX_SetDisplayMode;
+    device->PumpEvents = ZX_PumpEvents;
+    device->CreateSDLWindow = ZX_CreateWindow;
+    device->DestroyWindow = ZX_DestroyWindow;
+    device->SetWindowTitle = ZX_SetWindowTitle;
+    device->SetWindowFullscreen = ZX_SetWindowFullscreen;
+    device->MinimizeWindow = ZX_MinimizeWindow;
+    device->CreateWindowFramebuffer = ZX_CreateWindowFramebuffer;
+    device->UpdateWindowFramebuffer = ZX_UpdateWindowFramebuffer;
+    device->DestroyWindowFramebuffer = ZX_DestroyWindowFramebuffer;
+#ifdef SDL_VIDEO_OPENGL_EGL
+    device->GL_LoadLibrary = ZX_GL_LoadLibrary;
+    device->GL_GetProcAddress = SDL_EGL_GetProcAddress;
+    device->GL_UnloadLibrary = SDL_EGL_UnloadLibrary;
+    device->GL_CreateContext = ZX_GL_CreateContext;
+    device->GL_MakeCurrent = ZX_GL_MakeCurrent;
+    device->GL_SetSwapInterval = SDL_EGL_SetSwapInterval;
+    device->GL_GetSwapInterval = SDL_EGL_GetSwapInterval;
+    device->GL_SwapWindow = ZX_GL_SwapWindow;
+    device->GL_DeleteContext = SDL_EGL_DeleteContext;
+#endif
+    device->free = ZX_DeleteDevice;
+    return device;
+}
+
+VideoBootStrap ZANDEX_bootstrap = {
+    "zandex", "Zandex compositor windows",
+    ZX_CreateDevice,
+    NULL /* no ShowMessageBox */
+};
+
+#endif /* __INSTANTOS__ */

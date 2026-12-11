@@ -2,6 +2,7 @@
 #include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/tcp_internal.hpp>
 #include <cpu/syscall/unix_socket.hpp>
+#include <cpu/syscall/netlink.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <common/string.hpp>
 #include <common/krandom.hpp>
@@ -368,7 +369,7 @@ SocketObject* resolveSocket(Process* process, uint64_t handle, uint32_t rights, 
         }
         return nullptr;
     }
-    if (entry->type != HandleType::Socket || unixsock::isUnixEntry(entry)) {
+    if (entry->type != HandleType::Socket || unixsock::isUnixEntry(entry) || netlink::isNetlinkEntry(entry)) {
         if (error) {
             *error = syscall_error(SysErrNotSocket);
         }
@@ -670,17 +671,20 @@ uint64_t takeSocketError(SocketObject* socket) {
 }
 
 bool socketIsNonBlocking(void* object) {
+    if (netlink::isNetlinkObject(object)) return netlink::isNonBlocking(object);
     auto* socket = reinterpret_cast<SocketObject*>(object);
     return socket && socket->nonBlocking;
 }
 
 void socketSetNonBlocking(void* object, bool nonBlocking) {
+    if (netlink::isNetlinkObject(object)) return netlink::setNonBlocking(object, nonBlocking);
     if (auto* socket = reinterpret_cast<SocketObject*>(object)) {
         socket->nonBlocking = nonBlocking;
     }
 }
 
-uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint64_t buffer, uint64_t length);
+uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint64_t buffer, uint64_t length,
+                            uint32_t srcIpNetworkOrder);
 bool netSendIcmpMessage(uint32_t dstIpNetworkOrder, const uint8_t* message, uint64_t length);
 
 namespace {
@@ -797,12 +801,14 @@ uint64_t sendDatagram(SocketObject* socket, const uint8_t* destination, uint64_t
         ? findDatagramPeer(socket, destination, destinationLength)
         : nullptr;
     if (!target) {
+        // A socket bound to an interface's address sends by that interface.
         return netSendUdpDatagram(
             socketAddressPort(socket->localAddress, socket->localAddressLength),
             destination,
             destinationLength,
             buffer,
-            length
+            length,
+            socketAddressIp(socket->localAddress, socket->localAddressLength)
         );
     }
     return enqueueDatagram(target, socket, buffer, length);
@@ -817,6 +823,7 @@ uint64_t netSendTcpPayload(uint16_t srcPort, const uint8_t* dstAddress, uint64_t
 // socketProcessTcpSegment) and a datagram socket (each datagram for it does);
 // nothing nameable for the local streams and listeners, which any event wakes.
 const void* socketWaitChannel(void* object, int16_t) {
+    if (netlink::isNetlinkObject(object)) return netlink::waitChannel(object);
     auto* socket = reinterpret_cast<SocketObject*>(object);
     if (!socket || socket->listening) {
         return nullptr;
@@ -825,6 +832,7 @@ const void* socketWaitChannel(void* object, int16_t) {
 }
 
 uint64_t socketReadableBytes(void* object) {
+    if (netlink::isNetlinkObject(object)) return netlink::readableBytes(object);
     auto* socket = reinterpret_cast<SocketObject*>(object);
     if (!socket || !socket->datagramHead) {
         return 0;
@@ -840,6 +848,7 @@ uint64_t socketReadableBytes(void* object) {
 }
 
 int16_t pollSocketHandle(void* object, uint32_t rights, int16_t events) {
+    if (netlink::isNetlinkObject(object)) return netlink::poll(object, events);
     auto* socket = reinterpret_cast<SocketObject*>(object);
     if (!socket) {
         return kPollErr;
@@ -891,6 +900,9 @@ uint64_t Syscall::sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) 
     if (domain == unixsock::kAfUnix) {
         return unixsock::create(static_cast<int>(type), static_cast<int>(protocol));
     }
+    if (domain == netlink::kAfNetlink) {
+        return netlink::create(static_cast<int>(type), static_cast<int>(protocol));
+    }
     if (domain != kAfInet) {
         return syscall_error(SysErrAddressFamilyNotSupported);
     }
@@ -937,6 +949,7 @@ uint64_t Syscall::sys_socket(uint64_t domain, uint64_t type, uint64_t protocol) 
 
 uint64_t Syscall::sys_bind(uint64_t socketHandle, uint64_t address, uint64_t addressLength) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::bind(u, address, addressLength);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::bind(n, address, addressLength);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -973,6 +986,7 @@ uint64_t Syscall::sys_bind(uint64_t socketHandle, uint64_t address, uint64_t add
 
 uint64_t Syscall::sys_connect(uint64_t socketHandle, uint64_t address, uint64_t addressLength) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::connect(u, address, addressLength);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::connect(n, address, addressLength);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -1117,6 +1131,7 @@ uint64_t Syscall::sys_connect(uint64_t socketHandle, uint64_t address, uint64_t 
 
 uint64_t Syscall::sys_listen(uint64_t socketHandle, uint64_t backlog) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::listen(u, backlog);
+    if (netlink::fromHandle(socketHandle)) return syscall_error(SysErrOperationNotSupported);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -1137,6 +1152,7 @@ uint64_t Syscall::sys_listen(uint64_t socketHandle, uint64_t backlog) {
 
 uint64_t Syscall::sys_accept(uint64_t socketHandle, uint64_t address, uint64_t addressLength) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::accept(u, address, addressLength);
+    if (netlink::fromHandle(socketHandle)) return syscall_error(SysErrOperationNotSupported);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -1205,6 +1221,7 @@ uint64_t Syscall::sys_accept(uint64_t socketHandle, uint64_t address, uint64_t a
 
 uint64_t Syscall::sys_send(uint64_t socketHandle, uint64_t buffer, uint64_t length, uint64_t flags) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::send(u, buffer, length, flags);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::sendTo(n, buffer, length, flags, 0);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -1315,6 +1332,7 @@ uint64_t Syscall::sys_send(uint64_t socketHandle, uint64_t buffer, uint64_t leng
 uint64_t Syscall::sys_sendto(uint64_t socketHandle, uint64_t buffer, uint64_t length, uint64_t flags,
                              uint64_t address) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::send(u, buffer, length, flags);   // connected only
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::sendTo(n, buffer, length, flags, address);
     if (address == 0) {
         return sys_send(socketHandle, buffer, length, flags);
     }
@@ -2649,6 +2667,7 @@ uint64_t Syscall::sys_recv(uint64_t socketHandle, uint64_t buffer, uint64_t leng
 uint64_t Syscall::sys_recvfrom(uint64_t socketHandle, uint64_t buffer, uint64_t length, uint64_t flags,
                                uint64_t addressOut) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::recv(u, buffer, length, flags);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::recvFrom(n, buffer, length, flags, addressOut);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -2780,6 +2799,7 @@ uint64_t Syscall::sys_recvfrom(uint64_t socketHandle, uint64_t buffer, uint64_t 
 
 uint64_t Syscall::sys_shutdown(uint64_t socketHandle, uint64_t how) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::shutdown(u, how);
+    if (netlink::fromHandle(socketHandle)) return 0;
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -2817,6 +2837,7 @@ uint64_t Syscall::sys_getsockopt(
     uint64_t optionLength
 ) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::getsockopt(u, level, optionName, optionValue, optionLength);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::getsockopt(n, level, optionName, optionValue, optionLength);
     if (optionValue == 0 || optionLength == 0) {
         return syscall_error(SysErrInvalid);
     }
@@ -2915,6 +2936,7 @@ uint64_t Syscall::sys_setsockopt(
     uint64_t optionLength
 ) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::setsockopt(u, level, optionName, optionValue, optionLength);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::setsockopt(n, level, optionName, optionValue, optionLength);
     if (optionValue == 0) {
         return syscall_error(SysErrInvalid);
     }
@@ -3053,6 +3075,7 @@ static uint64_t copySocketNameToUser(
 
 uint64_t Syscall::sys_getsockname(uint64_t socketHandle, uint64_t addrPtr, uint64_t addrLenPtr) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::getsockname(u, addrPtr, addrLenPtr);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::getsockname(n, addrPtr, addrLenPtr);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),
@@ -3086,6 +3109,7 @@ uint64_t Syscall::sys_getsockname(uint64_t socketHandle, uint64_t addrPtr, uint6
 
 uint64_t Syscall::sys_getpeername(uint64_t socketHandle, uint64_t addrPtr, uint64_t addrLenPtr) {
     if (auto* u = unixsock::fromHandle(socketHandle)) return unixsock::getpeername(u, addrPtr, addrLenPtr);
+    if (auto* n = netlink::fromHandle(socketHandle)) return netlink::getpeername(n, addrPtr, addrLenPtr);
     uint64_t error = 0;
     SocketObject* socket = resolveSocket(
         Scheduler::get().getCurrentProcess(),

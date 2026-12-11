@@ -310,12 +310,80 @@ typedef struct IdrvKernelApi {
      * context) returns IDRV_IRQ_AUDIO_PERIOD per period. ops and context must
      * stay valid. 0, IDRV_EINVAL (a missing op) or IDRV_ENOMEM (no slot). */
     int (*audioRegister)(const IdrvAudioOps* ops, void* context);
+    /* Added with the Linux driver layer (plans/linux-drivers.md). */
+    /* Calls fn(context) about once a millisecond from the boot CPU's tick, under
+     * the big kernel lock with interrupts off: timers and deferred work. 0, or
+     * IDRV_ENOMEM when the kernel's slots are taken. */
+    int (*tickRegister)(void (*fn)(void* context), void* context);
+    /* The physical address of a byte of kernel memory (the heap, DMA pages, the
+     * module's image); 0 when nothing maps it. */
+    uint64_t (*virtToPhys)(const void* address);
+    /* A whole file (firmware): a buffer from alloc() holding its bytes, its size
+     * in *size; null when it cannot be read. Not from an interrupt. */
+    void* (*readFile)(const char* path, size_t* size);
+    /* Generic netlink (nl80211): a family of the module, whose requests reach
+     * family->receive (see IdrvGenlFamily); 0 with its id and one group id per
+     * mcgrps entry, or a negative errno. */
+    int (*genlRegister)(const struct IdrvGenlFamily* family, uint16_t* familyId, uint32_t* groupIds);
+    int (*genlUnregister)(uint16_t familyId);
+    /* A netlink message to one socket (its port id) or to a group's members:
+     * 0 / the number reached, or a negative errno (-111: no such port). */
+    int (*netlinkUnicast)(int protocol, uint32_t portid, const void* message, size_t length);
+    int (*netlinkMulticast)(int protocol, uint32_t group, const void* message, size_t length);
+    /* Network interfaces of the module's own (Linux net_devices: wlan0 ...):
+     * their interface ioctls and rtnetlink requests (see IdrvNetifOps). 0, or
+     * IDRV_ENOMEM when the kernel's slots are taken. */
+    int (*netifRegister)(const struct IdrvNetifOps* ops);
+    /* netRegister for a NIC with an interface name of its own ("wlan0"; at
+     * most 15 bytes), which the stack then uses instead of ethN. */
+    int (*netRegisterInterface)(const IdrvNetOps* ops, void* context, const char* ifname);
 } IdrvKernelApi;
 
 /* Whether a kernel's table reaches `member` (a module built against a newer
  * header may run on an older kernel of the same version). */
 #define IDRV_API_HAS(api, member) \
     ((api)->size >= offsetof(IdrvKernelApi, member) + sizeof((api)->member))
+
+/* A generic netlink family (IdrvKernelApi::genlRegister). receive() gets each
+ * request, the whole nlmsghdr, already checked against the op's permission
+ * flags, with the sender's port id: it answers with netlinkUnicast and returns
+ * 0 (the kernel acks when NLM_F_ACK asked and it was no dump), 1 (it acked or
+ * ended its dump itself) or a negative errno (sent back as the error).
+ * release() hears of every closed generic netlink socket's port id. */
+typedef struct IdrvGenlOp {
+    uint8_t cmd;
+    uint32_t flags;   /* GENL_ADMIN_PERM 0x1, GENL_CMD_CAP_DO 0x2, _DUMP 0x4, _HASPOL 0x8, GENL_UNS_ADMIN_PERM 0x10 */
+} IdrvGenlOp;
+typedef struct IdrvGenlFamily {
+    const char* name;
+    uint32_t version;
+    uint32_t hdrsize;
+    uint32_t maxattr;
+    const IdrvGenlOp* ops;
+    uint32_t opCount;
+    const char* const* mcgrps;
+    uint32_t mcgrpCount;
+    int (*receive)(void* context, uint32_t portid, const void* message, size_t length);
+    void (*release)(void* context, uint32_t portid);
+    void* context;
+} IdrvGenlFamily;
+
+/* A module's network interfaces (IdrvKernelApi::netifRegister).
+ * ioctl() gets a socket's SIOC* interface request (0x89xx) with the caller's
+ * 40-byte struct ifreq, read and written back: 0, a negative errno, or -19
+ * (ENODEV) when no interface of the module has the name or index, so the
+ * kernel asks the next one. rtnl() gets each rtnetlink request (the whole
+ * nlmsghdr) with the sender's port id and answers with netlinkUnicast: 0 (for
+ * a dump the kernel then sends NLMSG_DONE; otherwise it acks when asked), 1
+ * (it acked or ended the dump itself) or a negative errno; -19 when the
+ * request names none of its interfaces, -95 (EOPNOTSUPP) when it does not
+ * handle the type. Events go to group 1 (RTNLGRP_LINK) with netlinkMulticast. */
+typedef struct IdrvNetifOps {
+    uint32_t size;   /* sizeof(IdrvNetifOps) */
+    int (*ioctl)(void* context, unsigned long request, void* ifreq);
+    int (*rtnl)(void* context, uint32_t portid, const void* message, size_t length);
+    void* context;
+} IdrvNetifOps;
 
 /* For IdrvModule.runtimeApi: the SDK runtime's slot. */
 #ifdef __cplusplus

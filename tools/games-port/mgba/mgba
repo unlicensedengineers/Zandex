@@ -1,0 +1,14 @@
+#!/bin/sh
+# mGBA's SDL front end. Without a ROM it starts the newest .gba/.gb/.gbc in
+# ~/ROMs (made if missing) and says so when there is none.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+if [ $# -eq 0 ]; then
+  mkdir -p "$HOME/ROMs"
+  rom=$(ls -t "$HOME/ROMs"/*.gba "$HOME/ROMs"/*.gb "$HOME/ROMs"/*.gbc 2>/dev/null | head -1)
+  if [ -z "$rom" ]; then
+    echo "mGBA: no ROM given and none in $HOME/ROMs. Open a .gba, .gb or .gbc file with mGBA, or copy one there." >&2
+    exit 1
+  fi
+  set -- "$rom"
+fi
+exec "$here/mgba-bin" "$@"

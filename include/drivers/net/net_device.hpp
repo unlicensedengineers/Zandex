@@ -52,6 +52,10 @@ public:
     // Human-readable driver name (e.g. "virtio-net", "rtl8139", "e1000").
     virtual const char* name() const = 0;
 
+    // The interface's own name ("wlan0" for a Linux net_device), or null for
+    // the stack to name it ethN.
+    virtual const char* ifName() const { return nullptr; }
+
     // Probe priority: lower values are preferred when multiple NICs are
     // present.  Used to make device selection deterministic regardless of
     // static-initialization order across translation units.  Paravirtualized

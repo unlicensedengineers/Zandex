@@ -1,0 +1,100 @@
+--- a/options/rtld/generic/linker.hpp
++++ b/options/rtld/generic/linker.hpp
+@@ -74,6 +74,14 @@
+ 
+ 	void discoverDependenciesFromLoadedObject(SharedObject *object);
+ 
++	// dlopen: a DT_NEEDED that cannot be found is recorded here (the name, in
++	// the object's string table) instead of ending the process, and the objects
++	// loaded since are dropped again by forgetObjectsSince.
++	bool tolerateMissing = false;
++	const char *missingDependency = nullptr;
++	const char *missingDependent = nullptr;
++	void forgetObjectsSince(size_t loadedCount, size_t queueCount);
++
+ 	SharedObject *findCaller(void *address);
+ 
+ 	SharedObject *findLoadedObject(frg::string_view name);
+--- a/options/rtld/generic/linker.cpp
++++ b/options/rtld/generic/linker.cpp
+@@ -437,9 +437,23 @@
+ 
+ void ObjectRepository::discoverDependenciesFromLoadedObject(SharedObject *object) {
+ 	_discoverDependencies(object, object->localScope, object->objectRts);
++	if(missingDependency)
++		return;
+ 	_parseVerneed(object);
+ }
+ 
++// Undoes a dlopen that failed part way: the objects it loaded are neither
++// linked nor initialized, so they only have to be forgotten (their mappings
++// stay, as nothing points into them any more).
++void ObjectRepository::forgetObjectsSince(size_t loadedCount, size_t queueCount) {
++	while(loadedObjects.size() > loadedCount) {
++		auto object = loadedObjects.pop();
++		_nameMap.remove(object->name);
++	}
++	while(dependencyQueue.size() > queueCount)
++		dependencyQueue.pop();
++}
++
+ SharedObject *ObjectRepository::findCaller(void *addr) {
+ 	uintptr_t target = reinterpret_cast<uintptr_t>(addr);
+ 
+@@ -1121,6 +1135,11 @@
+ 
+ 		auto libraryResult = requestObjectWithName(frg::string_view{library_str},
+ 				object, localScope, false, rts);
++		if(!libraryResult && tolerateMissing) {
++			missingDependency = library_str;
++			missingDependent = object->name.data();
++			return;
++		}
+ 		if(!libraryResult)
+ 			mlibc::panicLogger() << "Could not satisfy dependency " << library_str << frg::endlog;
+ 
+--- a/options/rtld/generic/main.cpp
++++ b/options/rtld/generic/main.cpp
+@@ -743,6 +743,8 @@
+ 		bool isGlobal = flags & RTLD_GLOBAL;
+ 		Scope *newScope = isGlobal ? globalScope.get() : nullptr;
+ 
++		size_t loadedBefore = initialRepository->loadedObjects.size();
++		size_t queuedBefore = initialRepository->dependencyQueue.size();
+ 		frg::expected<LinkerError, SharedObject *> objectResult;
+ 		if (frg::string_view{file}.find_first('/') == size_t(-1)) {
+ 			// In order to know which RUNPATH / RPATH to process, we must find the calling object.
+@@ -784,14 +786,31 @@
+ 		}
+ 
+ 		object = objectResult.value();
++		// A library whose dependencies cannot all be found fails to open (as
++		// on Linux) rather than ending the program: Java and others probe
++		// libraries built for other systems (glibc's libc.so.6) and go on.
++		initialRepository->tolerateMissing = true;
++		initialRepository->missingDependency = nullptr;
+ 		initialRepository->discoverDependenciesFromLoadedObject(object);
+-		for (size_t i = 0; i < initialRepository->dependencyQueue.size(); i++) {
++		for (size_t i = 0; i < initialRepository->dependencyQueue.size()
++				&& !initialRepository->missingDependency; i++) {
+ 			auto current = initialRepository->dependencyQueue[i];
+ 			if(!current->dependenciesDiscovered) {
+ 				initialRepository->discoverDependenciesFromLoadedObject(current);
+-				current->dependenciesDiscovered = true;
++				if(!initialRepository->missingDependency)
++					current->dependenciesDiscovered = true;
+ 			}
+ 		}
++		initialRepository->tolerateMissing = false;
++		if (initialRepository->missingDependency) {
++			mlibc::infoLogger() << "rtld: dlopen(" << file << "): "
++				<< initialRepository->missingDependent << " needs "
++				<< initialRepository->missingDependency << ", which cannot be found" << frg::endlog;
++			initialRepository->missingDependency = nullptr;
++			initialRepository->forgetObjectsSince(loadedBefore, queuedBefore);
++			lastError = "Cannot locate a library the requested DSO needs";
++			return nullptr;
++		}
+ 
+ 		Loader linker{object->localScope, nullptr, false, rts};
+ 		linker.linkObjects(object);

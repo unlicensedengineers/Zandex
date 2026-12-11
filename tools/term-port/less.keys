@@ -1,0 +1,8 @@
+expect line 1
+send \x20
+expect line 4
+send /line 300\r
+expect line 300
+send G
+expect END
+send q

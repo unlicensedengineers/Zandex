@@ -174,6 +174,10 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_serial_write(arg1, arg2);
         case Read:
             return sys_read(arg1, arg2, arg3);
+        case PRead:
+            return sys_pread(arg1, arg2, arg3, arg4);
+        case PWrite:
+            return sys_pwrite(arg1, arg2, arg3, arg4);
         case Open: {
             if (!Profiler::active()) {
                 return sys_open(arg1, arg2, arg3);
@@ -699,6 +703,8 @@ bool storageMayRunUnlocked(uint64_t syscallNum) {
         using enum SyscallNumber;
         case Read:
         case Write:
+        case PRead:
+        case PWrite:
         case Open:
         case Stat:
         case Lstat:

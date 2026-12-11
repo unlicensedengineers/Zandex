@@ -167,6 +167,40 @@ uint64_t processList(uint64_t entriesPtr, uint64_t capacity, uint64_t totalPtr) 
     return copied;
 }
 
+uint64_t cpuTime(uint64_t tid, uint64_t which) {
+    if (which > 1) {
+        return syscall_error(SysErrInvalid);
+    }
+    account();   // the caller's time up to now
+    Process* self = Scheduler::get().getCurrentProcess();
+    Process* target = self;
+    if (tid != 0 && (!self || tid != self->getPID())) {
+        target = nullptr;
+        for (Process* p = Scheduler::get().getAllProcessesHead(); p; p = p->allNext) {
+            if (p->getPID() == tid && p->getState() != ProcessState::Terminated) {
+                target = p;
+                break;
+            }
+        }
+        if (!target) {
+            return syscall_error(SysErrInvalid);
+        }
+        if (self && !target->sharesStateWith(self) && self->getUID() != 0 &&
+            self->getUID() != target->getUID()) {
+            return syscall_error(SysErrAccess);
+        }
+    }
+    if (!target) {
+        return syscall_error(SysErrInvalid);
+    }
+    uint64_t bootTsc = 0;
+    uint64_t cyclesPerMs = 0;
+    time_tsc_parameters(&bootTsc, &cyclesPerMs);
+    const uint64_t cycles = which == 0 ? __atomic_load_n(&target->threadCycles, __ATOMIC_RELAXED)
+                                       : target->cpuCycles();
+    return cyclesToNs(cycles, cyclesPerMs);
+}
+
 }  // namespace
 
 uint64_t syscall(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
@@ -175,6 +209,8 @@ uint64_t syscall(uint64_t op, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
         return systemInfo(arg1);
     case SysStatsProcesses:
         return processList(arg1, arg2, arg3);
+    case SysStatsCpuTime:
+        return cpuTime(arg1, arg2);
     default:
         return syscall_error(SysErrInvalid);
     }

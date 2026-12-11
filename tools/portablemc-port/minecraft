@@ -1,0 +1,75 @@
+#!/bin/sh
+# minecraft [VERSION] [portablemc start options ...]
+#
+# Starts Minecraft through portablemc with what Zandex has instead of what
+# Mojang ships for Linux (glibc): the Java the version needs from the jdk21 /
+# jdk25 items (lib/jvm/java-N under /usr or ~/.local) and LWJGL's natives built
+# for Zandex from the lwjgl item (lib/lwjgl/V). VERSION is anything portablemc
+# takes (release, snapshot, 1.21.4, fabric:1.21.4 ...; release by default).
+#   minecraft --demo              the demo, no account needed
+#   portablemc auth login         sign in once (a code to enter at microsoft.com/link)
+#   minecraft -a -u NAME          play as that account
+# MINECRAFT_DIR overrides the game folder (~/.minecraft).
+here="$(cd "$(dirname "$0")" && pwd)"
+pmc="$here/portablemc"
+ver=release
+case "${1:-}" in ""|-*) ;; *) ver="$1"; shift ;; esac
+[ -n "${MINECRAFT_DIR:-}" ] && export PMC_MAIN_DIR="$MINECRAFT_DIR"
+
+find_dir() {   # find_dir REL: the first of the prefixes that has REL
+  for p in "$here/.." "$HOME/.local" /usr; do
+    [ -e "$p/$1" ] && { (cd "$p/$1" && pwd); return 0; }
+  done
+  return 1
+}
+
+# Install the version (or check it) and learn what it needs. The dry run's
+# JVM search may fail: the lines before it are what we want.
+info="$("$pmc" --output machine start --dry --jvm-policy system "$ver" 2>&1)"
+need_java="$(printf '%s\n' "$info" | sed -n 's/^load_jvm\t\([0-9]*\).*/\1/p' | head -1)"
+lwjgl="$(printf '%s\n' "$info" | sed -n 's/^loaded_lwjgl_version\t\([^\t]*\).*/\1/p' | head -1)"
+if [ -z "$lwjgl" ]; then
+  printf '%s\n' "$info" | grep -a '^error' >&2 || printf '%s\n' "$info" | tail -5 >&2
+  echo "minecraft: could not install $ver" >&2; exit 1
+fi
+
+# Java: the version's major, or the next one there is (21 runs 1.17-1.20.4).
+java=
+for n in ${need_java:-21} 21 25; do
+  [ "$n" -ge "${need_java:-0}" ] || continue
+  d="$(find_dir "lib/jvm/java-$n")" && [ -x "$d/bin/java" ] && { java="$d/bin/java"; break; }
+done
+[ -n "$java" ] || { echo "minecraft: $ver needs Java ${need_java:-21}: store install jdk${need_java:-21}" >&2; exit 1; }
+# libjvm needs libc++ (the libcxx item): in ~/.local/lib when installed for an
+# account, where the loader does not look by itself.
+export LD_LIBRARY_PATH="${java%/lib/jvm/*}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# LWJGL: Mojang's own builds (3.4.3-mojang) take the plain version's natives;
+# a version without natives here is moved to the nearest that has them.
+base="${lwjgl%%-*}"
+fix=
+nat="$(find_dir "lib/lwjgl/$base")" || {
+  case "$base" in 3.4.*) want=3.4.3 ;; *) want=3.3.3 ;; esac
+  nat="$(find_dir "lib/lwjgl/$want")" || { echo "minecraft: no LWJGL natives (store install lwjgl)" >&2; exit 1; }
+  fix="--fix-lwjgl=$want"
+  echo "minecraft: LWJGL $lwjgl has no Zandex natives, using $want" >&2
+}
+
+# JNA (oshi, the game's system information): its native part for Zandex, by
+# the version the game ships (5.19.1-mojang takes 5.19.1's).
+jna="$(printf '%s\n' "$info" | grep -a '^loaded_libraries' | tr '\t' '\n' |
+       sed -n 's/^net\.java\.dev\.jna:jna:\([0-9.]*\).*/\1/p' | head -1)"
+if [ -n "$jna" ]; then
+  if d="$(find_dir "lib/jna/$jna")"; then
+    set -- --jvm-arg="-Djna.boot.library.path=$d" "$@"
+  else
+    echo "minecraft: no Zandex build of JNA $jna (store install jna); system information will be missing" >&2
+  fi
+fi
+
+# LWJGL looks in org.lwjgl.librarypath first. 26.x's version files set
+# java.library.path to ${natives_directory}/java, which portablemc leaves empty.
+set -- --jvm "$java" --exclude-lib 'org.lwjgl:*:*:natives-linux' $fix \
+  --jvm-arg="-Dorg.lwjgl.librarypath=$nat" "$@"
+for f in "$nat"/*.so*; do set -- "$@" --include-natives "$f"; done
+exec "$pmc" start "$@" "$ver"

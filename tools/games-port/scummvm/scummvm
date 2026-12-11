@@ -1,0 +1,13 @@
+#!/bin/sh
+# ScummVM with its data beside it. The first start adds Beneath a Steel Sky
+# (in the bundle) to the launcher; settings and saves go to ~/.config/scummvm
+# and ~/.local/share/scummvm.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+share="$here/../share"
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}/scummvm/scummvm.ini"
+if [ ! -f "$cfg" ]; then
+  mkdir -p "$(dirname "$cfg")"
+  "$here/scummvm-bin" --config="$cfg" --extrapath="$share/scummvm" --themepath="$share/scummvm" \
+    --path="$share/games/bass" --add > /dev/null 2>&1 || true
+fi
+exec "$here/scummvm-bin" --config="$cfg" --extrapath="$share/scummvm" --themepath="$share/scummvm" "$@"

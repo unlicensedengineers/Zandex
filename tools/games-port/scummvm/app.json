@@ -1,0 +1,15 @@
+// ScummVM, /Apps/ScummVM (tools/build-sdl-games.sh): ScummVM, its data and
+// Beneath a Steel Sky in stuff/, scummvm.app runs stuff/bin/scummvm.
+{
+	"name": "ScummVM",
+	"description": {
+		"default": "Classic point-and-click adventure games",
+	},
+	"launch": "scummvm.app",
+	"icon": "scummvm.svg",
+	"keywords": ["game", "adventure", "lucasarts", "sierra", "point and click", "beneath a steel sky"],
+	"extra": {
+		"window": "ScummVM",
+		"note": "Game",
+	},
+}

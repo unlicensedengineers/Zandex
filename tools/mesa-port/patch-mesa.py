@@ -11,10 +11,10 @@ ROOT = Path(sys.argv[1])
 applied = []
 
 
-def fix(name, rel, old, new):
+def fix(name, rel, old, new, done=None):
     path = ROOT / rel
     text = path.read_text(encoding="utf-8")
-    if new in text:
+    if new in text or (done is not None and done in text):
         return
     if text.count(old) != 1:
         raise SystemExit(f"{name}: expected one match in {rel}")
@@ -284,7 +284,19 @@ fix("egl-platform-surface", "src/egl/drivers/dri2/egl_dri2.h",
 #endif
 
    /* surfaceless and device */
-   struct dri_image *front;""")
+   struct dri_image *front;""", done="struct instantos_egl_window *instantos_win;")
+
+# Software rendering on InstantOS windows: softpipe's frames go into a
+# shared-memory surface (platform_instantos.c, the swrast loader).
+fix("egl-platform-surface-shm", "src/egl/drivers/dri2/egl_dri2.h",
+    """   } instantos_buffers[3], *instantos_back, *instantos_current;
+#endif""",
+    """   } instantos_buffers[3], *instantos_back, *instantos_current;
+   long instantos_shm, instantos_shm_old;   /* swrast: the window's surface, the one it replaces */
+   uint32_t *instantos_shm_pixels;
+   int instantos_shm_width, instantos_shm_height;
+   bool instantos_shm_shown;
+#endif""")
 
 # Vulkan on InstantOS windows (step 7c-2c): VK_INSTANTOS_surface, a platform
 # of our own (tools/mesa-port/vulkan_instantos.h, wsi_common_instantos.c).

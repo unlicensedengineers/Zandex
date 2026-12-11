@@ -1181,6 +1181,18 @@ uint64_t Syscall::sys_set_thread_pointer(uint64_t pointer) {
 
 bool syscallRunsWithoutBkl(uint64_t syscallNum);
 
+// SysStats' CPU-time clock of the caller itself (its thread or its process):
+// per-CPU accounting and the caller's own counters, nothing the BKL guards.
+// Java reads it thousands of times a second (G1, the JIT, Minecraft's
+// profiler); under the BKL it was a fifth of the lock's contention.
+static bool cpuTimeOfSelf(const uint64_t* stack, Process* running) {
+    if (stack[14] != static_cast<uint64_t>(SyscallNumber::SysStats) || stack[13] != SysStatsCpuTime) {
+        return false;
+    }
+    const uint64_t tid = stack[5];   // r10
+    return stack[11] <= 1 && (tid == 0 || tid == running->getPID());
+}
+
 // First C code on syscall entry (interrupts are off via SFMASK): take the big
 // kernel lock for the whole syscall, which restoreSyscallState() drops; not for
 // the few that run without it (syscall.cpp: syscallRunsWithoutBkl).
@@ -1189,7 +1201,7 @@ extern "C" void saveSyscallState(uint64_t* stack) {
     PerCPUData* cpu = getPerCPU();
     const bool parkedDead = cpu->deferredProcess &&
                             cpu->deferredProcess->getState() == ProcessState::Terminated;
-    if (running && !parkedDead && syscallRunsWithoutBkl(stack[14])) {
+    if (running && !parkedDead && (syscallRunsWithoutBkl(stack[14]) || cpuTimeOfSelf(stack, running))) {
         running->syscallUnlocked = true;
         // What KernelLock::enter would have done at the outermost entry.
         Scheduler::get().onKernelEntry();

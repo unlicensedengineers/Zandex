@@ -1,0 +1,23 @@
+# Test modules whose failures are understood (tools/python-port/autorun.sh turns
+# them into GAP lines). One module per line, the reason after #. Checked
+# 2026-12-10 on hippo (KVM), CPython 3.13.18.
+test_os          # 28: dup/dup2 inheritable flags, fpathconf/pathconf ENOSYS, O_NONBLOCK on pipes (test_blocking), lseek EINVAL cases
+test_socket      # testInterruptedSendtoTimeout hangs: SO_SNDTIMEO + SIGALRM on a full datagram socket never returns
+test_ssl         # 4: non-blocking send and preauth data (MSG_PEEK/close timing on the loopback stack)
+test_subprocess  # close_fds/CLOEXEC on fds 0-2 (the console's descriptors); test_communicate_epipe hangs
+test_threading   # test_print_exception_gh_102056 segfaults (a thread exception printed at interpreter exit)
+test_ctypes      # find_library with gcc/ld: there is no gcc or ld on the image
+test_signal      # setitimer ITIMER_VIRTUAL/PROF and the itimer stress tests (only ITIMER_REAL is a real timer); strsignal texts
+test_fcntl       # F_GETPIPE_SZ/F_SETPIPE_SZ are not there
+test_pty         # a pty fork test hangs (no process groups / controlling terminal)
+test_time        # mlibc's strftime aborts on %4Y and other conversions (tools/mlibc/instantos-strftime.patch)
+test_datetime    # same strftime abort
+test_math        # fma(-x, y, x*y) gives +0.0, not -0.0 (mlibc's fma)
+test_asyncio     # 15: fork-based tests, unix sockets bound over existing paths (AF_UNIX names are not files), dgram unix servers
+test_urllib      # file:// on a nonexistent file and "thishost" (gethostbyname of the host name)
+test_shutil      # symlink metadata (lchmod/utime on symlinks), named pipes, copyfile into a missing directory
+test_pathlib     # 36: symlink loops and readlink, is_socket of AF_UNIX paths (no file), open() modes on directories
+test_mmap        # resizing mappings (mremap), offset checks
+test_zipfile     # overwriting broken symlinks
+test_tarfile     # 31: chmod/utime through symlinks, extraction filters on symlinks and modes
+test_logging     # HTTPHandlerTest.test_output segfaults (threads + an HTTP server)

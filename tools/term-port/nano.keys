@@ -1,0 +1,9 @@
+expect GNU nano
+send Hello from Zandex\r
+send second line
+# Ctrl+O, Enter: write; Ctrl+X: exit
+send \x0f
+expect Write
+send \r
+expect Wrote
+send \x18

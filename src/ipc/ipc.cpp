@@ -467,6 +467,14 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
                 state |= WindowStateWantsFullscreen;
             }
             break;
+        case WindowControlAction::RequestPointerLock:
+            if ((state & WindowStateClosed) == 0) {
+                state |= WindowStateWantsPointerLock;
+            }
+            break;
+        case WindowControlAction::ReleasePointerLock:
+            state &= ~WindowStateWantsPointerLock;
+            break;
         case WindowControlAction::RequestWindowed:
             state &= ~WindowStateWantsFullscreen;
             break;

@@ -38,6 +38,12 @@ public:
     // Returns IDRV_OK or a negative IDRV_E* code (IDRV_EEXIST: a module of
     // that name is loaded; IDRV_ENOENT: no such file).
     static int loadFile(const char* path, bool requireDevice, bool atBoot);
+
+    // Modules' tick callbacks (IdrvKernelApi::tickRegister): whether a round is
+    // due (a racy read, for the lock-free tick check), and the round itself,
+    // under the big kernel lock on the boot CPU (netTimerTick).
+    static bool tickDue(uint64_t nowMs);
+    static void runTicks(uint64_t nowMs);
     static int loadFromMemory(const void* data, size_t size, const char* source, bool requireDevice,
                               bool atBoot);
 

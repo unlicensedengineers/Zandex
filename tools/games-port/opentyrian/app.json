@@ -1,0 +1,15 @@
+// OpenTyrian, /Apps/OpenTyrian (tools/build-sdl-games.sh): the game and the
+// freeware Tyrian 2.1 data in stuff/, opentyrian.app runs stuff/bin/opentyrian.
+{
+	"name": "OpenTyrian",
+	"description": {
+		"default": "The vertical-scrolling shooter Tyrian 2.1",
+	},
+	"launch": "opentyrian.app",
+	"icon": "opentyrian.svg",
+	"keywords": ["game", "tyrian", "shooter", "arcade", "shmup"],
+	"extra": {
+		"window": "OpenTyrian",
+		"note": "Game",
+	},
+}

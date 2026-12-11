@@ -1,0 +1,9 @@
+expect ->
+send create table t(x);\r
+send insert into t values (20),(22);\r
+send select sum(x) from t;\r
+expect 42
+# Up recalls the select
+send \e[A\r
+expect 42
+send .quit\r

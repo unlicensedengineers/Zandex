@@ -577,12 +577,17 @@ VNodeOps gPtySlaveOps {
     nullptr, nullptr, nullptr
 };
 
+// Any node may be asked (FIONREAD, isatty ...): only the PTY's own nodes carry
+// PtyNodeData, another file system's data must not be read as it (an ext4
+// file's FIONREAD took its data for a PtyNodeData and faulted the kernel).
 PtyDevice* ptyDeviceFromMasterNode(VNode* node) {
+    if (!node || node->ops != &gPtyMasterOps) return nullptr;
     PtyNodeData* d = nodeData(node);
     return (d && d->master) ? d->device : nullptr;
 }
 
 PtyDevice* ptyDeviceFromSlaveNode(VNode* node) {
+    if (!node || node->ops != &gPtySlaveOps) return nullptr;
     PtyNodeData* d = nodeData(node);
     return (d && !d->master) ? d->device : nullptr;
 }

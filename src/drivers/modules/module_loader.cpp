@@ -9,6 +9,7 @@
 #include <cpu/idt/interrupt.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/smp.hpp>
+#include <cpu/syscall/netlink.hpp>
 #include <drivers/audio/audio.hpp>
 #include <drivers/net/net_device.hpp>
 #include <fs/vfs/vfs.hpp>
@@ -276,10 +277,12 @@ public:
     bool isLinkUp() const override { return ops->linkUp(context) != 0; }
     bool interruptDriven() const override { return ops->interruptDriven && ops->interruptDriven(context) != 0; }
     const char* name() const override { return ops->name; }
+    const char* ifName() const override { return ifname[0] ? ifname : nullptr; }
     int probePriority() const override { return ops->probePriority; }
 
     const IdrvNetOps* ops = nullptr;
     void* context = nullptr;
+    char ifname[16] = {};
 };
 
 constexpr size_t kMaxModuleNetDevices = 4;
@@ -304,6 +307,15 @@ int apiNetRegister(const IdrvNetOps* ops, void* context) {
     return IDRV_OK;
 }
 
+int apiNetRegisterInterface(const IdrvNetOps* ops, void* context, const char* ifname) {
+    const size_t index = gModuleNetDeviceCount;
+    const int r = apiNetRegister(ops, context);
+    if (r == IDRV_OK && ifname) {
+        strncpy(moduleNetDevices()[index].ifname, ifname, sizeof(moduleNetDevices()[index].ifname) - 1);
+    }
+    return r;
+}
+
 int apiAudioRegister(const IdrvAudioOps* ops, void* context) {
     if (!ops || !ops->name || !ops->open || !ops->start || !ops->stop || !ops->close || !ops->position ||
         !ops->periodsDone) {
@@ -319,6 +331,110 @@ void* apiMemcpy(void* dst, const void* src, size_t n) {
 
 void* apiMemset(void* dst, int value, size_t n) {
     return memset(dst, value, n);
+}
+
+// Tick callbacks (the Linux layer's timers and work): run by netTimerTick on
+// the boot CPU, under the big kernel lock, at most once a millisecond.
+struct TickHook {
+    void (*fn)(void*);
+    void* context;
+};
+constexpr size_t kMaxTickHooks = 16;
+TickHook gTickHooks[kMaxTickHooks];
+volatile size_t gTickHookCount = 0;
+volatile uint64_t gLastTickMs = 0;
+
+int apiTickRegister(void (*fn)(void*), void* context) {
+    if (!fn) {
+        return IDRV_EINVAL;
+    }
+    if (gTickHookCount >= kMaxTickHooks) {
+        return IDRV_ENOMEM;
+    }
+    gTickHooks[gTickHookCount] = { fn, context };
+    gTickHookCount = gTickHookCount + 1;
+    return IDRV_OK;
+}
+
+uint64_t apiVirtToPhys(const void* address) {
+    const uint64_t va = reinterpret_cast<uint64_t>(address);
+    PageTable* kernel = VMM::GetKernelAddressSpace();
+    return kernel ? VMM::VirtualToPhysicalIn(kernel, va) : VMM::VirtualToPhysical(va);
+}
+
+void* apiReadFile(const char* path, size_t* size) {
+    if (!path) {
+        return nullptr;
+    }
+    FileStats stats = {};
+    if (VFS::get().stat(path, &stats) != 0 || stats.type != FileType::Regular ||
+        stats.size > 64u * 1024 * 1024) {
+        return nullptr;
+    }
+    FileDescriptor* fd = nullptr;
+    if (VFS::get().open(path, 0, &fd) != 0 || !fd) {
+        return nullptr;
+    }
+    auto* buffer = static_cast<uint8_t*>(kmalloc(stats.size ? stats.size : 1));
+    uint64_t done = 0;
+    while (buffer && done < stats.size) {
+        const int64_t n = VFS::get().read(fd, buffer + done, stats.size - done);
+        if (n <= 0) {
+            break;
+        }
+        done += static_cast<uint64_t>(n);
+    }
+    VFS::get().close(fd);
+    if (!buffer || done != stats.size) {
+        kfree(buffer);
+        return nullptr;
+    }
+    if (size) {
+        *size = stats.size;
+    }
+    return buffer;
+}
+
+int apiGenlRegister(const IdrvGenlFamily* family, uint16_t* familyId, uint32_t* groupIds) {
+    if (!family || family->opCount > 256) {
+        return IDRV_EINVAL;
+    }
+    // The kernel keeps its own copy of the ops.
+    netlink::GenlOp ops[256];
+    for (uint32_t i = 0; i < family->opCount; ++i) {
+        ops[i] = {family->ops[i].cmd, family->ops[i].flags};
+    }
+    netlink::GenlFamilyDesc desc {};
+    desc.name = family->name;
+    desc.version = family->version;
+    desc.hdrsize = family->hdrsize;
+    desc.maxattr = family->maxattr;
+    desc.ops = ops;
+    desc.opCount = family->opCount;
+    desc.mcgrps = family->mcgrps;
+    desc.mcgrpCount = family->mcgrpCount;
+    desc.receive = family->receive;
+    desc.release = family->release;
+    desc.context = family->context;
+    return netlink::genlRegister(&desc, familyId, groupIds);
+}
+
+int apiGenlUnregister(uint16_t familyId) { return netlink::genlUnregister(familyId); }
+
+int apiNetlinkUnicast(int protocol, uint32_t portid, const void* message, size_t length) {
+    return netlink::unicast(protocol, portid, message, length);
+}
+
+int apiNetlinkMulticast(int protocol, uint32_t group, const void* message, size_t length) {
+    return netlink::multicast(protocol, group, message, length);
+}
+
+int apiNetifRegister(const IdrvNetifOps* ops) {
+    if (!ops || ops->size < sizeof(IdrvNetifOps)) {
+        return IDRV_EINVAL;
+    }
+    const netlink::NetifDesc desc = {ops->ioctl, ops->rtnl, ops->context};
+    return netlink::netifRegister(&desc) == 0 ? IDRV_OK : IDRV_ENOMEM;
 }
 
 const IdrvKernelApi kApi = {
@@ -343,6 +459,15 @@ const IdrvKernelApi kApi = {
     apiIrqRegisterMsix,
     apiRandom,
     apiAudioRegister,
+    apiTickRegister,
+    apiVirtToPhys,
+    apiReadFile,
+    apiGenlRegister,
+    apiGenlUnregister,
+    apiNetlinkUnicast,
+    apiNetlinkMulticast,
+    apiNetifRegister,
+    apiNetRegisterInterface,
 };
 
 // ---- Loading -------------------------------------------------------------
@@ -658,10 +783,18 @@ void ModuleLoader::loadBootModules(const char* directory) {
     }
     size_t loaded = 0;
     size_t modules = 0;
-    for (uint64_t i = 0; i < found; ++i) {
+    // Two passes: the native modules first, then the Linux ones (linux-*), so a
+    // device both can drive stays with the native one and the Linux drivers
+    // take what nothing else knows (Wi-Fi). A PCI function goes to one module.
+    for (uint64_t pass = 0; pass < 2 * found; ++pass) {
+        const uint64_t i = pass % found;
         const char* name = entries[i].name;
         const size_t length = strlen(name);
         if (length < 6 || !endsWithIdrv(name, length)) {
+            continue;
+        }
+        const bool isLinux = memcmp(name, "linux-", 6) == 0;
+        if (isLinux != (pass >= found)) {
             continue;
         }
         ++modules;
@@ -685,4 +818,18 @@ void ModuleLoader::loadBootModules(const char* directory) {
     apiLog(" modules in ");
     apiLog(directory);
     apiLog(" took a device\n");
+}
+
+bool ModuleLoader::tickDue(uint64_t nowMs) {
+    return gTickHookCount != 0 && nowMs != gLastTickMs;
+}
+
+void ModuleLoader::runTicks(uint64_t nowMs) {
+    if (gTickHookCount == 0 || nowMs == gLastTickMs) {
+        return;
+    }
+    gLastTickMs = nowMs;
+    for (size_t i = 0; i < gTickHookCount; ++i) {
+        gTickHooks[i].fn(gTickHooks[i].context);
+    }
 }

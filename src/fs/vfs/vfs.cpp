@@ -592,6 +592,12 @@ FileSystem* VFS::findMount(const char* path, char* relativePath) {
 
 VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal, int symlinkDepth) {
     if (symlinkDepth == 0) setLastError(0);
+    // A symlink restarts the walk here with its target rather than recursing:
+    // each level held ~1.5 KiB of path buffers, so a loop of links overflowed
+    // the 16 KiB kernel stack (into the heap block below it) long before
+    // kMaxSymlinkDepth.
+    char walk[256];
+restart:
     if (!initialized) {
         setLastError(kErrNoEntry);
         return nullptr;
@@ -716,7 +722,13 @@ VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal,
                     return nullptr;
                 }
             }
-            return resolvePath(resolved, lastComponent, followFinal, symlinkDepth + 1);
+            if (!copyPath(walk, resolved)) {
+                setLastError(kErrNoEntry);
+                return nullptr;
+            }
+            path = walk;
+            symlinkDepth++;
+            goto restart;
         }
 
         current = child;
@@ -817,7 +829,7 @@ int VFS::close(FileDescriptor* fd) {
     return 0;
 }
 
-int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size) {
+int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size, int64_t at) {
     if (!initialized || !fd || !buffer) {
         Console::get().drawText("[VFS] read invalid args initialized=");
         Console::get().drawNumber(initialized ? 1 : 0);
@@ -851,7 +863,8 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size) {
         return -1;
     }
     
-    int64_t result = node->ops->read(node, buffer, size, fd->getOffset());
+    const uint64_t offset = at >= 0 ? static_cast<uint64_t>(at) : fd->getOffset();
+    int64_t result = node->ops->read(node, buffer, size, offset);
     // (A pipe with nothing to read right now is no failure.)
     if (result < 0 && node->getType() != FileType::Pipe) {
         Console::get().drawText("[VFS] read op failed fs=");
@@ -866,14 +879,14 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size) {
         Console::get().drawNumber(static_cast<int64_t>(size));
         Console::get().drawText("\n");
     }
-    if (result > 0) {
+    if (result > 0 && at < 0) {
         fd->setOffset(fd->getOffset() + result);
     }
     
     return result;
 }
 
-int64_t VFS::write(FileDescriptor* fd, const void* buffer, uint64_t size) {
+int64_t VFS::write(FileDescriptor* fd, const void* buffer, uint64_t size, int64_t at) {
     if (!initialized || !fd || !buffer) return -1;
 
     const int accessMode = fd->getFlags() & kOpenAccessModeMask;
@@ -888,11 +901,17 @@ int64_t VFS::write(FileDescriptor* fd, const void* buffer, uint64_t size) {
         if (!node->ops->stat || node->ops->stat(node, &stats) != 0) {
             return -1;
         }
-        fd->setOffset(stats.size);
+        // pwrite on an O_APPEND file appends too, as on Linux.
+        if (at >= 0) {
+            at = static_cast<int64_t>(stats.size);
+        } else {
+            fd->setOffset(stats.size);
+        }
     }
     
-    int64_t result = node->ops->write(node, buffer, size, fd->getOffset());
-    if (result > 0) {
+    const uint64_t offset = at >= 0 ? static_cast<uint64_t>(at) : fd->getOffset();
+    int64_t result = node->ops->write(node, buffer, size, offset);
+    if (result > 0 && at < 0) {
         fd->setOffset(fd->getOffset() + result);
     }
     

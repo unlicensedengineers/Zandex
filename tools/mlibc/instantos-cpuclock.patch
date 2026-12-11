@@ -1,0 +1,46 @@
+diff --git a/options/posix/generic/pthread.cpp b/options/posix/generic/pthread.cpp
+index 917fffc9..eac2855e 100644
+--- a/options/posix/generic/pthread.cpp
++++ b/options/posix/generic/pthread.cpp
+@@ -1379,10 +1379,14 @@ int pthread_rwlock_unlock(pthread_rwlock_t *rw) {
+ 	}
+ }
+ 
+-int pthread_getcpuclockid(pthread_t, clockid_t *) {
+-	mlibc::infoLogger() << "mlibc: pthread_getcpuclockid() always returns ENOENT"
+-			<< frg::endlog;
+-	return ENOENT;
++// The thread's CPU-time clock, encoded as Linux does (CPUCLOCK_SCHED with the
++// per-thread bit, the tid inverted): the sysdeps' clock_gettime reads it.
++int pthread_getcpuclockid(pthread_t thread, clockid_t *clockid) {
++	auto tcb = reinterpret_cast<Tcb *>(thread);
++	if (!tcb || tcb->tid <= 0)
++		return ESRCH;
++	*clockid = static_cast<clockid_t>((~static_cast<unsigned int>(tcb->tid) << 3) | 6);
++	return 0;
+ }
+ 
+ int pthread_spin_init(pthread_spinlock_t *__lock, int) {
+diff --git a/options/posix/generic/time.cpp b/options/posix/generic/time.cpp
+index 52953497..e3c1f1ce 100644
+--- a/options/posix/generic/time.cpp
++++ b/options/posix/generic/time.cpp
+@@ -511,7 +511,15 @@ size_t strftime_l(char *__restrict s, size_t maxsize, const char *__restrict for
+ 	return mlibc::strftime(s, maxsize, format, timeptr, static_cast<mlibc::localeinfo *>(l));
+ }
+ 
+-int clock_getcpuclockid(pid_t, clockid_t *) {
+-	mlibc::infoLogger() << "mlibc: clock_getcpuclockid unconditionally returns ENOSYS" << frg::endlog;
+-	return ENOSYS;
++// A process's CPU-time clock, encoded as Linux does (CPUCLOCK_SCHED, the pid
++// inverted); pid 0 is the caller's.
++int clock_getcpuclockid(pid_t pid, clockid_t *clockid) {
++	if (pid < 0)
++		return ESRCH;
++	if (pid == 0) {
++		*clockid = CLOCK_PROCESS_CPUTIME_ID;
++		return 0;
++	}
++	*clockid = static_cast<clockid_t>((~static_cast<unsigned int>(pid) << 3) | 2);
++	return 0;
+ }

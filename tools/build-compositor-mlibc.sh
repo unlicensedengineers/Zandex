@@ -33,7 +33,7 @@ OBJ="$OUT/obj"
 rm -rf "$INC" "$OBJ"
 mkdir -p "$INC/ui" "$INC/instantos" "$OBJ"
 cp "$APP/mlibc/shim/"*.hpp "$INC/"
-for header in resizer.hpp anti_aliasing.hpp service_protocol.hpp svg_renderer.hpp time.hpp \
+for header in resizer.hpp anti_aliasing.hpp service_protocol.hpp svg_renderer.hpp time.hpp timezone.hpp \
               stb_image.h stb_image_write.h stb_truetype.h; do
   cp "$ILIBCXX/include/$header" "$INC/"
 done
@@ -70,6 +70,7 @@ LDFLAGS=(--target=x86_64-unknown-elf -pie -nostdlib -fuse-ld=lld -L"$MLIBC_ROOT/
 SOURCES=("$APP"/src/*.cpp
          "$ILIBCXX/src/ui/canvas.cpp" "$ILIBCXX/src/ui/font.cpp" "$ILIBCXX/src/ui/image.cpp"
          "$ILIBCXX/src/ui/theme.cpp" "$ILIBCXX/src/ui/app.cpp" "$ILIBCXX/src/svg_renderer.cpp"
+         "$ILIBCXX/src/ui/shadow.cpp" "$ILIBCXX/src/ui/wallpaper.cpp"
          "$ILIBCXX/src/syscall.cpp")
 objects=()
 for source in "${SOURCES[@]}"; do

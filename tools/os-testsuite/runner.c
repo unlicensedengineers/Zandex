@@ -390,7 +390,7 @@ static void test_etc_seeded(void){
     i64 h=t_open("/etc/passwd",O_RDONLY,0); i64 r=(h>0)?t_read(h,b,255):-1; if(h>0)t_close(h);
     check(r>0&&contains(b,r,"root"),"/etc/passwd contains root");
     memset(b,0,sizeof b); h=t_open("/etc/hostname",O_RDONLY,0); r=(h>0)?t_read(h,b,255):-1; if(h>0)t_close(h);
-    check(r>0&&contains(b,r,"instantos"),"/etc/hostname is instantos");
+    check(r>0&&contains(b,r,"zandex"),"/etc/hostname is zandex");
     // root fs
     struct Stat st; memset(&st,0,sizeof st);
     checkv(SC2(N_STAT,"/",&st)==0&&(st.mode&S_IFMT)==S_IFDIR,"stat / is directory",0);

@@ -154,6 +154,7 @@ add_idrv_module(e1000 modules/e1000/e1000.cpp)
 add_idrv_module(rtl8169 modules/rtl8169/rtl8169.cpp)
 add_idrv_module(hda modules/hda/hda.cpp)
 add_idrv_module(idrvtest TEST modules/idrvtest/idrvtest.cpp)
+include(modules/linuxkpi/linuxkpi.cmake OPTIONAL)   # Linux drivers (plans/linux-drivers.md)
 
 set(INITRD_IMG ${CMAKE_BINARY_DIR}/initrd.img)
 

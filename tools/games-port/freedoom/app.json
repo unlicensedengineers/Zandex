@@ -1,0 +1,15 @@
+// Freedoom, /Apps/Freedoom (tools/build-sdl-games.sh): Chocolate Doom and the
+// Freedoom WADs in stuff/, freedoom.app runs stuff/bin/freedoom.
+{
+	"name": "Freedoom",
+	"description": {
+		"default": "The free first-person shooter, on Chocolate Doom",
+	},
+	"launch": "freedoom.app",
+	"icon": "freedoom.svg",
+	"keywords": ["game", "doom", "shooter", "fps", "chocolate doom"],
+	"extra": {
+		"window": "Freedoom",
+		"note": "Game",
+	},
+}

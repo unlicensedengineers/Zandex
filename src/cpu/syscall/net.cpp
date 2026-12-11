@@ -9,6 +9,7 @@
 #include <cpu/process/scheduler.hpp>
 #include <cpu/idt/interrupt.hpp>
 #include <common/krandom.hpp>
+#include <drivers/modules/module_loader.hpp>
 
 
 // Every frame out goes through here: the Task Manager's counters (cpu/stats.hpp).
@@ -55,7 +56,14 @@ struct InterfaceConfig {
     bool fromDhcp;
 };
 
-InterfaceConfig gIface {};
+// Several interfaces (Ethernet, Wi-Fi ...): each keeps its own address, DHCP
+// client, ARP cache, MTU probe and link state in a NetIface (below). The code
+// works on "the current interface", gCur, set by whoever enters the stack:
+// the receive path and the timers per interface, sends by their route.
+struct NetIface;
+NetIface* gCur = nullptr;
+InterfaceConfig& curCfg();
+#define gIface (curCfg())
 uint64_t gIfaceGeneration = 1;
 
 // Resolve the next-hop IP for a destination: the destination itself if it is on
@@ -158,6 +166,7 @@ struct ArpCacheEntry {
 // is parked here, the request goes out, and the reply releases it.
 struct ArpPendingFrame {
     bool used;
+    const void* owner;   // the interface (NetIface) it leaves by
     uint32_t nextHop;
     uint64_t queuedMs;
     uint16_t length;
@@ -178,15 +187,26 @@ constexpr size_t kArpResolutions = 8;
 constexpr uint64_t kArpRetryMs = 250;
 constexpr uint64_t kArpGiveUpMs = 3000;
 
-ArpCacheEntry gArpCache[kArpCacheSize] {};
-ArpPendingFrame* gArpPending = nullptr;  // kArpPendingFrames entries
-ArpResolution gArpResolutions[kArpResolutions] {};
-uint32_t gArpEvictNext = 0;
+ArpPendingFrame* gArpPending = nullptr;  // kArpPendingFrames entries, every interface's
+using ArpCacheTable = ArpCacheEntry[kArpCacheSize];
+using ArpResolutionTable = ArpResolution[kArpResolutions];
+ArpCacheTable& curArpCache();
+ArpResolutionTable& curArpRes();
+uint32_t& curArpEvictNext();
+#define gArpCache (curArpCache())
+#define gArpResolutions (curArpRes())
+#define gArpEvictNext (curArpEvictNext())
+struct DhcpClient;
+DhcpClient& curDhcp();
+#define gDhcp (curDhcp())
+struct MtuProbe;
+MtuProbe& curMtu();
+#define gMtuProbe (curMtu())
+bool& curLinkUp();
+#define gLinkUp (curLinkUp())
 
 constexpr uint64_t kNetTimerPeriodMs = 10;  // ARP retries and TCP timers
-NetDevice* gNetTickDevice = nullptr;
 uint64_t gNetLastTimersMs = 0;
-bool gLinkUp = false;   // as last seen by linkTick
 NetPingReply gLastPingReply {};
 bool gHasPingReply = false;
 uint16_t gIpv4Identification = 1;
@@ -332,7 +352,7 @@ void dropPendingFor(uint32_t ip) {
         return;
     }
     for (size_t i = 0; i < kArpPendingFrames; ++i) {
-        if (gArpPending[i].used && gArpPending[i].nextHop == ip) {
+        if (gArpPending[i].used && gArpPending[i].nextHop == ip && gArpPending[i].owner == gCur) {
             gArpPending[i].used = false;
         }
     }
@@ -352,7 +372,7 @@ void learnArp(NetDevice& net, uint32_t ip, const uint8_t* mac) {
         ArpPendingFrame* oldest = nullptr;
         for (size_t i = 0; i < kArpPendingFrames; ++i) {
             ArpPendingFrame& f = gArpPending[i];
-            if (f.used && f.nextHop == ip && (!oldest || f.queuedMs < oldest->queuedMs)) {
+            if (f.used && f.nextHop == ip && f.owner == gCur && (!oldest || f.queuedMs < oldest->queuedMs)) {
                 oldest = &f;
             }
         }
@@ -414,6 +434,7 @@ bool sendToNextHop(NetDevice& net, uint32_t nextHop, uint8_t* frame, size_t leng
     }
 
     slot->used = true;
+    slot->owner = gCur;
     slot->nextHop = nextHop;
     slot->queuedMs = now;
     slot->length = static_cast<uint16_t>(length);
@@ -710,13 +731,17 @@ void writeDecimal(char* out, uint64_t value) {
 
 // Every change to gIface goes through here: waiters in NetGetConfig see the
 // new generation.
+const char* ifaceNameForLog();
+
 void interfaceChanged() {
     gIfaceGeneration++;
     char a[16], b[16], c[16], d[16];
+    Cereal::get().write("[net] ");
+    Cereal::get().write(ifaceNameForLog());
     if (gIface.address == 0) {
-        Cereal::get().write("[net] interface down\n");
+        Cereal::get().write("interface down\n");
     } else {
-        Cereal::get().write(gIface.fromDhcp ? "[net] dhcp: " : "[net] static: ");
+        Cereal::get().write(gIface.fromDhcp ? "dhcp: " : "static: ");
         Cereal::get().write(formatIpv4(gIface.address, a));
         Cereal::get().write(" mask ");
         Cereal::get().write(formatIpv4(gIface.netmask, b));
@@ -798,7 +823,6 @@ struct DhcpClient {
     uint32_t t2Seconds;
 };
 
-DhcpClient gDhcp {};
 
 struct DhcpOptions {
     uint8_t messageType;
@@ -1008,7 +1032,9 @@ void dhcpBind(uint32_t address, const DhcpOptions& o, uint64_t now) {
 
     char lease[24];
     writeDecimal(lease, gDhcp.leaseSeconds);
-    Cereal::get().write("[net] dhcp: lease ");
+    Cereal::get().write("[net] ");
+    Cereal::get().write(ifaceNameForLog());
+    Cereal::get().write("dhcp: lease ");
     Cereal::get().write(lease);
     Cereal::get().write(" s\n");
 }
@@ -1052,7 +1078,9 @@ void handleDhcp(NetDevice& net, uint32_t srcIp, const uint8_t* data, size_t leng
         return;
     }
     if (o.messageType == kDhcpNak) {
-        Cereal::get().write("[net] dhcp: NAK, starting over\n");
+        Cereal::get().write("[net] ");
+        Cereal::get().write(ifaceNameForLog());
+        Cereal::get().write("dhcp: NAK, starting over\n");
         if (gDhcp.state != DhcpState::Requesting) {
             clearInterface();
         }
@@ -1101,7 +1129,9 @@ void dhcpTick(NetDevice& net, uint64_t now) {
     case DhcpState::Renewing:
     case DhcpState::Rebinding: {
         if (!infinite && elapsedMs >= leaseMs) {
-            Cereal::get().write("[net] dhcp: lease expired\n");
+            Cereal::get().write("[net] ");
+            Cereal::get().write(ifaceNameForLog());
+            Cereal::get().write("dhcp: lease expired\n");
             clearInterface();
             dhcpStartSelecting(now);
             return;
@@ -1208,7 +1238,155 @@ struct MtuProbe {
     uint8_t triesLeft = 0;
     uint64_t nextMs = 0;
 };
-MtuProbe gMtuProbe;
+// ---- the interfaces ------------------------------------------------------------
+struct NetIface {
+    bool used;
+    NetDevice* dev;
+    char name[16];
+    int ifindex;
+    InterfaceConfig cfg;
+    DhcpClient dhcp;
+    ArpCacheTable arp;
+    ArpResolutionTable arpRes;
+    uint32_t arpEvictNext;
+    MtuProbe mtu;
+    bool linkUp;   // as last seen by linkTick
+};
+constexpr int kMaxIfaces = 8;
+// Slot 0 is the primary interface (the NIC NetDeviceRegistry::active() picks):
+// NetGetConfig/NetSetConfig, resolv.conf and the default route are its.
+NetIface gIfaces[kMaxIfaces] {};
+
+NetIface& cur() { return gCur ? *gCur : gIfaces[0]; }
+InterfaceConfig& curCfg() { return cur().cfg; }
+ArpCacheTable& curArpCache() { return cur().arp; }
+ArpResolutionTable& curArpRes() { return cur().arpRes; }
+uint32_t& curArpEvictNext() { return cur().arpEvictNext; }
+DhcpClient& curDhcp() { return cur().dhcp; }
+MtuProbe& curMtu() { return cur().mtu; }
+bool& curLinkUp() { return cur().linkUp; }
+NetIface* primaryIface() { return gIfaces[0].used ? &gIfaces[0] : nullptr; }
+
+const char* ifaceNameForLog() {
+    // "wlan1: ", so lines read "[net] wlan1: dhcp: ...", for every interface
+    // but the primary one (whose lines stay as they always were).
+    static char text[24];
+    if (!gCur || gCur == &gIfaces[0]) return "";
+    text[0] = 0;
+    strncpy(text, gCur->name, 15);
+    text[15] = 0;
+    const size_t n = strlen(text);
+    text[n] = ':';
+    text[n + 1] = ' ';
+    text[n + 2] = 0;
+    return text;
+}
+
+
+NetIface* ifaceOf(const NetDevice* dev) {
+    for (auto& i : gIfaces) {
+        if (i.used && i.dev == dev) return &i;
+    }
+    return nullptr;
+}
+
+NetIface* ifaceNamed(const char* name) {
+    for (auto& i : gIfaces) {
+        if (i.used && strncmp(i.name, name, sizeof(i.name)) == 0) return &i;
+    }
+    return nullptr;
+}
+
+NetIface* ifaceIndexed(int ifindex) {
+    for (auto& i : gIfaces) {
+        if (i.used && i.ifindex == ifindex) return &i;
+    }
+    return nullptr;
+}
+
+void dhcpStartSelecting(uint64_t now);
+
+// Takes a device as an interface: its own name (a Linux net_device's) or ethN.
+NetIface* addIface(NetDevice* dev, int slot) {
+    NetIface& i = gIfaces[slot];
+    i = NetIface {};
+    i.used = true;
+    i.dev = dev;
+    i.ifindex = 2 + slot;   // 1 is the loopback's
+    if (const char* n = dev->ifName()) {
+        strncpy(i.name, n, sizeof(i.name) - 1);
+    } else {
+        int eth = 0;
+        for (auto& o : gIfaces) {
+            if (&o != &i && o.used && strncmp(o.name, "eth", 3) == 0) eth++;
+        }
+        strncpy(i.name, "eth0", sizeof(i.name) - 1);
+        i.name[3] = static_cast<char>('0' + eth);
+    }
+    if (slot != 0) {
+        Cereal::get().write("[net] interface ");
+        Cereal::get().write(i.name);
+        Cereal::get().write(" (");
+        Cereal::get().write(dev->name());
+        Cereal::get().write(") added\n");
+    }
+    // It comes up by DHCP, as the first one does; an address set by hand
+    // (SIOCSIFADDR, NetSetConfig) stops that.
+    NetIface* saved = gCur;
+    gCur = &i;
+    dhcpStartSelecting(time_get_uptime_ms());
+    gCur = saved;
+    return &i;
+}
+
+// Every other initialized NIC (a module's that registered later: wlan0 ...)
+// becomes an interface beside the primary one.
+void syncInterfaces() {
+    if (!gIfaces[0].used) return;
+    const size_t n = NetDeviceRegistry::count();
+    for (size_t d = 0; d < n; ++d) {
+        NetDevice* dev = NetDeviceRegistry::deviceAt(d);
+        if (!dev || !dev->isInitialized() || ifaceOf(dev)) continue;
+        for (int slot = 1; slot < kMaxIfaces; ++slot) {
+            if (!gIfaces[slot].used) {
+                addIface(dev, slot);
+                break;
+            }
+        }
+    }
+}
+
+// The interface a datagram to dstIp leaves by (host order): the one whose
+// address is srcIp when the sender is bound to one; else one with dstIp on its
+// link (not one whose own address dstIp is: with both ends on this machine,
+// say two radios, the frame still crosses the link); else the primary one.
+NetIface* routeFor(uint32_t dstIp, uint32_t srcIp) {
+    if (srcIp != 0) {
+        for (auto& i : gIfaces) {
+            if (i.used && i.cfg.address == srcIp) return &i;
+        }
+    }
+    if (dstIp != kBroadcastIpv4) {
+        for (auto& i : gIfaces) {
+            if (i.used && i.cfg.address != 0 && i.cfg.address != dstIp &&
+                (dstIp & i.cfg.netmask) == (i.cfg.address & i.cfg.netmask)) {
+                return &i;
+            }
+        }
+    }
+    if (gIfaces[0].used && gIfaces[0].cfg.address != 0) return &gIfaces[0];
+    for (auto& i : gIfaces) {
+        if (i.used && i.cfg.address != 0 && i.cfg.gateway != 0) return &i;
+    }
+    return primaryIface();
+}
+
+// Enters the stack for one interface (and back when the scope ends).
+struct OnIface {
+    NetIface* saved;
+    explicit OnIface(NetIface* i) : saved(gCur) { gCur = i; }
+    ~OnIface() { gCur = saved; }
+};
 
 void mtuProbeTick(NetDevice& net, uint64_t now) {
     if (gIface.address == 0 || gIface.gateway == 0) {
@@ -1679,7 +1857,8 @@ uint64_t pumpPackets(NetDevice& net) {
 
 }
 
-uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint64_t buffer, uint64_t length) {
+uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint64_t buffer, uint64_t length,
+                            uint32_t srcIpNetworkOrder) {
     if (!dstAddress || dstAddressLength < 8) {
         return syscall_error(SysErrInvalid);
     }
@@ -1701,14 +1880,15 @@ uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_
         return syscall_error(SysErrInvalid);
     }
 
-    NetDevice* netDev = NetDeviceRegistry::active();
-    if (!netDev) {
+    NetIface* route = routeFor(dstIp, fromNetwork32(srcIpNetworkOrder));
+    if (!route || !route->dev) {
         return syscall_error(SysErrNoEntry);
     }
+    OnIface on(route);
     if (gIface.address == 0) {
         return syscall_error(SysErrNetUnreachable);
     }
-    NetDevice& net = *netDev;
+    NetDevice& net = *route->dev;
 
     return sendUdpFrame(net, gIface.address, dstIp, srcPort, dstPort, payload, static_cast<size_t>(length))
         ? length
@@ -1717,8 +1897,10 @@ uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_
 
 // An ICMP message from a ping socket (checksum already filled in).
 bool netSendIcmpMessage(uint32_t dstIpNetworkOrder, const uint8_t* message, uint64_t length) {
-    NetDevice* netDev = NetDeviceRegistry::active();
     const uint32_t dstIp = fromNetwork32(dstIpNetworkOrder);
+    NetIface* route = routeFor(dstIp, 0);
+    NetDevice* netDev = route ? route->dev : nullptr;
+    OnIface on(route);
     if (!netDev || gIface.address == 0 || dstIp == 0 || length > kMaxUdpPayload + sizeof(UdpHeader)) {
         return false;
     }
@@ -1751,7 +1933,9 @@ bool netTransmitTcpSegment(
         return false;
     }
 
-    NetDevice* netDev = NetDeviceRegistry::active();
+    NetIface* route = routeFor(dstIp, 0);
+    NetDevice* netDev = route ? route->dev : nullptr;
+    OnIface on(route);
     if (!netDev || gIface.address == 0) {
         return false;
     }
@@ -1762,6 +1946,7 @@ bool netTransmitTcpSegment(
 }
 
 uint64_t Syscall::sys_net_get_mac(uint64_t macPtr) {
+    OnIface on(nullptr);
     uint8_t mac[6] {};
     NetDevice* netDev = NetDeviceRegistry::active();
     if (!netDev) {
@@ -1828,10 +2013,12 @@ uint64_t Syscall::sys_net_ping(uint64_t destIp, uint64_t id, uint64_t seq) {
         return syscall_error(SysErrInvalid);
     }
 
-    NetDevice* netDev = NetDeviceRegistry::active();
+    NetIface* route = routeFor(fromNetwork32(targetIp), 0);
+    NetDevice* netDev = route ? route->dev : nullptr;
     if (!netDev) {
         return syscall_error(SysErrNoEntry);
     }
+    OnIface on(route);
     if (gIface.address == 0) {
         return syscall_error(SysErrNetUnreachable);
     }
@@ -1853,7 +2040,9 @@ void linkTick(NetDevice& net, uint64_t now) {
         return;
     }
     gLinkUp = up;
-    Cereal::get().write(up ? "[net] link up\n" : "[net] link down\n");
+    Cereal::get().write("[net] ");
+    Cereal::get().write(ifaceNameForLog());
+    Cereal::get().write(up ? "link up\n" : "link down\n");
     if (up) {
         switch (gDhcp.state) {
         case DhcpState::Selecting:
@@ -1878,15 +2067,20 @@ void linkTick(NetDevice& net, uint64_t now) {
 }
 
 uint64_t netPumpOnce() {
-    NetDevice* netDev = NetDeviceRegistry::active();
-    if (!netDev) {
+    if (!primaryIface()) {
         return 0;
     }
-    const uint64_t processed = pumpPackets(*netDev);
+    syncInterfaces();
+    uint64_t processed = 0;
     const uint64_t now = time_get_uptime_ms();
-    linkTick(*netDev, now);
-    arpTick(*netDev, now);
-    dhcpTick(*netDev, now);
+    for (auto& i : gIfaces) {
+        if (!i.used) continue;
+        OnIface on(&i);
+        processed += pumpPackets(*i.dev);
+        linkTick(*i.dev, now);
+        arpTick(*i.dev, now);
+        dhcpTick(*i.dev, now);
+    }
     socketTcpTick();
     return processed;
 }
@@ -1901,41 +2095,60 @@ uint64_t Syscall::sys_net_process_packets() {
 }
 
 bool netTimerTickDue() {
-    NetDevice* netDev = gNetTickDevice;
-    if (!netDev) return false;
-    return !netDev->interruptDriven() || time_get_uptime_ms() - gNetLastTimersMs >= kNetTimerPeriodMs;
+    // Driver modules' timers and work (the Linux layer) run with the tick too.
+    if (ModuleLoader::tickDue(time_get_uptime_ms())) return true;
+    if (!primaryIface()) return false;
+    for (auto& i : gIfaces) {
+        if (i.used && !i.dev->interruptDriven()) return true;
+    }
+    return time_get_uptime_ms() - gNetLastTimersMs >= kNetTimerPeriodMs;
 }
 
 void netTimerTick() {
+    ModuleLoader::runTicks(time_get_uptime_ms());
     // Set by netEnableTimerPump once a NIC is up: probing for one from the
     // tick would stall it.
-    NetDevice* netDev = gNetTickDevice;
-    if (!netDev) {
+    if (!primaryIface()) {
         return;
     }
     // A NIC with a receive interrupt is still drained with the timers, in
     // case an interrupt went missing.
     const uint64_t now = time_get_uptime_ms();
     const bool timersDue = now - gNetLastTimersMs >= kNetTimerPeriodMs;
-    if (!netDev->interruptDriven() || timersDue) {
-        pumpPackets(*netDev);
+    if (timersDue) {
+        syncInterfaces();
+    }
+    for (auto& i : gIfaces) {
+        if (!i.used) continue;
+        OnIface on(&i);
+        if (!i.dev->interruptDriven() || timersDue) {
+            pumpPackets(*i.dev);
+        }
+        if (timersDue) {
+            linkTick(*i.dev, now);
+            arpTick(*i.dev, now);
+            dhcpTick(*i.dev, now);
+            mtuProbeTick(*i.dev, now);
+        }
     }
     if (timersDue) {
         gNetLastTimersMs = now;
-        linkTick(*netDev, now);
-        arpTick(*netDev, now);
-        dhcpTick(*netDev, now);
-        mtuProbeTick(*netDev, now);
         socketTcpTick();
     }
 }
 
 void netDeviceInterrupt(InterruptFrame* frame, bool mayReschedule) {
-    NetDevice* netDev = gNetTickDevice;
-    if (!netDev) {
+    if (!primaryIface()) {
         return;   // before netEnableTimerPump: the first tick drains the ring
     }
-    if (pumpPackets(*netDev) == 0 || !mayReschedule || !frame) {
+    // The handler does not say which NIC it is: drain every interface's.
+    uint64_t processed = 0;
+    for (auto& i : gIfaces) {
+        if (!i.used || !i.dev->interruptDriven()) continue;
+        OnIface on(&i);
+        processed += pumpPackets(*i.dev);
+    }
+    if (processed == 0 || !mayReschedule || !frame) {
         return;
     }
     // Interrupts only arrive in user mode or idle (kernel code runs with them
@@ -1949,24 +2162,29 @@ void netDeviceInterrupt(InterruptFrame* frame, bool mayReschedule) {
 }
 
 void netEnableTimerPump() {
-    gNetTickDevice = NetDeviceRegistry::active();
     // The interface comes up by DHCP; the first DISCOVER leaves on the next
     // network tick.
-    if (gNetTickDevice) {
-        dhcpStartSelecting(time_get_uptime_ms());
+    if (NetDevice* dev = NetDeviceRegistry::active()) {
+        addIface(dev, 0);
+        gCur = nullptr;   // the primary one
     }
 }
 
 uint32_t netLinkMtu(uint32_t ipNetworkOrder) {
     const uint32_t ip = fromNetwork32(ipNetworkOrder);
+    OnIface on(routeFor(ip, 0));
     return gIface.gateway != 0 && nextHopIp(ip) == gIface.gateway ? gMtuProbe.mtu : kEthernetMtu;
 }
 
+// The address of the interface the default route leaves by: the primary
+// one's while it has one, else another's (wlan0 with the cable out).
 uint32_t netLocalAddressNetworkOrder() {
-    return toNetwork32(gIface.address);
+    NetIface* via = routeFor(0x08080808U, 0);
+    return via ? toNetwork32(via->cfg.address) : 0;
 }
 
 uint64_t Syscall::sys_net_get_config(uint64_t configPtr, uint64_t knownGeneration, uint64_t timeoutMs) {
+    OnIface on(nullptr);   // the primary interface
     // With a timeout, wait for the configuration to move past the generation
     // the caller already has (UINT64_MAX waits forever).
     if (timeoutMs != 0 && knownGeneration == gIfaceGeneration) {
@@ -2015,15 +2233,31 @@ uint64_t Syscall::sys_net_get_config(uint64_t configPtr, uint64_t knownGeneratio
             }
         }
     }
+    // Without name servers of its own (no lease: the cable is out), the
+    // interface the default route leaves by (wlan0 ...) gives them, so
+    // resolv.conf follows it. Servers set by hand (/network.cfg) still win:
+    // network-manager prefers them.
+    if (config.dnsCount == 0) {
+        NetIface* via = routeFor(0x08080808U, 0);
+        if (via && via != &gIfaces[0] && via->cfg.address != 0) {
+            config.dnsCount = via->cfg.dnsCount;
+            for (uint32_t i = 0; i < via->cfg.dnsCount; ++i) {
+                config.dns[i] = toNetwork32(via->cfg.dns[i]);
+            }
+            if (config.ntpServer == 0) config.ntpServer = toNetwork32(via->cfg.ntp);
+            if (config.domain[0] == 0) memcpy(config.domain, via->cfg.domain, sizeof(config.domain));
+        }
+    }
     config.generation = gIfaceGeneration;
     config.linkUp = gLinkUp ? 1 : 0;
-    if (gNetTickDevice) {
-        strncpy(config.device, gNetTickDevice->name(), sizeof(config.device) - 1);
+    if (gIfaces[0].used) {
+        strncpy(config.device, gIfaces[0].dev->name(), sizeof(config.device) - 1);
     }
     return copyToUser(configPtr, &config, sizeof(config)) ? 0 : syscall_error(SysErrInvalid);
 }
 
 uint64_t Syscall::sys_net_set_config(uint64_t configPtr, uint64_t mode) {
+    OnIface on(nullptr);   // the primary interface
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current || !current->isPrivileged()) {
         return syscall_error(SysErrAccess);
@@ -2128,4 +2362,151 @@ void netLoadHostName() {
     Cereal::get().write("[net] host name: ");
     Cereal::get().write(gHostName);
     Cereal::get().write("\n");
+}
+
+// ---- SIOC* on the stack's interfaces ------------------------------------------
+// Addresses (SIOCGIFADDR/SIOCSIFADDR, the netmask, the broadcast address) of
+// any interface, and the link requests of the ones no module answers for
+// (eth0 ...). ifr is the caller's 40-byte struct ifreq, in and out.
+int netInterfaceAddresses(char (*names)[16], uint32_t* addresses, int max) {
+    int n = 0;
+    if (n < max) {
+        memset(names[n], 0, 16);
+        strcpy(names[n], "lo");
+        addresses[n++] = 0x7F000001U;
+    }
+    for (auto& i : gIfaces) {
+        if (n >= max) break;
+        if (!i.used || i.cfg.address == 0) continue;
+        memset(names[n], 0, 16);
+        strncpy(names[n], i.name, 15);
+        addresses[n++] = i.cfg.address;
+    }
+    return n;
+}
+
+// The loopback, "lo" (index 1): 127.0.0.1/8, up, no hardware address. The
+// stack loops 127/8 back itself; this is what programs listing interfaces see.
+static int64_t loopbackIoctl(uint64_t request, uint8_t* ifr) {
+    auto putAddr = [&](uint32_t hostOrder) {
+        memset(ifr + 16, 0, 16);
+        ifr[16] = 2;   // AF_INET
+        const uint32_t n = toNetwork32(hostOrder);
+        memcpy(ifr + 20, &n, 4);
+    };
+    switch (request) {
+    case 0x8915: putAddr(0x7F000001U); return 0;   // SIOCGIFADDR
+    case 0x891b: putAddr(0xFF000000U); return 0;   // SIOCGIFNETMASK
+    case 0x8919: return -99;                       // SIOCGIFBRDADDR: none
+    case 0x8933: {                                 // SIOCGIFINDEX
+        const int32_t index = 1;
+        memcpy(ifr + 16, &index, 4);
+        return 0;
+    }
+    case 0x8913: {   // SIOCGIFFLAGS: up, loopback, running
+        const uint16_t flags = 0x1 | 0x8 | 0x40;
+        memcpy(ifr + 16, &flags, 2);
+        return 0;
+    }
+    case 0x8927:   // SIOCGIFHWADDR: ARPHRD_LOOPBACK, all zero
+        memset(ifr + 16, 0, 16);
+        ifr[16] = 0x04;
+        ifr[17] = 0x03;   // 772
+        return 0;
+    case 0x8921: {   // SIOCGIFMTU
+        const int32_t mtu = 65536;
+        memcpy(ifr + 16, &mtu, 4);
+        return 0;
+    }
+    default:
+        return -95;
+    }
+}
+
+int64_t netInterfaceIoctl(uint64_t request, uint8_t* ifr, bool privileged) {
+    constexpr int64_t kNoDevice = -19, kNotSupported = -95;
+    NetIface* i = nullptr;
+    if (request == 0x8910) {   // SIOCGIFNAME
+        int32_t index = 0;
+        memcpy(&index, ifr + 16, 4);
+        if (index == 1) {
+            memset(ifr, 0, 16);
+            strcpy(reinterpret_cast<char*>(ifr), "lo");
+            return 0;
+        }
+        i = ifaceIndexed(index);
+        if (!i) return kNoDevice;
+        memset(ifr, 0, 16);
+        strncpy(reinterpret_cast<char*>(ifr), i->name, 15);
+        return 0;
+    }
+    char name[16] {};
+    memcpy(name, ifr, 15);
+    if (strcmp(name, "lo") == 0) return loopbackIoctl(request, ifr);
+    i = ifaceNamed(name);
+    if (!i) return kNoDevice;
+    OnIface on(i);
+    auto putAddr = [&](uint32_t hostOrder) {
+        memset(ifr + 16, 0, 16);
+        ifr[16] = 2;   // AF_INET
+        const uint32_t n = toNetwork32(hostOrder);
+        memcpy(ifr + 20, &n, 4);
+    };
+    auto getAddr = [&]() {
+        uint32_t n = 0;
+        memcpy(&n, ifr + 20, 4);
+        return fromNetwork32(n);
+    };
+    switch (request) {
+    case 0x8915:   // SIOCGIFADDR
+        if (gIface.address == 0) return -99;   // EADDRNOTAVAIL
+        putAddr(gIface.address);
+        return 0;
+    case 0x891b:   // SIOCGIFNETMASK
+        if (gIface.address == 0) return -99;
+        putAddr(gIface.netmask);
+        return 0;
+    case 0x8919:   // SIOCGIFBRDADDR
+        if (gIface.address == 0) return -99;
+        putAddr(gIface.address | ~gIface.netmask);
+        return 0;
+    case 0x8916: {   // SIOCSIFADDR: an address by hand, DHCP off
+        if (!privileged) return -1;   // EPERM
+        const uint32_t a = getAddr();
+        gDhcp.state = DhcpState::Off;
+        const uint32_t mask = gIface.netmask ? gIface.netmask : 0xFFFFFF00U;
+        memset(&gIface, 0, sizeof(gIface));
+        gIface.address = a;
+        gIface.netmask = mask;
+        interfaceChanged();
+        return 0;
+    }
+    case 0x891c:   // SIOCSIFNETMASK
+        if (!privileged) return -1;
+        gIface.netmask = getAddr();
+        interfaceChanged();
+        return 0;
+    case 0x8933: {   // SIOCGIFINDEX
+        const int32_t index = i->ifindex;
+        memcpy(ifr + 16, &index, 4);
+        return 0;
+    }
+    case 0x8913: {   // SIOCGIFFLAGS: up, broadcast, multicast; running with a link
+        const uint16_t flags = 0x1 | 0x2 | 0x1000 | (i->dev->isLinkUp() ? 0x40 : 0);
+        memcpy(ifr + 16, &flags, 2);
+        return 0;
+    }
+    case 0x8927:   // SIOCGIFHWADDR
+        memset(ifr + 16, 0, 16);
+        ifr[16] = 1;   // ARPHRD_ETHER
+        i->dev->getMacAddress(ifr + 18);
+        return 0;
+    case 0x8921: {   // SIOCGIFMTU
+        const int32_t mtu = static_cast<int32_t>(kEthernetMtu);
+        memcpy(ifr + 16, &mtu, 4);
+        return 0;
+    }
+    default:
+        return kNotSupported;
+    }
 }

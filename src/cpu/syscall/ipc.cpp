@@ -648,7 +648,10 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
                              action == static_cast<uint64_t>(WindowControlAction::PopupPlace) ||
                              action == static_cast<uint64_t>(WindowControlAction::PopupShow) ||
                              action == static_cast<uint64_t>(WindowControlAction::PopupHide) ||
-                             action == static_cast<uint64_t>(WindowControlAction::RequestMinimize);
+                             action == static_cast<uint64_t>(WindowControlAction::RequestMinimize) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestPointerLock) ||
+                             action == static_cast<uint64_t>(WindowControlAction::ReleasePointerLock) ||
+                             action == static_cast<uint64_t>(WindowControlAction::WarpPointer);
     if (current && ownerAction) {
         // A program asks for (or leaves) fullscreen on a window of its own; the
         // compositor sees the request in the window's state and carries it out.
@@ -674,6 +677,21 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
         }
         const int32_t px = static_cast<int32_t>(static_cast<uint32_t>(maxXY));
         const int32_t py = static_cast<int32_t>(static_cast<uint32_t>(maxXY >> 32));
+        if (what == WindowControlAction::WarpPointer) {
+            // The compositor names a point of the screen (putting the pointer
+            // back where a lock took it); a program only a point of its focused
+            // window's content.
+            if (isCompositorProcess(current)) {
+                Keyboard::get().warpPointer(px, py);
+                return 0;
+            }
+            if ((window->getState() & WindowStateFocused) == 0 || px < 0 || py < 0 ||
+                px >= window->getWidth() || py >= window->getHeight()) {
+                return static_cast<uint64_t>(-1);
+            }
+            Keyboard::get().warpPointer(window->getX() + 1 + px, window->getY() + 40 + py);
+            return 0;
+        }
         return IPCManager::get().controlWindow(window->getID(), what, px, py, static_cast<int32_t>(maxWidth),
                                                static_cast<int32_t>(maxHeight))
             ? 0 : static_cast<uint64_t>(-1);

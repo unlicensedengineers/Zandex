@@ -14,6 +14,11 @@
  * compositor flips once a frame, so this paces the program to the display.
  * Pbuffers are as on the surfaceless platform.
  *
+ * Without a GPU (no render node a driver takes, or LIBGL_ALWAYS_SOFTWARE)
+ * the driver is swrast (softpipe): it hands each frame to the swrast loader
+ * below, which copies it into a shared-memory surface of the window's size
+ * and commits it, as a program drawing its own pixels does.
+ *
  * Based on platform_surfaceless.c (MIT, see its notice), for InstantOS.
  */
 
@@ -30,6 +35,7 @@
 #include <instantos/window.h>
 
 #include "util/format/u_formats.h"
+#include "util/format/u_format.h"
 #include "main/glconfig.h"
 #include "egl_dri2.h"
 #include "eglglobals.h"
@@ -60,9 +66,174 @@ instantos_free_buffer(struct dri2_egl_surface *dri2_surf, int i)
    dri2_surf->instantos_buffers[i].fd = -1;
 }
 
+/* ---- Software rendering: a shared-memory surface per window ---- */
+
+enum {
+   INSTANTOS_SYS_SHARED_MAP = 45,
+   INSTANTOS_SYS_SHARED_FREE = 46,
+   INSTANTOS_SYS_SURFACE_CREATE = 47,
+   INSTANTOS_FORMAT_BGRA8 = 1,
+};
+
+static void
+instantos_shm_release(long *surface)
+{
+   if (*surface > 0)
+      instantos_syscall(INSTANTOS_SYS_SHARED_FREE, *surface, 0, 0, 0, 0);
+   *surface = 0;
+}
+
+static void
+instantos_shm_free(struct dri2_egl_surface *dri2_surf)
+{
+   instantos_shm_release(&dri2_surf->instantos_shm_old);
+   instantos_shm_release(&dri2_surf->instantos_shm);
+   dri2_surf->instantos_shm_pixels = NULL;
+   dri2_surf->instantos_shm_width = dri2_surf->instantos_shm_height = 0;
+   dri2_surf->instantos_shm_shown = false;
+}
+
+static void instantos_update_size(struct dri2_egl_surface *dri2_surf);
+
+/* The surface at the window's current size; a new one is made when the size
+ * changed, and the old one stays on screen until the new one is shown. */
+static bool
+instantos_shm_ensure(struct dri2_egl_surface *dri2_surf)
+{
+   instantos_update_size(dri2_surf);
+   const int w = dri2_surf->base.Width, h = dri2_surf->base.Height;
+   if (dri2_surf->instantos_shm_pixels && dri2_surf->instantos_shm_width == w &&
+       dri2_surf->instantos_shm_height == h)
+      return true;
+   if (w <= 0 || h <= 0)
+      return false;
+   long surface = instantos_syscall(INSTANTOS_SYS_SURFACE_CREATE, w, h, INSTANTOS_FORMAT_BGRA8, 0, 0);
+   if (instantos_failed(surface)) {
+      _eglLog(_EGL_WARNING, "instantos: surface_create %dx%d failed (%ld)", w, h, surface);
+      return false;
+   }
+   long mapped = instantos_syscall(INSTANTOS_SYS_SHARED_MAP, surface, 0, 0, 0, 0);
+   if (instantos_failed(mapped) || mapped == 0) {
+      _eglLog(_EGL_WARNING, "instantos: shared_map failed (%ld)", mapped);
+      instantos_shm_release(&surface);
+      return false;
+   }
+   if (dri2_surf->instantos_shm_shown) {
+      instantos_shm_release(&dri2_surf->instantos_shm_old);
+      dri2_surf->instantos_shm_old = dri2_surf->instantos_shm;
+   } else {
+      instantos_shm_release(&dri2_surf->instantos_shm);
+   }
+   dri2_surf->instantos_shm = surface;
+   dri2_surf->instantos_shm_pixels = (uint32_t *)mapped;
+   dri2_surf->instantos_shm_width = w;
+   dri2_surf->instantos_shm_height = h;
+   dri2_surf->instantos_shm_shown = false;
+   return true;
+}
+
+static void
+instantos_swrast_get_drawable_info(struct dri_drawable *draw, int *x, int *y, int *w, int *h,
+                                   void *loaderPrivate)
+{
+   struct dri2_egl_surface *dri2_surf = loaderPrivate;
+
+   if (dri2_surf->base.Type != EGL_WINDOW_BIT) {
+      swrast_pbuffer_loader_extension.getDrawableInfo(draw, x, y, w, h, loaderPrivate);
+      return;
+   }
+   instantos_update_size(dri2_surf);
+   *x = 0;
+   *y = 0;
+   *w = dri2_surf->base.Width;
+   *h = dri2_surf->base.Height;
+}
+
+/* Rows top first, `stride` bytes apart, 4 bytes a pixel (BGRA in memory). */
+static void
+instantos_swrast_put_image2(struct dri_drawable *draw, int op, int x, int y, int w, int h, int stride,
+                            char *data, void *loaderPrivate)
+{
+   struct dri2_egl_surface *dri2_surf = loaderPrivate;
+
+   if (dri2_surf->base.Type != EGL_WINDOW_BIT) {
+      for (int row = 0; row < h; row++)
+         swrast_pbuffer_loader_extension.putImage(draw, op, x, y + row, w, 1, data + (size_t)row * stride,
+                                                  loaderPrivate);
+      return;
+   }
+   if (!instantos_shm_ensure(dri2_surf))
+      return;
+   const int sw = dri2_surf->instantos_shm_width, sh = dri2_surf->instantos_shm_height;
+   int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+   int x1 = x + w > sw ? sw : x + w, y1 = y + h > sh ? sh : y + h;
+   if (x1 <= x0 || y1 <= y0)
+      return;
+   for (int row = y0; row < y1; row++) {
+      const uint32_t *src = (const uint32_t *)(data + (size_t)(row - y) * stride) + (x0 - x);
+      uint32_t *dst = dri2_surf->instantos_shm_pixels + (size_t)row * sw + x0;
+      /* The window shows alpha; a frame is opaque. */
+      for (int i = 0; i < x1 - x0; i++)
+         dst[i] = src[i] | 0xFF000000u;
+   }
+   instantos_syscall(INSTANTOS_WSYS_SURFACE_COMMIT, dri2_surf->instantos_shm, x0, y0,
+                     ((long)(x1 - x0) << 32) | (long)(y1 - y0), 0);
+}
+
+static void
+instantos_swrast_put_image(struct dri_drawable *draw, int op, int x, int y, int w, int h, char *data,
+                           void *loaderPrivate)
+{
+   instantos_swrast_put_image2(draw, op, x, y, w, h, w * 4, data, loaderPrivate);
+}
+
+static void
+instantos_swrast_get_image2(struct dri_drawable *read, int x, int y, int w, int h, int stride, char *data,
+                            void *loaderPrivate)
+{
+   struct dri2_egl_surface *dri2_surf = loaderPrivate;
+
+   if (dri2_surf->base.Type != EGL_WINDOW_BIT) {
+      for (int row = 0; row < h; row++)
+         swrast_pbuffer_loader_extension.getImage(read, x, y + row, w, 1, data + (size_t)row * stride,
+                                                  loaderPrivate);
+      return;
+   }
+   const int sw = dri2_surf->instantos_shm_width, sh = dri2_surf->instantos_shm_height;
+   for (int row = 0; row < h; row++) {
+      char *dst = data + (size_t)row * stride;
+      memset(dst, 0, (size_t)w * 4);
+      const int sy = y + row;
+      if (!dri2_surf->instantos_shm_pixels || sy < 0 || sy >= sh)
+         continue;
+      for (int i = 0; i < w; i++) {
+         const int sx = x + i;
+         if (sx >= 0 && sx < sw)
+            ((uint32_t *)dst)[i] = dri2_surf->instantos_shm_pixels[(size_t)sy * sw + sx];
+      }
+   }
+}
+
+static void
+instantos_swrast_get_image(struct dri_drawable *read, int x, int y, int w, int h, char *data,
+                           void *loaderPrivate)
+{
+   instantos_swrast_get_image2(read, x, y, w, h, w * 4, data, loaderPrivate);
+}
+
+static const __DRIswrastLoaderExtension instantos_swrast_loader_extension = {
+   .base = {__DRI_SWRAST_LOADER, 3},
+   .getDrawableInfo = instantos_swrast_get_drawable_info,
+   .putImage = instantos_swrast_put_image,
+   .getImage = instantos_swrast_get_image,
+   .putImage2 = instantos_swrast_put_image2,
+   .getImage2 = instantos_swrast_get_image2,
+};
+
 static void
 instantos_free_images(struct dri2_egl_surface *dri2_surf)
 {
+   instantos_shm_free(dri2_surf);
    if (dri2_surf->front) {
       dri2_destroy_image(dri2_surf->front);
       dri2_surf->front = NULL;
@@ -286,6 +457,21 @@ dri2_instantos_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
    if (!dri2_surf->instantos_win)
       return _eglError(EGL_BAD_NATIVE_WINDOW, "eglSwapBuffers");
 
+   if (dri2_dpy->swrast) {
+      /* The driver puts the back buffer through put_image2 into the shared
+       * surface, which is then shown (a new one only once it has a frame). */
+      if (!instantos_shm_ensure(dri2_surf))
+         return _eglError(EGL_BAD_ALLOC, "eglSwapBuffers");
+      driSwapBuffers(dri2_surf->dri_drawable);
+      if (!dri2_surf->instantos_shm_shown) {
+         instantos_syscall(INSTANTOS_WSYS_WINDOW_ATTACH_SURFACE, (long)dri2_surf->instantos_win->window,
+                           dri2_surf->instantos_shm, 0, 0, 0);
+         dri2_surf->instantos_shm_shown = true;
+         instantos_shm_release(&dri2_surf->instantos_shm_old);
+      }
+      return EGL_TRUE;
+   }
+
    dri2_flush_drawable_for_swapbuffers(disp, draw);
    dri_invalidate_drawable(dri2_surf->dri_drawable);
 
@@ -311,6 +497,8 @@ dri2_instantos_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surface)
    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surface);
 
+   if (dri2_dpy->swrast)
+      return 0; /* nothing kept from earlier frames */
    if (!instantos_get_back(dri2_dpy, dri2_surf))
       return -1;
    return dri2_surf->instantos_back->age;
@@ -360,6 +548,33 @@ static const __DRIextension *image_loader_extensions[] = {
    &image_loader_extension.base, &image_lookup_extension.base,  &use_invalidate.base,
    &background_callable_extension.base, &kopper_loader_extension.base, NULL,
 };
+
+static const __DRIextension *swrast_loader_extensions[] = {
+   &instantos_swrast_loader_extension.base, &image_loader_extension.base, &image_lookup_extension.base,
+   &use_invalidate.base, &kopper_loader_extension.base, NULL,
+};
+
+/* softpipe, as the surfaceless platform's software fallback. */
+static bool
+instantos_probe_device_sw(_EGLDisplay *disp)
+{
+   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+
+   dri2_dpy->fd_render_gpu = -1;
+   disp->Device = _eglFindDevice(-1, true);
+   if (!disp->Device)
+      return false;
+   dri2_dpy->driver_name = strdup("swrast");
+   if (!dri2_dpy->driver_name)
+      return false;
+   if (!dri2_load_driver(disp)) {
+      free(dri2_dpy->driver_name);
+      dri2_dpy->driver_name = NULL;
+      return false;
+   }
+   dri2_dpy->loader_extensions = swrast_loader_extensions;
+   return true;
+}
 
 static bool
 instantos_probe_device(_EGLDisplay *disp)
@@ -417,8 +632,12 @@ instantos_add_configs(_EGLDisplay *disp)
 
    for (unsigned i = 0; dri2_dpy->driver_configs[i] != NULL; i++) {
       struct gl_config *gl_config = (struct gl_config *)dri2_dpy->driver_configs[i];
-      const bool window = gl_config->color_format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                          gl_config->color_format == PIPE_FORMAT_B8G8R8X8_UNORM;
+      /* The sRGB variants count too: dri2_add_config merges them into their
+       * linear config as its sRGB colorspace (EGL_GL_COLORSPACE_SRGB, which
+       * Minecraft 26.x asks for). */
+      const enum pipe_format linear = util_format_linear(gl_config->color_format);
+      const bool window = linear == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                          linear == PIPE_FORMAT_B8G8R8X8_UNORM;
       if (window) {
          if (dri2_add_config(disp, dri2_dpy->driver_configs[i], EGL_WINDOW_BIT | EGL_PBUFFER_BIT, NULL))
             windows++;
@@ -439,8 +658,8 @@ dri2_initialize_instantos(_EGLDisplay *disp)
 
    disp->DriverData = (void *)dri2_dpy;
 
-   if (!instantos_probe_device(disp)) {
-      err = "DRI2: no GPU driver for the render node";
+   if ((disp->Options.ForceSoftware || !instantos_probe_device(disp)) && !instantos_probe_device_sw(disp)) {
+      err = "DRI2: no GPU driver for the render node, and no software driver";
       goto cleanup;
    }
 
@@ -454,7 +673,7 @@ dri2_initialize_instantos(_EGLDisplay *disp)
    dri2_setup_screen(disp);
    instantos_add_configs(disp);
 
-   disp->Extensions.EXT_buffer_age = EGL_TRUE;
+   disp->Extensions.EXT_buffer_age = !dri2_dpy->swrast;
 
    /* Fill vtbl last to prevent accidentally calling virtual function during
     * initialization.

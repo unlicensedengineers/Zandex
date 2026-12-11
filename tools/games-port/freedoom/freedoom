@@ -1,0 +1,9 @@
+#!/bin/sh
+# Freedoom on Chocolate Doom: Phase 2 unless --phase1 comes first; anything
+# else goes to chocolate-doom (-warp, -skill ...). Its settings and saves go to
+# ~/.local/share/chocolate-doom.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+wad=freedoom2.wad
+if [ "${1:-}" = "--phase1" ]; then wad=freedoom1.wad; shift; fi
+export DOOMWADDIR="$here/../share/doom"
+exec "$here/chocolate-doom" -iwad "$here/../share/doom/$wad" "$@"

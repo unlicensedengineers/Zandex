@@ -1,0 +1,25 @@
+# What configure cannot find out by running a program when cross-building
+# CPython for Zandex (tools/build-python.sh).
+ac_cv_file__dev_ptmx=yes
+ac_cv_file__dev_ptc=no
+ac_cv_buggy_getaddrinfo=no
+ac_cv_func_getaddrinfo=yes
+ac_cv_have_long_long_format=yes
+ac_cv_have_size_t_format=yes
+ac_cv_computed_gotos=yes
+ac_cv_wchar_t_signed=yes
+ac_cv_rshift_extends_sign=yes
+ac_cv_broken_sem_getvalue=no
+ac_cv_broken_mbstowcs=no
+ac_cv_broken_nice=no
+ac_cv_broken_poll=no
+ac_cv_little_endian_double=yes
+ac_cv_x87_double_rounding=no
+ac_cv_posix_semaphores_enabled=yes
+ac_cv_pthread_system_supported=yes
+# mlibc exports these but no header declares them (the link test finds them,
+# the compile then fails): Python goes without.
+ac_cv_func_splice=no
+# syscall() with Linux's numbers is not Zandex's ABI: without <sys/syscall.h>
+# Python uses the libc functions (readdir in _posixsubprocess, getrandom ...).
+ac_cv_header_sys_syscall_h=no

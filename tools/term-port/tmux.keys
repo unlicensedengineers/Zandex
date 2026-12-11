@@ -1,0 +1,7 @@
+# a status line with session 0's window list
+expect [0]
+send echo tmux-$((6*7))\r
+expect tmux-42
+# Ctrl+B d: detach
+send \x02d
+expect detached

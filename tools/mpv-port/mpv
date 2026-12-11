@@ -1,0 +1,11 @@
+#!/bin/sh
+# mpv on Zandex: SDL2's video (its software renderer: no GL yet) and audio outputs, the
+# system's fonts for subtitles and the on-screen display (there is no
+# fontconfig), and its configuration in ~/.config/mpv as on Linux. Without a
+# file it keeps a window open that waits for one.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+fonts=/System/Assets/fonts
+idle=
+[ $# -eq 0 ] && idle="--idle=yes --force-window=yes"
+exec "$here/mpv-bin" --vo=sdl --sdl-sw=yes --ao=sdl --sub-font-provider=none --sub-fonts-dir="$fonts" --osd-fonts-dir="$fonts" \
+  --osd-font=Inter --sub-font="Noto Sans" $idle "$@"

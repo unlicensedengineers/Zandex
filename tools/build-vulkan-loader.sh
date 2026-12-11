@@ -17,7 +17,8 @@
 #
 # Out: build/vulkan-loader/libvulkan.so.1 (stripped) and vk-probe, which CMake
 # bundles as /lib/mlibc/libvulkan.so.1 and /bin/vk-probe (rerun cmake). Trees
-# in WSL (~/vulkan-port, VULKAN_WORK). Needs tools/build-mlibc.sh first.
+# in ~/vulkan-port (VULKAN_WORK). Needs tools/build-mlibc.sh first. The loader
+# knows VK_INSTANTOS_surface (tools/vulkan-loader-port/patch-loader.py).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,6 +44,8 @@ fetch() {
 }
 fetch Vulkan-Headers 262e4fabdcea0e13c18aac831b2ad6d99d17c83ae0e740d658792a5f48985befe128e9cd6e69309b21580eda17aecf564359379344300bf2a352a95830f9f944
 fetch Vulkan-Loader dc1884b0af24b94c974aa4526e3534625a187effe21088adfebeda94179ebe5ee789e7839765f20a1b1a460aa05a64bf1247310dc5649e61ba90dcb8647915b9
+# VK_INSTANTOS_surface through the loader (vkCreateInstantOSSurfaceINSTANTOS).
+python3 "$ROOT/tools/vulkan-loader-port/patch-loader.py" "$WORK/Vulkan-Loader-$VERSION"
 
 # The headers into a prefix of their own (the sysroot's vulkan/ is Mesa's, with
 # VK_INSTANTOS_surface).

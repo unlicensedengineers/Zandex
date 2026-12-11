@@ -362,6 +362,25 @@ public:
         return true;
     }
 
+    // The pointer to (x, y) of the screen (a game re-centring it, the
+    // compositor putting it back after a pointer lock): a Move event with no
+    // motion tells the compositor.
+    void warpPointer(int32_t x, int32_t y) {
+        iFramebuffer* framebuffer = Console::get().getFramebuffer();
+        const int32_t maxX = framebuffer ? static_cast<int32_t>(framebuffer->getWidth()) - 1 : 1023;
+        const int32_t maxY = framebuffer ? static_cast<int32_t>(framebuffer->getHeight()) - 1 : 767;
+        mouseX = x < 0 ? 0 : x > maxX ? maxX : x;
+        mouseY = y < 0 ? 0 : y > maxY ? maxY : y;
+        Event event = {};
+        event.type = EventType::Pointer;
+        event.pointer.action = PointerEventAction::Move;
+        event.pointer.buttons = mouseButtons;
+        event.pointer.x = mouseX;
+        event.pointer.y = mouseY;
+        IPCManager::get().postServiceEvent("graphics.compositor", &event, sizeof(event));
+        Scheduler::get().wakeAllBlockedProcesses();
+    }
+
     void publishBufferedInputToInputManager() {
         while (hasKey()) {
             const char c = buffer[bufferTail];

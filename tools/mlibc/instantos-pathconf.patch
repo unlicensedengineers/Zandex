@@ -1,0 +1,63 @@
+--- a/options/posix/generic/unistd.cpp
++++ b/options/posix/generic/unistd.cpp
+@@ -259,19 +259,40 @@
+ 	return 0;
+ }
+ 
+-long fpathconf(int, int name) {
++// Linux's answers (ext4, its pipes and terminals), the same for every file:
++// libc++'s std::filesystem asks _PC_PATH_MAX and throws on -1.
++static long instantos_pathconf(int name) {
+ 	switch (name) {
++	case _PC_LINK_MAX:
++		return 65000;
++	case _PC_MAX_CANON:
++	case _PC_MAX_INPUT:
++		return 255;
+ 	case _PC_NAME_MAX:
+ 		return NAME_MAX;
++	case _PC_PATH_MAX:
++		return 4096;
++	case _PC_PIPE_BUF:
++		return 4096;
++	case _PC_CHOWN_RESTRICTED:
++	case _PC_NO_TRUNC:
++		return 1;
++	case _PC_VDISABLE:
++		return 0;
+ 	case _PC_FILESIZEBITS:
+ 		return FILESIZEBITS;
++	case _PC_SYMLINK_MAX:
++		return -1; // no limit; errno unchanged
+ 	default:
+-		mlibc::infoLogger() << "missing fpathconf() entry " << name << frg::endlog;
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
+ }
+ 
++long fpathconf(int, int name) {
++	return instantos_pathconf(name);
++}
++
+ int fsync(int fd) {
+ 	if(auto e = mlibc::sysdep_or_enosys<Fsync>(fd); e) {
+ 		errno = e;
+@@ -610,16 +631,7 @@
+ }
+ 
+ long pathconf(const char *, int name) {
+-	switch (name) {
+-	case _PC_NAME_MAX:
+-		return NAME_MAX;
+-	case _PC_FILESIZEBITS:
+-		return FILESIZEBITS;
+-	default:
+-		mlibc::infoLogger() << "missing pathconf() entry " << name << frg::endlog;
+-		errno = EINVAL;
+-		return -1;
+-	}
++	return instantos_pathconf(name);
+ }
+ 
+ int pause(void) {

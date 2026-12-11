@@ -1,0 +1,7 @@
+wait 800
+send ihello vim\e
+send :help\r
+expect main help file
+send :q\r
+wait 300
+send :wq\r

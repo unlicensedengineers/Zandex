@@ -16,6 +16,7 @@
 #include <ipc/ipc.hpp>
 #include <common/string.hpp>
 #include <memory/heap.hpp>
+#include <cpu/syscall/netlink.hpp>
 
 extern int16_t pollSocketHandle(void* object, uint32_t rights, int16_t events);
 extern const void* socketWaitChannel(void* object, int16_t events);
@@ -1180,6 +1181,114 @@ bool Syscall::makeAbsolutePath(const char* path, char* out) {
     return makeAbsolutePathImpl(path, out);
 }
 
+// write()'s work on a file handle; at >= 0: at that offset, the handle's own
+// offset unchanged (pwrite).
+static uint64_t writeToFile(Process* current, uint64_t fileHandle, uint64_t buf, uint64_t count, int64_t at) {
+    FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightWrite);
+    if (!fileFd) return syscall_error(SysErrBadFile);
+    PinnedFd pin(fileFd);
+    // Ended before the pin, which needs the lock.
+    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
+
+    char stackChunk[512];
+    FileChunk big(fileFd, count);
+    char* chunk = big.data ? big.data : stackChunk;
+    const uint64_t chunkSize = big.data ? big.size : sizeof(stackChunk);
+    uint64_t total = 0;
+    while (total < count) {
+        uint64_t toCopy = count - total;
+        if (toCopy > chunkSize) {
+            toCopy = chunkSize;
+        }
+        if (!Syscall::copyFromUser(chunk, buf + total, toCopy)) {
+            return syscall_error(SysErrInvalid);
+        }
+
+        int64_t written = VFS::get().write(fileFd, chunk, toCopy, at >= 0 ? at + static_cast<int64_t>(total) : -1);
+        if (written < 0) {
+            VNode* node = fileFd->getNode();
+            // A pipe/FIFO reports EAGAIN (nonblocking, would block) or EPIPE
+            // (broken pipe) through distinct negative sentinels. Surface the
+            // first-chunk error directly; a later chunk failing after progress
+            // is reported as a short write below via `total`.
+            if (written == kPipeErrAgain) {
+                return total > 0 ? total : syscall_error(SysErrAgain);
+            }
+            if (written == kPipeErrIntr) {
+                return total > 0 ? total : syscall_error(SysErrInterrupted);
+            }
+            if (written == kPipeErrPipe) {
+                return total > 0 ? total : syscall_error(SysErrBrokenPipe);
+            }
+            if (total > 0) {
+                return total;
+            }
+            if (node && node->getType() == FileType::Pipe) {
+                return syscall_error(SysErrBrokenPipe);
+            }
+            if (node && node->getType() == FileType::Directory) {
+                return syscall_error(SysErrIsDirectory);
+            }
+            return syscall_error(SysErrBadFile);
+        }
+        total += static_cast<uint64_t>(written);
+        if (static_cast<uint64_t>(written) != toCopy) {
+            break;
+        }
+    }
+
+    return total;
+}
+
+// read()'s work on a file handle; at >= 0: at that offset, the handle's own
+// offset unchanged (pread).
+static uint64_t readFromFile(Process* current, uint64_t fileHandle, uint64_t buf, uint64_t count, int64_t at) {
+    FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightRead);
+    if (!fileFd) return syscall_error(SysErrBadFile);
+    PinnedFd pin(fileFd);
+    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
+
+    char stackChunk[512];
+    FileChunk big(fileFd, count);
+    char* chunk = big.data ? big.data : stackChunk;
+    const uint64_t chunkSize = big.data ? big.size : sizeof(stackChunk);
+    uint64_t total = 0;
+    while (total < count) {
+        uint64_t toRead = count - total;
+        if (toRead > chunkSize) {
+            toRead = chunkSize;
+        }
+
+        int64_t bytesRead = VFS::get().read(fileFd, chunk, toRead, at >= 0 ? at + static_cast<int64_t>(total) : -1);
+        if (bytesRead < 0) {
+            if (total > 0) {
+                return total;
+            }
+            // A nonblocking pipe/FIFO read with no data available reports EAGAIN.
+            if (bytesRead == kPipeErrAgain) {
+                return syscall_error(SysErrAgain);
+            }
+            if (bytesRead == kPipeErrIntr) {
+                return syscall_error(SysErrInterrupted);
+            }
+            VNode* node = fileFd->getNode();
+            return syscall_error(node && node->getType() == FileType::Directory ? SysErrIsDirectory : SysErrBadFile);
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        if (!Syscall::copyToUser(buf + total, chunk, static_cast<size_t>(bytesRead))) {
+            return syscall_error(SysErrInvalid);
+        }
+        total += static_cast<uint64_t>(bytesRead);
+        if (static_cast<uint64_t>(bytesRead) != toRead) {
+            break;
+        }
+    }
+
+    return total;
+}
+
 uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     // If the process has a real file handle bound to a stdio slot (e.g. a tty
     // inherited from its parent), route through it instead of the kernel
@@ -1240,60 +1349,7 @@ uint64_t Syscall::sys_write(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     if (HandleEntry* entry = current->getHandle(fileHandle); entry && entry->type == HandleType::Socket) {
         return sys_send(fileHandle, buf, count, 0);
     }
-    FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightWrite);
-    if (!fileFd) return syscall_error(SysErrBadFile);
-    PinnedFd pin(fileFd);
-    // Ended before the pin, which needs the lock.
-    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
-
-    char stackChunk[512];
-    FileChunk big(fileFd, count);
-    char* chunk = big.data ? big.data : stackChunk;
-    const uint64_t chunkSize = big.data ? big.size : sizeof(stackChunk);
-    uint64_t total = 0;
-    while (total < count) {
-        uint64_t toCopy = count - total;
-        if (toCopy > chunkSize) {
-            toCopy = chunkSize;
-        }
-        if (!copyFromUser(chunk, buf + total, toCopy)) {
-            return syscall_error(SysErrInvalid);
-        }
-
-        int64_t written = VFS::get().write(fileFd, chunk, toCopy);
-        if (written < 0) {
-            VNode* node = fileFd->getNode();
-            // A pipe/FIFO reports EAGAIN (nonblocking, would block) or EPIPE
-            // (broken pipe) through distinct negative sentinels. Surface the
-            // first-chunk error directly; a later chunk failing after progress
-            // is reported as a short write below via `total`.
-            if (written == kPipeErrAgain) {
-                return total > 0 ? total : syscall_error(SysErrAgain);
-            }
-            if (written == kPipeErrIntr) {
-                return total > 0 ? total : syscall_error(SysErrInterrupted);
-            }
-            if (written == kPipeErrPipe) {
-                return total > 0 ? total : syscall_error(SysErrBrokenPipe);
-            }
-            if (total > 0) {
-                return total;
-            }
-            if (node && node->getType() == FileType::Pipe) {
-                return syscall_error(SysErrBrokenPipe);
-            }
-            if (node && node->getType() == FileType::Directory) {
-                return syscall_error(SysErrIsDirectory);
-            }
-            return syscall_error(SysErrBadFile);
-        }
-        total += static_cast<uint64_t>(written);
-        if (static_cast<uint64_t>(written) != toCopy) {
-            break;
-        }
-    }
-
-    return total;
+    return writeToFile(current, fileHandle, buf, count, -1);
 }
 
 uint64_t Syscall::sys_serial_write(uint64_t buf, uint64_t count) {
@@ -1428,50 +1484,36 @@ uint64_t Syscall::sys_read(uint64_t fileHandle, uint64_t buf, uint64_t count) {
     if (HandleEntry* entry = current->getHandle(fileHandle); entry && entry->type == HandleType::Socket) {
         return sys_recv(fileHandle, buf, count, 0);
     }
-    FileDescriptor* fileFd = current->getFD(fileHandle, HandleRightRead);
-    if (!fileFd) return syscall_error(SysErrBadFile);
-    PinnedFd pin(fileFd);
-    KernelLock::Released unlocked(runsWithoutBkl(fileFd));
+    return readFromFile(current, fileHandle, buf, count, -1);
+}
 
-    char stackChunk[512];
-    FileChunk big(fileFd, count);
-    char* chunk = big.data ? big.data : stackChunk;
-    const uint64_t chunkSize = big.data ? big.size : sizeof(stackChunk);
-    uint64_t total = 0;
-    while (total < count) {
-        uint64_t toRead = count - total;
-        if (toRead > chunkSize) {
-            toRead = chunkSize;
-        }
-
-        int64_t bytesRead = VFS::get().read(fileFd, chunk, toRead);
-        if (bytesRead < 0) {
-            if (total > 0) {
-                return total;
-            }
-            // A nonblocking pipe/FIFO read with no data available reports EAGAIN.
-            if (bytesRead == kPipeErrAgain) {
-                return syscall_error(SysErrAgain);
-            }
-            if (bytesRead == kPipeErrIntr) {
-                return syscall_error(SysErrInterrupted);
-            }
-            VNode* node = fileFd->getNode();
-            return syscall_error(node && node->getType() == FileType::Directory ? SysErrIsDirectory : SysErrBadFile);
-        }
-        if (bytesRead == 0) {
-            break;
-        }
-        if (!copyToUser(buf + total, chunk, static_cast<size_t>(bytesRead))) {
-            return syscall_error(SysErrInvalid);
-        }
-        total += static_cast<uint64_t>(bytesRead);
-        if (static_cast<uint64_t>(bytesRead) != toRead) {
-            break;
-        }
+// pread/pwrite: a file at an offset, its handle's own offset left alone, so
+// threads sharing a descriptor do not race (mlibc used seek, read, seek back).
+// Pipes, sockets, terminals and devices: ESPIPE, as on Linux.
+static uint64_t positionedIo(Process* current, uint64_t fileHandle, uint64_t buf, uint64_t count, uint64_t offset, bool write) {
+    if (!current) return syscall_error(SysErrInvalid);
+    if (static_cast<int64_t>(offset) < 0) return syscall_error(SysErrInvalid);
+    if (!Syscall::isValidUserPointer(buf, count)) return syscall_error(SysErrInvalid);
+    HandleEntry* entry = current->getHandle(fileHandle);
+    if (!entry || entry->type != HandleType::File) {
+        return syscall_error(entry && entry->type == HandleType::Socket ? SysErrPipe : SysErrBadFile);
     }
+    FileDescriptor* fd = current->getFD(fileHandle);
+    if (!fd) return syscall_error(SysErrBadFile);
+    VNode* node = fd->getNode();
+    if (!node || node->getType() == FileType::Pipe || node->getType() == FileType::CharDevice) {
+        return syscall_error(SysErrPipe);
+    }
+    return write ? writeToFile(current, fileHandle, buf, count, static_cast<int64_t>(offset))
+                 : readFromFile(current, fileHandle, buf, count, static_cast<int64_t>(offset));
+}
 
-    return total;
+uint64_t Syscall::sys_pread(uint64_t fileHandle, uint64_t buf, uint64_t count, uint64_t offset) {
+    return positionedIo(Scheduler::get().getCurrentProcess(), fileHandle, buf, count, offset, false);
+}
+
+uint64_t Syscall::sys_pwrite(uint64_t fileHandle, uint64_t buf, uint64_t count, uint64_t offset) {
+    return positionedIo(Scheduler::get().getCurrentProcess(), fileHandle, buf, count, offset, true);
 }
 
 uint64_t Syscall::sys_fd_path(uint64_t handle, uint64_t buf, uint64_t size) {
@@ -1523,6 +1565,21 @@ uint64_t Syscall::sys_open(uint64_t path, uint64_t flags, uint64_t mode) {
     }
     if (pathEquals(pathname, "/dev/dri/renderD128")) {
         return openRenderNode(current, flags);
+    }
+    // /dev/tty is the caller's own terminal (less, vim and ssh read keys from
+    // it with stdin taken by a pipe). There are no sessions to name a
+    // controlling terminal, so it is the PTY slave on stdin, stdout or stderr,
+    // else the console. It used to open a node with no read op.
+    if (pathEquals(pathname, "/dev/tty")) {
+        for (int i = 0; i <= 2; ++i) {
+            HandleEntry* e = current->getHandle(HandleTable::encodeHandle(HandleType::File, i));
+            if (!e || e->type != HandleType::File) continue;
+            auto* f = reinterpret_cast<FileDescriptor*>(e->object);
+            if (PtyDevice* dev = f ? ptyDeviceFromSlaveNode(f->getNode()) : nullptr) {
+                return openPtySlave(current, dev->getIndex(), flags);
+            }
+        }
+        strncpy(pathname, "/dev/console", sizeof(pathname));
     }
     {
         uint32_t ptsIndex = 0;
@@ -2519,6 +2576,11 @@ uint64_t Syscall::sys_ioctl(uint64_t handle, uint64_t request, uint64_t arg) {
         return 0;
     }
 
+    // SIOC* interface requests on any socket: interfaces of modules (wlan0 ...).
+    if (entry->type == HandleType::Socket && (request & 0xFF00) == 0x8900) {
+        const int64_t r = netlink::interfaceIoctl(request, arg);
+        return r < 0 ? static_cast<uint64_t>(r) : 0;
+    }
     if (entry->type != HandleType::File) {
         return syscall_error(SysErrBadFile);
     }
