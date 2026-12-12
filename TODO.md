@@ -18,7 +18,7 @@
 - [ ] utmp liveness: wire `pututxline` into the login/session flow so `/var/run/utmp` reflects real logins at runtime (currently a static boot seed).
 - [ ] Expand the verified coreutils set and try a larger program (e.g. real GNU `make`, `grep`, or `coreutils` test suite).
 - [ ] `sysinfo` and other `linux`-option sysdeps are unavailable because the mlibc linux option is disabled; revisit if a program needs them. (`getrandom`/`getentropy` work: `Sysdeps<GetEntropy>`, the kernel CSPRNG.)
-- [ ] `mmap` hints: an anonymous `mmap` passes only addr/length/prot to the kernel (`Sysdeps<VmMap>` drops the flags), and `sys_mmap` maps at any non-zero address it is given, so a plain hint acts like `MAP_FIXED` and can replace mappings. Pass the flags and treat a hint without `MAP_FIXED` as a hint (as Linux: elsewhere if the range is taken).
+- [x] `mmap` hints: `Sysdeps<VmMap>` drops a hint without `MAP_FIXED`, so it never replaces a mapping (the kernel still treats any address it gets as fixed).
 
 ## TCC Port
 
@@ -94,7 +94,7 @@ PC-shaped GPT disk (`tools/boot/make-boot-disk.sh`: firmware -> iboot directly, 
       (`DiskRegistry`), syscalls `PartitionList`/`PartitionSetType`/`PartitionMount` (165-167),
       `root=none` live mode, and `instant-install` (net-tools). DONE 2026-11-23. mlibc's `sync()`
       had no sysdep (a no-op); it is now `StorageSync` All, which also flushes the drives' caches.
-- [ ] 5. Logs under `/test/logs/` when it exists (log-saver; the installer makes it).
+- [x] 5. Logs under `/test/logs/` when it exists (log-saver; the installer makes it).
 - [x] 6. End to end in QEMU (`tools/install-test/run-install-test.sh`, `QEMU_WIN=1` for WHPX:
       live boot installs onto the FAT32 INSTANTOS partition, the host checks the GPT type and
       e2fsck and puts the toolchain tarball on it, then the installed boot unpacks it with tar and
@@ -474,14 +474,12 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
       coreutils, GNU text tools, /examples), `/bin/sh` in the initrd, mlibc's loader also
       searching /usr/lib. `tools/run-dev-smoke-win.sh`: C, C++ and make run inside the desktop
       (DEVSMOKE_C_OK / _CXX_OK / _MAKE_OK, 0 crashes). Interactive: `DISK_IMG=build/dev-disk.img ./run-win.sh`.
-- [ ] The PC: its InstantOS partition is FAT32, and the FAT32 driver reads and writes 8.3 names
-      only, so a gcc install (`x86_64-unknown-instantos-gcc-13.3.0`, `libexec/gcc/...`) cannot
-      live there. Either long file names (VFAT LFN entries) in the FAT32 driver, or an ext4
-      InstantOS partition. Executable files on FAT32 need a mode too.
+- [x] The PC: its InstantOS partition is an installed ext4 root (`instant-install`), which takes the
+      toolchain tarball; the FAT32 driver writes long names too.
 - [ ] `find`/`xargs` are only built on the build server; build them in WSL too
       (`tools/build-gnu-tool.sh find|xargs`) so the dev disk has them.
 - [ ] A shortcut or icon for the terminal's compiler (e.g. open `/examples` in the file
-      browser); a native text editor would make it a real development environment.
+      browser, or with Notepad).
 
 ## Store (started 2026-12-04, plans/store.md)
 
@@ -494,8 +492,8 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
 - [ ] Touchpoints: start menu STORE results, toasts, the taskbar tile's progress, Settings › Installed apps, Files
 - [ ] Updates when idle; pause/cancel a download; the space check before one; screenshots on item pages
 - [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird, gcc, Lua 5.4.8 (`tools/build-lua.sh`, `tools/run-lua-check.sh`) and Ninja 1.13.1 (`tools/build-ninja.sh`, `tools/run-ninja-check.sh`) are published
-- [ ] Tiles (`outside/iUserApps/tiles`, the sliding number puzzle; `tools/run-tiles-check.sh` 21/21): not pinned, and its title bar and taskbar tile show the generic app icon (the compositor picks icons from a fixed list of titles, `title_icon_index`); the PC has not run it
-- [ ] ncurses 6.6 and readline 8.3 are published (`tools/build-ncurses.sh`, `tools/run-ncurses-check.sh`), Lua's prompt uses readline. Next: nano, less, git
+- [ ] Tiles (`outside/iUserApps/tiles`, the sliding number puzzle; `tools/run-tiles-check.sh` 21/21): not pinned, and its title bar and taskbar tile show the generic app icon (`title_icon_index` in `surface.cpp` knows a fixed list of titles; better: the bundle's own `app.json` icon); the PC has not run it
+- [ ] ncurses 6.6 and readline 8.3 are published (`tools/build-ncurses.sh`, `tools/run-ncurses-check.sh`), Lua's prompt uses readline. Git 2.56.1 is published (`tools/build-git.sh`, `tools/run-git-check.sh` 32/32 from the Store; no Perl/Python commands, no ssh:// until an ssh client exists, no pager or editor in the OS yet). Next: nano, less, an ssh client
 - [x] The Terminal as an xterm (12-04): `TERM=xterm-256color`, the emulator in `outside/iUserApps/terminal/src/vt.hpp` (81 unit cases; the same screens as tmux for vim, nano, less, a curses program, a shell and random sequences, `test/compare.sh`), the window checked in the OS by `tools/run-terminal-check.sh` (46 checks: colours and joined lines on screendumps, the alternate screen, a scroll region, the keys' bytes, the answers, the curses demo with its keys, a maximize). Open: scrollback, mouse reporting, the window title from OSC 0/2, glyphs beyond the UI font's set (ASCII, Latin-1, a few symbols; others are a small box, wide ones too), italic, the keypad's application mode; the PC not tried
 - [ ] mlibc: `ptsname()` and `tcgetwinsize()` have no InstantOS sysdep (they abort)
 - [x] Unicode (12-04): the UI library draws any character (a glyph cache per font, fallback to the Noto fonts of `tools/fetch-fonts.sh`: symbols, maths, emoji, Chinese, Japanese, Korean, Armenian, Georgian, Thai), `TextEdit` and the terminal take wide and combining characters, mlibc's wide-character classes, case maps and `wcwidth` cover Unicode 15, its codeset is UTF-8 and `en_US.UTF-8` is a locale (`LANG` set in sessions); curses writes ✓ and →. Checks: `tools/run-font-fixtures.sh`, the Terminal check's Unicode part (58/58), ncurses 20/20
@@ -513,6 +511,8 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
 
 The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses Ladybird itself).
 
+- [ ] **content_shell's desktop check hangs about half the runs** (found 12-07, also on the 075d561 kernel without the VMO work, 2 of 4): the browser stops after "Fontconfig error: No writable cache directories" before starting any child, nothing more is logged, and one CPU triple-faults (QEMU with `-action reboot=shutdown,shutdown=pause` shows it in its power-on state while the other three run on). A triple fault means the double-fault handler (IST1) could not run either: page tables or kernel memory broken. Reproduce with `tools/chromium-port/run-desktop.sh` four times on hippo.
+
 - [x] V8 13.6.233.17 cross-built on hippo (`tools/v8-port`), `d8` in the OS: start, basics, WebAssembly, the optimizing compilers, Intl (5/5, KVM).
 - [x] epoll and eventfd in the kernel (`src/cpu/syscall/epoll.cpp`), 38 checks (`tools/epoll-test`), WHPX and KVM.
 - [x] Node.js 24.23.0 (`tools/node-port`) builds and runs in the OS (12-04, KVM, 5/5): start, files, timers, zlib, crypto, modules, Intl; child processes, pipes, kill, signal handlers, worker threads; TCP, HTTP, fetch, UDP, unix sockets.
@@ -524,7 +524,6 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [ ] V8's own tests (mjsunit) in the OS; the V8 sandbox (off).
 - [x] Store items `node` (node, npm, npx) and `libcxx` (its dependency: the shared libc++), made by `tools/node-port/make-item.sh` on hippo; `tools/run-node-check.sh` installs and checks them in the desktop image. They need a system from 12-04 or later (epoll, the libc fixes): the catalog has no minimum system version yet.
 - [x] `tools/run-node-check.sh` 19/19 (12-04, WHPX): node from the Store with libcxx, the tests, a shell as a child, `npm install`, `npm run`, `npx`, https.
-- [ ] mlibc declares `ptsname()` and `tcgetwinsize()` without an InstantOS sysdep (they abort with "missing sysdep").
 - [ ] A minimum system version per Store item. A `d8` item (only if wanted beside node).
 - [ ] PC test.
 - [x] Chromium 158.0.8127.107 cross-built on hippo (`tools/chromium-port`: `fetch.sh`, `build.sh [TARGET]`, `patch-chromium.py`), Linux x64 with mlibc through the Ladybird port's `instantos-cc`. content_shell (multi-process, sandbox off) and headless_shell run in the OS (12-05, KVM): `--dump-dom` and `--screenshot` of Wikipedia (with its images), YouTube's home page, Google.
@@ -552,14 +551,28 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [ ] Microphone into recordings and getUserMedia audio (no capture side in audio-manager yet).
 - [ ] PC test: sharing in a real meeting site, a long recording.
 
+## Kernel objects (started 2026-12-06, plans/objects.md)
+
+- [x] Step 1: VMOs (`Vmo` 193) and handle rights (`Handle` 194: duplicate, replace, send, info), `<instantos/vmo.h>`, mprotect limited by the handle's rights; feature suite `test_vmo` 63/63.
+- [x] Step 2: VMO children: snapshots (copy-on-write, "at least on write") and slices; commit/decommit/zero ranges; feature suite `test_vmo_children` 50/50.
+- [ ] Private anonymous memory and fork on VMO children (needs step 4's mapping records); physical VMOs (device memory, the audio ring, GEM objects) when something needs them.
+- [x] Step 3: file VMOs: `vmo_from_fd` of a regular file (the `FileCache` as the pager), read-only, snapshots as private copies; feature suite `test_vmo_files` 24/24.
+- [ ] Step 4 (VMARs), in stages: (1, done 12-06) every mapped object knows its mappings; (2, done 12-06) snapshot mappings borrow the parent's pages until written; (3, part done 12-07) one VMO per file, file writes reaching it and its mappings, read-only MAP_SHARED file mappings on it; private file mappings and exec move with (4), which brings fork-safe snapshots; writable MAP_SHARED file mappings need writeback from the VMO; (4a, done 12-07) strict snapshots (hidden parents); (4b, done 12-07) merging a hidden parent into its last child, private file mappings and exec's PIE images as snapshots of the file's object, fork's copies of them (private anonymous memory to follow after measuring Chromium's memory and start time); (5) the `Vmar` syscall.
+- [ ] mmap of a file and exec through file VMOs, and file writes reaching the pages VMOs took (both need step 4's mapping records).
+- [ ] Step 4: VMARs in place of the `VmaRegion` list.
+- [ ] Step 5: object signals and ports; poll and epoll on top.
+- [ ] Step 6: channels (bytes and handles) in place of the service IPC queues, `SharedGrant` and SCM_RIGHTS' path.
+- [ ] Step 7: processes, threads and jobs as objects.
+- [ ] Native users: move `SharedAlloc`/`SharedGrant` users (audio-manager's rings, settings-manager's page, capture's slots) to VMOs.
+
 ## Desktop polish (paused 2026-10-28)
 
-Step 1 is done: the taskbar's centre pill lists the open windows (focus,
-minimize, restore; launchers marked when their app runs). The rest:
+The taskbar (tiles per app, tray, clock) and frames were redone since (Aster). Left:
 
 - [ ] Live clock: the compositor blocks in `queue_receive` with no timeout, so
-      the taskbar clock only redraws when something else changes. Wake once a
-      minute (on the minute) and redraw just the clock.
+      the taskbar clock only redraws when something else changes (the greeter
+      has a tick thread; the desktop does not). Wake once a minute (on the
+      minute) and redraw just the clock.
 - [ ] Apps follow their window's size: the UI library handles `Resized` (new
       surface, `on_size`, relayout), so the terminal (`TIOCSWINSZ`), file
       browser and wallpaper picker do. Left: NetSurf (`NSFB_EVENT_RESIZE`;
@@ -567,8 +580,8 @@ minimize, restore; launchers marked when their app runs). The rest:
 - [ ] Keyboard window management: Alt/Super+Tab, Super+Up/Down
       (maximize/restore/minimize), Alt+F4; double-click a title bar to
       maximize; keep windows from being dragged off screen. (The compositor's
-      only shortcuts are Super+T/F/B/C/W. Maximize already stops 12 px above
-      the taskbar.)
+      shortcuts are Super+T/F/B/C/W/L/V, Ctrl+Esc, Ctrl+Shift+Esc, PrintScreen
+      and Win+Alt+R. Maximize already stops 12 px above the taskbar.)
 - [ ] Display: the wallpaper is dithered (also under TCG); under WHPX the
       picture was ~960 px wide with `setScanout failed`; `-vga none` stalls
       the boot after `[iBoot] Framebuffer acquired.`

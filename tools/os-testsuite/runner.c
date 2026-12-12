@@ -2545,6 +2545,472 @@ static void test_shm(void){
     SC2(N_MUNMAP,m,3*4096);
 }
 
+// ---- VMOs and handles (the Vmo and Handle syscalls, <instantos/vmo.h>) ----
+#if defined(__has_include)
+#if __has_include(<instantos/vmo.h>)
+#include <instantos/vmo.h>
+#define HAVE_VMO_H 1
+#endif
+#endif
+#ifdef HAVE_VMO_H
+enum { V_EACCES=13, V_EBADF=9, V_EOPNOTSUPP=95, V_ENOMEM=12, V_ESRCH=3, V_ENOSPC=28, V_ALL=0x3c7 };
+static void test_vmo(void){
+    section("VMOs and handle rights");
+    i64 v=vmo_create(3*4096+5); checkv(v>0,"vmo_create",v);
+    if(v<=0) return;
+    checkv(vmo_get_size(v)==4*4096,"its size is rounded up to pages",vmo_get_size(v));
+    vmo_info info; memset(&info,0,sizeof info);
+    ok(vmo_get_info(v,&info),"vmo_get_info");
+    checkv(info.committed==0&&info.id>0&&info.rights==V_ALL,"nothing held yet, every right",info.rights);
+    err(vmo_create(1ULL<<40),V_ENOMEM,"a VMO bigger than 64 GiB -> ENOMEM");
+    // read and write
+    checkv(vmo_write(v,"hello",5,4096+10)==5,"vmo_write",0);
+    char t[16]; memset(t,0,sizeof t);
+    checkv(vmo_read(v,t,5,4096+10)==5&&smemcmp(t,"hello",5)==0,"vmo_read reads it back",t[0]);
+    checkv(vmo_read(v,t,16,4*4096-4)==4,"a read at the end is short",vmo_read(v,t,16,4*4096-4));
+    checkv(vmo_get_info(v,&info)==0&&info.committed==4096,"one page held after one write",(i64)info.committed);
+    ok(vmo_set_name(v,"test-vmo",8),"vmo_set_name");
+    check(vmo_get_info(v,&info)==0&&smemcmp(info.name,"test-vmo",9)==0,"the name is in its info");
+
+    // mappings are the same memory
+    i64 m=vmo_map(v,0,0,4*4096,VMO_PROT_READ|VMO_PROT_WRITE,0); checkv(m>0,"vmo_map",m);
+    if(m<=0) return;
+    volatile char* p=(volatile char*)m;
+    check(p[4096+10]=='h'&&p[4096+14]=='o',"a mapping sees vmo_write");
+    p[100]='x'; memset(t,0,sizeof t); vmo_read(v,t,1,100);
+    check(t[0]=='x',"vmo_read sees the mapping's write");
+    i64 m2=vmo_map(v,0,4096,4096,VMO_PROT_READ,0); checkv(m2>0,"a second mapping, at an offset, read-only",m2);
+    if(m2>0) check(((volatile char*)m2)[10]=='h',"it is the same memory");
+    err(vmo_map(v,0,0,4096,0,0),E_INVAL,"protection 0 -> EINVAL");
+    err(vmo_map(v,0,100,4096,VMO_PROT_READ,0),E_INVAL,"an unaligned offset -> EINVAL");
+    i64 none=vmo_map(v,0,0,4096,VMO_PROT_NONE,0); checkv(none>0,"a PROT_NONE mapping",none);
+    if(none>0){ SC2(N_MUNMAP,none,4096); err(vmo_read(v,(void*)none,5,4096+10),E_FAULT,"a buffer not mapped -> EFAULT"); }
+    if(m2>0){
+        i64 f=vmo_map(v,(u64)m2,0,4096,VMO_PROT_READ,VMO_MAP_FIXED); checkv(f==m2,"a fixed mapping replaces another",f);
+        check(((volatile char*)m2)[100]=='x',"and shows the VMO from its start");
+    }
+
+    // rights: a read-only handle
+    i64 r=vmo_handle_duplicate(v,VMO_RIGHT_READ|VMO_RIGHT_MAP|VMO_RIGHT_DUPLICATE); checkv(r>0&&r!=v,"a read-only duplicate",r);
+    vmo_handle_info_t hi; memset(&hi,0,sizeof hi);
+    ok(vmo_handle_info(r,&hi),"vmo_handle_info");
+    checkv(hi.type==VMO_HANDLE_TYPE&&hi.rights==(VMO_RIGHT_READ|VMO_RIGHT_MAP|VMO_RIGHT_DUPLICATE)&&hi.id==info.id,"its type, rights and the same object id",hi.rights);
+    err(vmo_write(r,"no",2,0),V_EACCES,"writing through it -> EACCES");
+    err(vmo_set_size(r,4096),V_EACCES,"resizing through it -> EACCES");
+    err(vmo_map(r,0,0,4096,VMO_PROT_READ|VMO_PROT_WRITE,0),V_EACCES,"mapping it writable -> EACCES");
+    err(vmo_map(r,0,0,4096,VMO_PROT_READ|VMO_PROT_EXEC,0),V_EACCES,"mapping it executable -> EACCES");
+    i64 rm=vmo_map(r,0,0,4096,VMO_PROT_READ,0); checkv(rm>0,"mapping it read-only",rm);
+    if(rm>0){
+        check(((volatile char*)rm)[100]=='x',"which shows the memory");
+        err(SC3(N_MPROTECT,rm,4096,PROT_R|PROT_W),V_EACCES,"mprotect cannot make it writable -> EACCES");
+        err(SC3(N_MPROTECT,rm,4096,0),V_EACCES,"nor with protection 0 (read and write)");
+        ok(SC3(N_MPROTECT,rm,4096,PROT_R),"mprotect to what it allows is fine");
+        SC2(N_MUNMAP,rm,4096);
+    }
+    err(vmo_handle_duplicate(r,V_ALL),E_INVAL,"a duplicate cannot gain rights -> EINVAL");
+    i64 r2=vmo_handle_replace(r,VMO_RIGHT_READ|VMO_RIGHT_MAP); checkv(r2>0,"vmo_handle_replace",r2);
+    err(vmo_get_size(r),V_EBADF,"the replaced handle is closed -> EBADF");
+    err(vmo_handle_duplicate(r2,VMO_RIGHT_SAME),V_EACCES,"no Duplicate right -> EACCES");
+    err(vmo_handle_send(r2,(u32)SC0(N_GETPID),0),V_EACCES,"no Transfer right -> EACCES");
+    vmo_handle_close(r2);
+
+    // not a VMO
+    u64 pf[2]={0,0}; SC1(N_PIPE,pf);
+    err(vmo_read((u64)pf[0],t,1,0),V_EBADF,"a pipe is not a VMO -> EBADF");
+    err(vmo_handle_duplicate((u64)pf[0],VMO_RIGHT_SAME),V_EOPNOTSUPP,"only VMOs are duplicated so far -> EOPNOTSUPP");
+    ok(vmo_handle_info((u64)pf[0],&hi),"vmo_handle_info answers for any handle");
+    err(vmo_from_fd((u64)pf[0]),E_INVAL,"vmo_from_fd of a pipe -> EINVAL");
+
+    // size
+    ok(vmo_set_size(v,8*4096),"vmo_set_size grows it");
+    checkv(vmo_get_size(v)==8*4096,"to the new size",vmo_get_size(v));
+    ok(vmo_set_size(v,4096),"and shrinks it");
+    check(p[100]=='x'&&p[4096+10]==0,"a mapping past the end reads zeros");
+    ok(vmo_set_size(v,4*4096),"grown again");
+
+    // fork copies the handle; send gives another process one
+    i64 pid=SC0(N_FORK);
+    if(pid==0){ i64 w=vmo_write(v,"child",5,200); SC1(N_EXIT,w==5?40:41); for(;;){} }
+    i64 c=sh_exit_of(pid);
+    check(c==40&&p[200]=='c'&&p[204]=='d',"a forked child writes through its copy of the handle");
+    i64 w=vmo_create(4096); vmo_write(w,"sent!",5,0);
+    i64 ro=vmo_handle_duplicate(w,VMO_RIGHT_READ|VMO_RIGHT_TRANSFER);
+    pid=SC0(N_FORK);
+    if(pid==0){
+        u64 h=0; t_read((i64)pf[0],&h,8);
+        char b[8]={0}; i64 rd=vmo_read(h,b,5,0); i64 wr=vmo_write(h,"x",1,0);
+        SC1(N_EXIT,(rd==5&&smemcmp(b,"sent!",5)==0&&wr==-V_EACCES)?60:61); for(;;){}
+    }
+    i64 sent=vmo_handle_send(ro,(u32)pid,VMO_SEND_MOVE); checkv(sent>0,"vmo_handle_send",sent);
+    t_write((i64)pf[1],&sent,8);
+    c=sh_exit_of(pid);
+    checkv(c==60,"the receiver reads it and cannot write it",c);
+    err(vmo_get_size(ro),V_EBADF,"a moved handle is gone from the sender -> EBADF");
+    err(vmo_handle_send(w,999999,0),V_ESRCH,"sending to no process -> ESRCH");
+    vmo_handle_close(w);
+    t_close((i64)pf[0]); t_close((i64)pf[1]);
+
+    // a memfd's pages
+    i64 fd=SC2(N_MEMFD,"vmo",MFD_SEAL); checkv(fd>0,"memfd for vmo_from_fd",fd);
+    if(fd>0){
+        sh_trunc(fd,4096);
+        i64 h=vmo_from_fd((u64)fd); checkv(h>0,"vmo_from_fd",h);
+        vmo_write(h,"abc",3,7); memset(t,0,sizeof t); sh_pread(fd,t,3,7);
+        check(smemcmp(t,"abc",3)==0,"read() on the memfd sees the VMO's write");
+        sh_pwrite(fd,"xyz",3,20); memset(t,0,sizeof t); vmo_read(h,t,3,20);
+        check(smemcmp(t,"xyz",3)==0,"and the VMO sees the memfd's");
+        ok(SC3(N_FCNTL,fd,F_ADD_SEALS,SEAL_WRITE),"seal the memfd's contents");
+        err(vmo_write(h,"no",2,0),E_PERM,"then a VMO write -> EPERM");
+        err(vmo_map(h,0,0,4096,VMO_PROT_READ|VMO_PROT_WRITE,0),V_EACCES,"and a writable mapping -> EACCES");
+        i64 h2=vmo_from_fd((u64)fd); vmo_info i2; memset(&i2,0,sizeof i2); vmo_get_info(h2,&i2);
+        check(h2>0&&(i2.rights&VMO_RIGHT_WRITE)==0,"a VMO made after the seal has no Write right");
+        vmo_handle_close(h2); vmo_handle_close(h); t_close(fd);
+    }
+
+    // closing every handle leaves the mapping working
+    ok(vmo_handle_close(v),"close the last handle");
+    p[300]='z'; check(p[300]=='z'&&p[100]=='x',"the mapping still works");
+    SC2(N_MUNMAP,m,4*4096); if(m2>0) SC2(N_MUNMAP,m2,4096);
+}
+#else
+static void test_vmo(void){ section("VMOs (not built: no <instantos/vmo.h>)"); }
+#endif
+
+#ifdef HAVE_VMO_H
+static int vbytes(i64 h,u64 off,const char* want,u64 n){ char b[32]; memset(b,0,sizeof b); return vmo_read(h,b,n,off)==(i64)n&&smemcmp(b,want,n)==0; }
+static int vzero(i64 h,u64 off,u64 n){ char b[64]; memset(b,1,sizeof b); if(vmo_read(h,b,n,off)!=(i64)n) return 0; for(u64 i=0;i<n;i++) if(b[i]) return 0; return 1; }
+static void test_vmo_children(void){
+    section("VMO children and ranges");
+    i64 P=vmo_create(4*4096); checkv(P>0,"a parent VMO",P);
+    if(P<=0) return;
+    vmo_write(P,"parent",6,0); vmo_write(P,"one",3,4096); vmo_write(P,"page2",5,2*4096);
+    i64 ro=vmo_handle_duplicate(P,VMO_RIGHT_READ|VMO_RIGHT_MAP|VMO_RIGHT_DUPLICATE);
+
+    // snapshot: copy-on-write
+    i64 C=vmo_create_child(ro,VMO_CHILD_SNAPSHOT,0,4*4096); checkv(C>0,"a snapshot of a read-only handle",C);
+    if(C<=0) return;
+    vmo_info ci; memset(&ci,0,sizeof ci); vmo_get_info(C,&ci);
+    checkv(ci.flags==VMO_CHILD_SNAPSHOT&&ci.size==4*4096&&ci.committed==0,"its info: a snapshot holding no memory yet",(i64)ci.committed);
+    check((ci.rights&(VMO_RIGHT_WRITE|VMO_RIGHT_RESIZE))==(VMO_RIGHT_WRITE|VMO_RIGHT_RESIZE),"its handle can write and resize");
+    check(vbytes(C,0,"parent",6)&&vbytes(C,2*4096,"page2",5),"it reads as its parent");
+    ok(vmo_write(C,"child!",6,0),"writing the snapshot");
+    check(vbytes(C,0,"child!",6)&&vbytes(P,0,"parent",6),"changes it, not the parent");
+    vmo_write(P,"PARENT",6,0);
+    check(vbytes(C,0,"child!",6),"the parent's later write does not reach a page the child wrote");
+    memset(&ci,0,sizeof ci); vmo_get_info(C,&ci);
+    checkv(ci.committed==4096,"the child holds one page now",(i64)ci.committed);
+    i64 m=vmo_map(C,0,0,4*4096,VMO_PROT_READ|VMO_PROT_WRITE,0); checkv(m>0,"mapping the snapshot",m);
+    if(m>0){
+        volatile char* p=(volatile char*)m;
+        check(p[0]=='c'&&p[4096]=='o'&&p[2*4096]=='p',"the mapping shows the child, the parent where it has not written");
+        p[3*4096]='q'; p[4096]='O';
+        check(vzero(P,3*4096,1)&&vbytes(P,4096,"one",3),"writes through the mapping stay in the child");
+        check(vbytes(C,3*4096,"q",1)&&vbytes(C,4096,"One",3),"and vmo_read sees them");
+        SC2(N_MUNMAP,m,4*4096);
+    }
+    i64 G=vmo_create_child(C,VMO_CHILD_SNAPSHOT,4096,2*4096); checkv(G>0,"a snapshot of the snapshot, at an offset",G);
+    check(G>0&&vbytes(G,0,"One",3)&&vbytes(G,4096,"page2",5),"reads through both");
+    err(vmo_create_child(P,VMO_CHILD_SNAPSHOT,100,4096),E_INVAL,"an unaligned offset -> EINVAL");
+    err(vmo_create_child(P,VMO_CHILD_SNAPSHOT|VMO_CHILD_SLICE,0,4096),E_INVAL,"two kinds at once -> EINVAL");
+    i64 mo=vmo_handle_duplicate(P,VMO_RIGHT_MAP|VMO_RIGHT_DUPLICATE);
+    err(vmo_create_child(mo,VMO_CHILD_SNAPSHOT,0,4096),V_EACCES,"a child needs the Read right -> EACCES");
+    vmo_handle_close(mo);
+    // shrink and grow: zeros come back, not the parent
+    ok(vmo_set_size(G,3),"shrink a snapshot inside a page");
+    ok(vmo_set_size(G,2*4096),"and grow it again");
+    check(vbytes(G,0,"One",3)&&vzero(G,3,20)&&vzero(G,4096,5),"what was cut reads zeros, not the parent");
+    err(vmo_op_range(G,VMO_OP_DECOMMIT,0,4096),V_EOPNOTSUPP,"decommit on a snapshot -> EOPNOTSUPP");
+    ok(vmo_op_range(C,VMO_OP_ZERO,2*4096,4096),"zero a snapshot's page it never wrote");
+    check(vzero(C,2*4096,5)&&vbytes(P,2*4096,"page2",5),"zeros in the child, the parent untouched");
+    i64 K=vmo_create_child(P,VMO_CHILD_SNAPSHOT,2*4096,4096);
+    vmo_handle_close(P); vmo_handle_close(ro);
+    check(K>0&&vbytes(K,0,"page2",5),"a child still reads its parent after the parent's handles are closed");
+    vmo_handle_close(K); vmo_handle_close(G); vmo_handle_close(C);
+
+    // slices: windows onto the same memory
+    i64 Q=vmo_create(4*4096); vmo_write(Q,"q1",2,4096); vmo_write(Q,"q2",2,2*4096);
+    i64 S=vmo_create_child(Q,VMO_CHILD_SLICE,4096,2*4096); checkv(S>0,"a slice",S);
+    if(S>0){
+        vmo_info si; memset(&si,0,sizeof si); vmo_get_info(S,&si);
+        check(si.flags==VMO_CHILD_SLICE&&si.size==2*4096&&(si.rights&VMO_RIGHT_RESIZE)==0,"its info: a slice that cannot resize");
+        check(vbytes(S,0,"q1",2)&&vbytes(S,4096,"q2",2),"it shows the parent's pages from its offset");
+        vmo_write(S,"s!",2,10); check(vbytes(Q,4096+10,"s!",2),"its writes are the parent's");
+        vmo_write(Q,"Q!",2,2*4096+20); check(vbytes(S,4096+20,"Q!",2),"and the parent's are its");
+        char b[8]; checkv(vmo_read(S,b,8,2*4096)==0,"a read at its end reads nothing",vmo_read(S,b,8,2*4096));
+        err(vmo_write(S,"x",1,2*4096),V_ENOSPC,"a write past its end -> ENOSPC");
+        err(vmo_set_size(S,4096),V_EACCES,"a slice keeps its size (no Resize right) -> EACCES");
+        err(vmo_map(S,0,0,3*4096,VMO_PROT_READ,0),E_INVAL,"a mapping past its end -> EINVAL");
+        i64 sm=vmo_map(S,0,0,2*4096,VMO_PROT_READ,0); checkv(sm>0,"mapping the slice",sm);
+        if(sm>0){ check(((volatile char*)sm)[0]=='q'&&((volatile char*)sm)[4096+20]=='Q',"the mapping is the window"); SC2(N_MUNMAP,sm,2*4096); }
+        err(vmo_create_child(S,VMO_CHILD_SNAPSHOT,4096,2*4096),E_INVAL,"a slice's snapshot must stay inside it -> EINVAL");
+        i64 SS=vmo_create_child(S,VMO_CHILD_SNAPSHOT,4096,4096); checkv(SS>0,"a snapshot of a slice",SS);
+        if(SS>0){ check(vbytes(SS,0,"q2",2),"reads the window's page"); vmo_handle_close(SS); }
+        vmo_handle_close(S);
+    }
+    err(vmo_create_child(Q,VMO_CHILD_SLICE,3*4096,2*4096),E_INVAL,"a slice past the parent's end -> EINVAL");
+    vmo_handle_close(Q);
+
+    // ranges
+    i64 R=vmo_create(4*4096);
+    ok(vmo_op_range(R,VMO_OP_COMMIT,0,4*4096),"commit");
+    vmo_info ri; memset(&ri,0,sizeof ri); vmo_get_info(R,&ri);
+    checkv(ri.committed==4*4096,"every page is held",(i64)ri.committed);
+    vmo_write(R,"abc",3,10); ok(vmo_op_range(R,VMO_OP_ZERO,0,4096),"zero");
+    check(vzero(R,10,3),"reads zeros");
+    vmo_write(R,"abc",3,4096+10); ok(vmo_op_range(R,VMO_OP_DECOMMIT,4096,4096),"decommit a page");
+    memset(&ri,0,sizeof ri); vmo_get_info(R,&ri);
+    check(ri.committed==3*4096&&vzero(R,4096+10,3),"it is given back and reads zeros");
+    i64 rm=vmo_map(R,0,0,4096,VMO_PROT_READ|VMO_PROT_WRITE,0);
+    if(rm>0){
+        ((volatile char*)rm)[5]='z'; ok(vmo_op_range(R,VMO_OP_DECOMMIT,0,4096),"decommit a mapped page");
+        check(((volatile char*)rm)[5]==0,"the mapping reads zeros");
+        SC2(N_MUNMAP,rm,4096);
+    }
+    err(vmo_op_range(R,9,0,4096),E_INVAL,"an unknown op -> EINVAL");
+    {   // borrowed pages (step 4, stage 2): a snapshot's mapping reads its parent's frames
+        i64 P2=vmo_create(4*4096); vmo_write(P2,"aaaa",4,0); vmo_write(P2,"bbbb",4,4096); vmo_write(P2,"cccc",4,2*4096);
+        i64 C2=vmo_create_child(P2,VMO_CHILD_SNAPSHOT,0,4*4096);
+        i64 m=vmo_map(C2,0,0,4*4096,VMO_PROT_READ|VMO_PROT_WRITE,0);
+        if(m>0){
+            volatile char* p=(volatile char*)m;
+            vmo_info bi; memset(&bi,0,sizeof bi);
+            check(p[0]=='a'&&p[4096]=='b'&&p[2*4096]=='c',"a snapshot's mapping reads its parent");
+            vmo_get_info(C2,&bi); checkv(bi.committed==0,"reading borrowed: the snapshot holds no memory",(i64)bi.committed);
+            p[4096]='B';
+            memset(&bi,0,sizeof bi); vmo_get_info(C2,&bi);
+            check(bi.committed==4096&&vbytes(P2,4096,"bbbb",4)&&vbytes(C2,4096,"Bbbb",4),"a write through it copies that page only; the parent keeps its own");
+            ok(vmo_write(C2,"AA",2,0),"vmo_write on a borrowed page");
+            check(p[0]=='A'&&p[1]=='A'&&vbytes(P2,0,"aaaa",4),"the mapping now shows the snapshot's copy, not the parent");
+            SC3(N_MPROTECT,m+2*4096,4096,PROT_R); SC3(N_MPROTECT,m+2*4096,4096,PROT_R|PROT_W);
+            p[2*4096]='C';
+            check(vbytes(P2,2*4096,"cccc",4)&&vbytes(C2,2*4096,"Cccc",4),"mprotect back to writable does not write into the parent");
+            vmo_write(P2,"dddd",4,3*4096);
+            char d=p[3*4096];   // borrow page 3
+            ok(vmo_set_size(P2,0),"the parent shrinks to nothing under a borrowed page");
+            vmo_handle_close(P2);
+            check(d=='d'&&p[3*4096]=='d',"the borrowed page stays with the snapshot");
+            i64 pid=SC0(N_FORK);
+            if(pid==0){ volatile char* q=(volatile char*)m; int okc=q[3*4096]=='d'&&q[0]=='A'; q[3*4096]='E'; SC1(N_EXIT,okc?0:1); }
+            i64 st=-1; if(pid>0) SC3(N_WAIT,pid,&st,0);
+            checkv(pid>0&&wexit(st)==0,"a forked child reads them too",st);
+            check(p[3*4096]=='E'&&vbytes(C2,3*4096,"E",1),"and its write is the snapshot's (a shared mapping)");
+            ok(vmo_set_size(C2,4096),"shrink the snapshot");
+            ok(vmo_set_size(C2,4*4096),"and grow it");
+            check(p[0]=='A'&&p[3*4096]==0,"pages that were cut read zeros");
+            SC2(N_MUNMAP,m,4*4096);
+        }
+        vmo_handle_close(C2);
+    }
+    {   // strict snapshots (step 4a): the parent's contents at that moment, whatever either writes later
+        i64 P4=vmo_create(3*4096); vmo_write(P4,"one",3,0); vmo_write(P4,"two",3,4096);
+        i64 pm=vmo_map(P4,0,0,3*4096,VMO_PROT_READ|VMO_PROT_WRITE,0);
+        volatile char* p=(volatile char*)pm;
+        if(pm>0){ p[2*4096]='x'; }
+        i64 S4=vmo_create_child(P4,VMO_CHILD_SNAPSHOT_STRICT,0,3*4096); checkv(S4>0,"a strict snapshot of a mapped VMO",S4);
+        if(pm>0&&S4>0){
+            vmo_info si; memset(&si,0,sizeof si); vmo_get_info(S4,&si);
+            vmo_info pi; memset(&pi,0,sizeof pi); vmo_get_info(P4,&pi);
+            check(si.flags==VMO_CHILD_SNAPSHOT&&pi.flags==0,"the child is a snapshot, the parent stays a plain VMO");
+            p[0]='O'; p[2*4096]='X';
+            check(vbytes(S4,0,"one",3)&&vbytes(S4,2*4096,"x",1),"the parent's mapped writes after it do not reach it");
+            check(vbytes(P4,0,"One",3)&&vbytes(P4,2*4096,"X",1),"the parent sees its own writes");
+            vmo_write(P4,"TWO",3,4096);
+            check(vbytes(S4,4096,"two",3)&&p[4096]=='T',"nor do vmo_write's; the parent's mapping shows them");
+            vmo_write(S4,"s",1,0); check(vbytes(P4,0,"One",3)&&p[0]=='O',"its writes stay its own");
+            i64 pid=SC0(N_FORK);
+            if(pid==0){ volatile char* q=(volatile char*)pm; q[1]='N'; SC1(N_EXIT,q[0]=='O'?0:1); }
+            i64 st=-1; if(pid>0) SC3(N_WAIT,pid,&st,0);
+            check(pid>0&&wexit(st)==0&&p[1]=='N'&&vbytes(S4,0,"sne",3),"a shared mapping in a forked child writes the parent, not the snapshot");
+            i64 S5=vmo_create_child(P4,VMO_CHILD_SNAPSHOT_STRICT,0,3*4096);
+            p[0]='Q';
+            check(S5>0&&vbytes(S5,0,"ONe",3)&&vbytes(S4,0,"sne",3)&&vbytes(P4,0,"QNe",3),"a second one: each keeps its moment");
+            ok(vmo_op_range(P4,VMO_OP_ZERO,4096,4096),"zero the parent's page");
+            check(vzero(P4,4096,3)&&vbytes(S5,4096,"TWO",3)&&vbytes(S4,4096,"two",3),"the snapshots keep theirs");
+            vmo_handle_close(S5);
+        }
+        if(pm>0) SC2(N_MUNMAP,pm,3*4096);
+        // merging back (4b): a hidden parent goes into its last child
+        vmo_info c0; memset(&c0,0,sizeof c0); vmo_get_info(P4,&c0);
+        i64 many=0;
+        for(int k=0;k<40;k++){ i64 d=vmo_create_child(P4,VMO_CHILD_SNAPSHOT_STRICT,0,3*4096); if(d<=0) break; vmo_write(d,"z",1,0); vmo_handle_close(d); many++; }
+        checkv(many==40,"40 strict snapshots made and closed in turn: no chain builds up",many);
+        vmo_info c1; memset(&c1,0,sizeof c1); vmo_get_info(P4,&c1);
+        check(c1.committed==3*4096&&vbytes(P4,0,"QNe",3),"the parent holds its pages again, unchanged");
+        if(S4>0){
+            vmo_handle_close(P4); P4=0;
+            vmo_info s1; memset(&s1,0,sizeof s1); vmo_get_info(S4,&s1);
+            check(vbytes(S4,0,"sne",3)&&vbytes(S4,4096,"two",3)&&vbytes(S4,2*4096,"x",1),"the parent closed: the snapshot keeps its moment");
+            checkv(s1.committed==3*4096,"and now holds every page itself",(i64)s1.committed);
+            i64 sm=vmo_map(S4,0,0,3*4096,VMO_PROT_READ|VMO_PROT_WRITE,0);
+            if(sm>0){ volatile char* q=(volatile char*)sm; q[4096]='W'; check(vbytes(S4,4096,"Wwo",3),"and writes in place through a mapping"); SC2(N_MUNMAP,sm,3*4096); }
+            vmo_handle_close(S4);
+        }
+        if(P4) vmo_handle_close(P4);
+    }
+    {   // mapping records (step 4, stage 1)
+        vmo_info mi; memset(&mi,0,sizeof mi); vmo_get_info(R,&mi);
+        checkv(mi.mappings==0,"no mappings recorded",(i64)mi.mappings);
+        i64 a=vmo_map(R,0,0,4*4096,VMO_PROT_READ|VMO_PROT_WRITE,0), b=vmo_map(R,0,4096,4096,VMO_PROT_READ,0);
+        memset(&mi,0,sizeof mi); vmo_get_info(R,&mi); checkv(mi.mappings==2,"two mappings, two records",(i64)mi.mappings);
+        SC2(N_MUNMAP,a+4096,4096);   // splits a in two
+        memset(&mi,0,sizeof mi); vmo_get_info(R,&mi); checkv(mi.mappings==3,"a hole punched: the two halves and the other",(i64)mi.mappings);
+        SC3(N_MPROTECT,a,4096,PROT_R);
+        memset(&mi,0,sizeof mi); vmo_get_info(R,&mi); checkv(mi.mappings==3,"mprotect of a whole piece adds none",(i64)mi.mappings);
+        i64 pid=SC0(N_FORK);
+        if(pid==0){ vmo_info ci2; memset(&ci2,0,sizeof ci2); vmo_get_info(R,&ci2); SC1(N_EXIT,ci2.mappings==6?0:1); }
+        i64 st=-1; if(pid>0) SC3(N_WAIT,pid,&st,0);
+        checkv(pid>0&&wexit(st)==0,"a forked child sees its own copies recorded too",st);
+        memset(&mi,0,sizeof mi); vmo_get_info(R,&mi); checkv(mi.mappings==3,"and they go when it exits",(i64)mi.mappings);
+        SC2(N_MUNMAP,a,4*4096); SC2(N_MUNMAP,b,4096);
+        memset(&mi,0,sizeof mi); vmo_get_info(R,&mi); checkv(mi.mappings==0,"none after munmap",(i64)mi.mappings);
+    }
+    i64 rr=vmo_handle_duplicate(R,VMO_RIGHT_READ);
+    err(vmo_op_range(rr,VMO_OP_ZERO,0,4096),V_EACCES,"without Write -> EACCES");
+    vmo_handle_close(rr); vmo_handle_close(R);
+}
+#else
+static void test_vmo_children(void){}
+#endif
+
+#ifdef HAVE_VMO_H
+static u8 vf_data[12345];
+static int vf_matches(const volatile u8* p,u64 off,u64 n){ for(u64 i=0;i<n;i++) if(p[i]!=vf_data[off+i]) return 0; return 1; }
+static void test_vmo_files(void){
+    section("file VMOs");
+    for(u64 i=0;i<sizeof vf_data;i++) vf_data[i]=(u8)((i*7+3)&255);
+    if(put_file("/vmofile.bin",(const char*)vf_data,sizeof vf_data)!=0||put_file("/vmofile2.bin",(const char*)vf_data,sizeof vf_data)!=0){
+        sw("  note: root not writable, skipping\n"); return;
+    }
+    i64 fd=t_open("/vmofile.bin",O_RDONLY,0); checkv(fd>=0,"open a file on ext4",fd);
+    i64 v=vmo_from_fd((u64)fd); checkv(v>0,"vmo_from_fd of a regular file",v);
+    if(v<=0) return;
+    vmo_info info; memset(&info,0,sizeof info); vmo_get_info(v,&info);
+    checkv((info.flags&VMO_INFO_FILE)&&info.size==sizeof vf_data,"its info: a file's pages, the file's size",(i64)info.size);
+    checkv(info.rights==(VMO_RIGHT_READ|VMO_RIGHT_MAP|VMO_RIGHT_EXECUTE|VMO_RIGHT_DUPLICATE|VMO_RIGHT_TRANSFER),"read-only rights, with Execute",info.rights);
+    static u8 buf[12345+100];
+    memset(buf,0,sizeof buf);
+    checkv(vmo_read(v,buf,sizeof buf,0)==(i64)sizeof vf_data,"vmo_read stops at the file's end",0);
+    check(vf_matches(buf,0,sizeof vf_data),"and reads the file's bytes");
+    err(vmo_write(v,"x",1,0),V_EACCES,"writing it -> EACCES");
+    err(vmo_set_size(v,4096),V_EACCES,"resizing it -> EACCES");
+    err(vmo_op_range(v,VMO_OP_ZERO,0,4096),V_EACCES,"zeroing it -> EACCES");
+    err(vmo_map(v,0,0,4096,VMO_PROT_READ|VMO_PROT_WRITE,0),V_EACCES,"mapping it writable -> EACCES");
+    i64 m=vmo_map(v,0,0,4*4096,VMO_PROT_READ|VMO_PROT_EXEC,0); checkv(m>0,"mapping it readable and executable",m);
+    if(m>0){
+        const volatile u8* p=(const volatile u8*)m;
+        check(vf_matches(p,0,sizeof vf_data),"the mapping is the file");
+        int z=1; for(u64 i=sizeof vf_data;i<4*4096;i++) if(p[i]) z=0;
+        check(z,"past its end, zeros");
+        err(SC3(N_MPROTECT,m,4096,PROT_R|PROT_W),V_EACCES,"mprotect cannot make it writable -> EACCES");
+        SC2(N_MUNMAP,m,4*4096);
+    }
+    t_close(fd);
+    // pages nobody read yet are read from the disk when a mapping touches them
+    fd=t_open("/vmofile2.bin",O_RDONLY,0);
+    i64 v2=vmo_from_fd((u64)fd); t_close(fd);
+    checkv(v2>0,"a second file's VMO, its fd closed at once",v2);
+    if(v2>0){
+        i64 m2=vmo_map(v2,0,0,4*4096,VMO_PROT_READ,0);
+        check(m2>0&&vf_matches((const volatile u8*)m2+2*4096,2*4096,sizeof vf_data-2*4096)&&vf_matches((const volatile u8*)m2,0,4096),"a mapping reads untouched pages from the disk");
+        // a snapshot: a private, writable copy
+        i64 c=vmo_create_child(v2,VMO_CHILD_SNAPSHOT,0,4*4096); checkv(c>0,"a snapshot of a file's VMO",c);
+        if(c>0){
+            ok(vmo_write(c,"XYZ",3,5000),"writing the snapshot");
+            memset(buf,0,16); vmo_read(c,buf,3,5000);
+            check(smemcmp(buf,"XYZ",3)==0,"the snapshot has it");
+            memset(buf,0,16); vmo_read(v2,buf,3,5000);
+            check(vf_matches(buf,5000,3),"the file's VMO does not");
+            i64 cm=vmo_map(c,0,0,3*4096,VMO_PROT_READ|VMO_PROT_WRITE,0);
+            if(cm>0){
+                volatile u8* q=(volatile u8*)cm;
+                check(q[5000]=='X'&&vf_matches(q+8192,8192,100),"its mapping shows the copy and the file");
+                q[100]=0xEE;
+                SC2(N_MUNMAP,cm,3*4096);
+            }
+            i64 h=t_open("/vmofile2.bin",O_RDONLY,0); memset(buf,0,16); SC3(N_SEEK,h,100,SEEK_SET); t_read(h,buf,1); SC3(N_SEEK,h,5000,SEEK_SET); t_read(h,buf+1,3); t_close(h);
+            check(buf[0]==vf_data[100]&&vf_matches(buf+1,5000,3),"the file on disk is unchanged");
+            vmo_handle_close(c);
+        }
+        if(m2>0) SC2(N_MUNMAP,m2,4*4096);
+        vmo_handle_close(v2);
+    }
+    fd=t_open("/vmofile.bin",O_WRONLY,0);
+    err(vmo_from_fd((u64)fd),V_EACCES,"a file open only for writing -> EACCES");
+    t_close(fd);
+    fd=t_open("/bin/login",O_RDONLY,0);
+    i64 vi=vmo_from_fd((u64)fd); t_close(fd);
+    memset(buf,0,8);
+    check(vi>0&&vmo_read(vi,buf,4,0)==4&&buf[0]==0x7f&&buf[1]=='E'&&buf[2]=='L'&&buf[3]=='F',"an initrd program's VMO starts with its ELF header");
+    if(vi>0) vmo_handle_close(vi);
+    {   // one object per file; the file's writes reach it (step 4 stage 3)
+        i64 f1=t_open("/vmofile.bin",O_RDONLY,0), w1=vmo_from_fd((u64)f1);
+        i64 m1=vmo_map(w1,0,0,4*4096,VMO_PROT_READ,0);
+        volatile u8* p=(volatile u8*)m1; u8 first=m1>0?p[0]:0;
+        i64 f2=t_open("/vmofile.bin",O_RDONLY,0), w2=vmo_from_fd((u64)f2);
+        vmo_info i2; memset(&i2,0,sizeof i2); vmo_get_info(w2,&i2);
+        checkv(m1>0&&first==vf_data[0]&&i2.committed>=4096,"a second VMO of the file is the same pages",(i64)i2.committed);
+        i64 snap=vmo_create_child(w1,VMO_CHILD_SNAPSHOT,0,4*4096);
+        i64 sm=vmo_map(snap,0,0,4096,VMO_PROT_READ,0);
+        u8 old0=sm>0?((volatile u8*)sm)[5]:0;
+        i64 h=t_open("/vmofile.bin",O_WRONLY,0); SC3(N_SEEK,h,5,SEEK_SET); t_write(h,"NEW",3); t_close(h);
+        check(m1>0&&p[5]=='N'&&p[6]=='E'&&p[7]=='W',"a write to the file shows in the VMO's mapping");
+        u8 b3[4]={0}; vmo_read(w2,b3,3,5); check(smemcmp(b3,"NEW",3)==0,"and in vmo_read of the other VMO");
+        check(sm>0&&old0==vf_data[5]&&((volatile u8*)sm)[5]==vf_data[5],"a snapshot's borrowed page keeps the old bytes");
+        i64 mf=t_mmap_file(f1,4*4096,PROT_R,1/*MAP_SHARED*/,0); checkv(mf>0,"mmap MAP_SHARED read-only of the file",mf);
+        if(mf>0){
+            volatile u8* q=(volatile u8*)mf;
+            check(q[5]=='N'&&q[4096]==vf_data[4096],"it reads the file");
+            err(SC3(N_MPROTECT,mf,4096,PROT_R|PROT_W),V_EACCES,"mprotect to writable -> EACCES (fd read-only)");
+            vmo_info i3; memset(&i3,0,sizeof i3); vmo_get_info(w1,&i3);
+            checkv(i3.mappings==2,"it is the file's VMO: two mappings recorded",(i64)i3.mappings);
+            h=t_open("/vmofile.bin",O_WRONLY,0); SC3(N_SEEK,h,4096+1,SEEK_SET); t_write(h,"XY",2); t_close(h);
+            i64 pid=SC0(N_FORK);
+            if(pid==0){ volatile u8* r=(volatile u8*)mf; SC1(N_EXIT,(r[4097]=='X'&&r[4098]=='Y')?0:1); }
+            i64 st=-1; if(pid>0) SC3(N_WAIT,pid,&st,0);
+            checkv(pid>0&&wexit(st)==0&&q[4097]=='X',"later writes reach it, in a forked child too",st);
+            SC2(N_MUNMAP,mf,4*4096);
+        }
+        h=t_open("/vmofile.bin",O_WRONLY|O_APPEND,0); t_write(h,"tail",4); t_close(h);
+        i64 f3=t_open("/vmofile.bin",O_RDONLY,0), w3=vmo_from_fd((u64)f3); t_close(f3);
+        i64 sz=vmo_get_size(w1);
+        checkv(sz==sizeof vf_data+4,"the file grew: its VMO's size follows",(i64)sz);
+        u8 t4[4]={0}; vmo_read(w3,t4,4,sizeof vf_data); check(smemcmp(t4,"tail",4)==0,"and reads the new end");
+        if(sm>0) SC2(N_MUNMAP,sm,4096);
+        if(m1>0) SC2(N_MUNMAP,m1,4*4096);
+        vmo_handle_close(snap); vmo_handle_close(w3); vmo_handle_close(w2); vmo_handle_close(w1); t_close(f1); t_close(f2);
+    }
+    {   // a private file mapping (a snapshot of the file's VMO, step 4b): written, read-only, writable again, forked
+        i64 pf=t_open("/vmofile2.bin",O_RDONLY,0);
+        i64 pm=pf>=0?t_mmap_file(pf,3*4096,PROT_R|PROT_W,MAP_PRIVATE,0):-1;
+        checkv(pm>0,"map a file privately, writable",pm);
+        if(pm>0){
+            volatile u8* q=(volatile u8*)pm;
+            check(vf_matches((const volatile u8*)q,0,3*4096),"it reads the file");
+            q[4096]=0xA5;
+            ok(SC3(N_MPROTECT,pm,3*4096,PROT_R),"mprotect it read-only");
+            ok(SC3(N_MPROTECT,pm,3*4096,PROT_R|PROT_W),"and writable again");
+            q[4096+1]=0x5A; q[2*4096]=0x11;
+            check(q[4096]==0xA5&&q[4097]==0x5A&&q[2*4096]==0x11,"a page it wrote, then made read-only and writable, takes writes");
+            i64 pid=SC0(N_FORK);
+            if(pid==0){ volatile u8* c=(volatile u8*)pm; int good=c[4096]==0xA5&&c[2*4096]==0x11; c[4096]=0x77; c[0]=0x66; SC1(N_EXIT,good?0:1); }
+            i64 st=-1; if(pid>0) SC3(N_WAIT,pid,&st,0);
+            check(pid>0&&wexit(st)==0,"a forked child sees the parent's writes");
+            check(q[4096]==0xA5&&q[0]==vf_data[0],"and its writes stay its own");
+            q[2*4096+1]=0x22;
+            check(q[2*4096+1]==0x22,"the parent writes again after the fork");
+            u8 fb[2]={0}; i64 rf=t_open("/vmofile2.bin",O_RDONLY,0); SC3(N_SEEK,rf,4096,SEEK_SET); t_read(rf,fb,2); t_close(rf);
+            check(fb[0]==vf_data[4096]&&fb[1]==vf_data[4097],"the file is unchanged");
+            SC2(N_MUNMAP,pm,3*4096);
+        }
+        if(pf>=0) t_close(pf);
+    }
+    vmo_handle_close(v);
+    SC1(N_UNLINK,"/vmofile.bin"); SC1(N_UNLINK,"/vmofile2.bin");
+}
+#else
+static void test_vmo_files(void){}
+#endif
+
 // Every register of a program preempted by the timer must come back as it was,
 // whoever ran meanwhile: three processes on one CPU, each with its own values in
 // all fifteen general registers, spinning and checking them.
@@ -2976,6 +3442,9 @@ void _start(void){
     test_thread_fork();      // fork from threads and beside them, their vector registers
     test_many_handles();     // past 1024 handles, the ceiling, RLIMIT_NOFILE
     test_shm();              // MAP_SHARED memory: anonymous, memfd, /dev/shm, /tmp; PROT_NONE
+    test_vmo();              // VMOs and handle rights (plans/objects.md, step 1)
+    test_vmo_children();     // snapshots, slices, commit/decommit/zero (step 2)
+    test_vmo_files();        // a file's pages as a VMO (step 3)
     test_fault_keeps_simd(); // a page fault must not change the program's xmm registers
     test_fd_path();      // P2.1c: fd->path syscall + *at resolve/compose mechanism
     test_modules();      // .idrv driver modules: ModuleList/ModuleLoad, the disk's /drivers

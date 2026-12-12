@@ -444,13 +444,17 @@ public:
   // Pages already mapped (kSharedFrame) that `object` owns: the region holds
   // a reference to it until munmap, exit or exec drops the region.
   // `offset` is where in the object the region starts.
+  // `denyProt`: MemoryProt bits the region may never have (a VMO mapped
+  // through a handle without the right): mprotect refuses them.
   bool mmapAddObjectRegion(uint64_t start, uint64_t length, uint64_t prot, struct MappedObject* object,
-                           uint64_t offset = 0);
+                           uint64_t offset = 0, uint64_t denyProt = 0);
   // True where the address is in an object's region (shared between processes),
   // after making sure its page is there.
   bool mmapTouchShared(uint64_t addr);
   void mmapRemoveRange(uint64_t start, uint64_t length);
-  bool mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot);
+  // 0, or -EACCES (nothing changed) when a region in the range may not have
+  // `prot` (VmaRegion::denyProt).
+  int mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot);
   // Write back the present pages of any writable MAP_SHARED file region that
   // overlaps [start, start+length) to its backing file (msync / pre-munmap
   // flush). No-op for anonymous and read-only/private regions.

@@ -52,6 +52,16 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
         for (;;) {}
     }
     sw("[crtest] shell started\n");
+#ifdef KILL_AFTER_SECONDS
+    // -DKILL_AFTER_SECONDS=N: SIGKILL to the program after N seconds, so the
+    // kernel logs where each of its threads waits ([hang] ... is being killed).
+    if (SC0(N_FORK) == 0) {
+        msleep(KILL_AFTER_SECONDS * 1000);
+        sw("[crtest] killing the shell\n");
+        SC2(N_KILL, child, 9);
+        for (;;) msleep(1000);
+    }
+#endif
     SC1(N_CLOSE, fds[1]);
     static char buf[512];
     for (;;) {

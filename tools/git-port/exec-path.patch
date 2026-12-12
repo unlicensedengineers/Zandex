@@ -1,0 +1,25 @@
+InstantOS has no /proc file system: readlink("/proc/self/exe") is answered
+(from the exec's AT_EXECFN), but /proc/self cannot be walked, so git's
+realpath() of the link fails and RUNTIME_PREFIX finds no install directory
+(an assertion in system_prefix). Read the link first, then resolve what it
+names.
+
+--- a/exec-cmd.c
++++ b/exec-cmd.c
+@@ -92,6 +92,16 @@
+  */
+ static int git_get_exec_path_procfs(struct strbuf *buf)
+ {
++	char target[4096];
++	ssize_t len = readlink(PROCFS_EXECUTABLE_PATH, target, sizeof(target) - 1);
++	if (len > 0 && target[0] == '/') {
++		target[len] = '\0';
++		if (strbuf_realpath(buf, target, 0)) {
++			trace_printf("trace: resolved executable path from procfs: %s\n",
++				     buf->buf);
++			return 0;
++		}
++	}
+ 	if (strbuf_realpath(buf, PROCFS_EXECUTABLE_PATH, 0)) {
+ 		trace_printf(
+ 			"trace: resolved executable path from procfs: %s\n",

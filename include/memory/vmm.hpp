@@ -41,6 +41,17 @@ static constexpr uint64_t kCowPage = 1ULL << 10;
 // out while still in use -> reused -> arbitrary memory corruption).
 static constexpr uint64_t kSharedFrame = 1ULL << 11;
 
+// Software PTE bit (52, ignored by the MMU) on a kSharedFrame leaf: a VMO
+// snapshot's page borrowed from an ancestor, mapped read-only; a write makes
+// the snapshot's own copy (plans/objects.md, step 4 stage 2). mprotect keeps
+// such a leaf read-only.
+static constexpr uint64_t kBorrowedFrame = 1ULL << 52;
+
+// Software PTE bit (53) on a kSharedFrame leaf of a private mapping's object
+// (a private file mapping's snapshot, step 4b): fork never copies it (the
+// child's region gets a snapshot of its own) and mprotect keeps it.
+static constexpr uint64_t kPrivateObject = 1ULL << 53;
+
 struct PageTable {
     uint64_t entries[512];
 } __attribute__((aligned(4096)));
@@ -73,6 +84,14 @@ public:
     static uint64_t VirtualToPhysical(uint64_t virtualAddr);
     static uint64_t VirtualToPhysicalIn(PageTable* pml4, uint64_t virtualAddr);
     static uint64_t LeafEntryIn(PageTable* pml4, uint64_t virtualAddr);   // 4 KiB PTE or 0
+    // Clears the 4 KiB leaf at `virtualAddr` if it maps `physAddr` with every
+    // bit of `mustHave`, without flushing any TLB (the caller shoots down
+    // afterwards) and without allocating or cloning tables. True if cleared.
+    static bool ClearLeafIfMaps(PageTable* pml4, uint64_t virtualAddr, uint64_t physAddr, uint64_t mustHave);
+    // Makes the 4 KiB leaf at `virtualAddr`, if it maps `physAddr`, read-only
+    // and borrowed (kSharedFrame | kBorrowedFrame), without flushing. True if
+    // it maps it (changed now or before): the caller shoots it down.
+    static bool BorrowLeafIfMaps(PageTable* pml4, uint64_t virtualAddr, uint64_t physAddr);
     // The first address in [virtualAddr, end) that something maps, or `end`:
     // skips what no table covers, so a sparse range costs what is in it.
     static uint64_t NextMappedIn(PageTable* pml4, uint64_t virtualAddr, uint64_t end);

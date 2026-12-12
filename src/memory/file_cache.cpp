@@ -1,4 +1,5 @@
 #include <memory/file_cache.hpp>
+#include <memory/shared_pages.hpp>
 
 #include <common/spinlock.hpp>
 #include <common/string.hpp>
@@ -242,13 +243,18 @@ bool FileCache::fill(VNode* node, uint64_t page, uint64_t filePages) {
 }
 
 void FileCache::invalidate(FileSystem* fs, uint64_t inode, uint64_t from, uint64_t length) {
-    const uint32_t bucket = bucketOf(fs, inode);
-    IrqSpinlockGuard guard(gLock);
-    gChanges[bucket]++;
-    File* f = findFile(bucket, fs, inode);
-    if (!f || length == 0) return;
-    const uint64_t last = length == ~0ULL || from + length < from ? ~0ULL : (from + length - 1) / kPage;
-    dropPages(f, from / kPage, last, ~0ULL, [](uint64_t) { return true; });
+    if (length == 0) return;
+    {
+        const uint32_t bucket = bucketOf(fs, inode);
+        IrqSpinlockGuard guard(gLock);
+        gChanges[bucket]++;
+        if (File* f = findFile(bucket, fs, inode)) {
+            const uint64_t last = length == ~0ULL || from + length < from ? ~0ULL : (from + length - 1) / kPage;
+            dropPages(f, from / kPage, last, ~0ULL, [](uint64_t) { return true; });
+        }
+    }
+    // The file's VMO (if any) lets go of those pages too, and its mappings.
+    SharedPages::fileChanged(fs, inode, from, length);
 }
 
 uint64_t FileCache::reclaim(uint64_t pages) {

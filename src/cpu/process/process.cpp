@@ -5,6 +5,7 @@
 #include <memory/heap.hpp>
 #include <memory/vmm.hpp>
 #include <memory/file_cache.hpp>
+#include <memory/shared_pages.hpp>
 #include <memory/pmm.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <cpu/syscall/syscall.hpp>
@@ -44,8 +45,47 @@ struct VmaRegion {
     uint64_t fileLength;    // bytes from fileOffset sourced from the file (EOF clamp)
     bool shared;            // MAP_SHARED (write back) vs MAP_PRIVATE (copy)
     MappedObject* object;   // pages owned by this object (referenced), or nullptr
+    uint64_t denyProt;      // MemoryProt bits it may never get (a VMO handle's missing rights)
     VmaRegion* next;
+    // With an object: the address space it is in and its links in the
+    // object's list of mappings (MappedObject::linkMapping).
+    ProcessSharedState* space;
+    VmaRegion* objPrev;
+    VmaRegion* objNext;
 };
+
+void MappedObject::linkMapping(VmaRegion* region) {
+    SpinlockGuard guard(mappingLock);
+    region->objPrev = nullptr;
+    region->objNext = mappingHead;
+    if (mappingHead) mappingHead->objPrev = region;
+    mappingHead = region;
+    __atomic_add_fetch(&mappings_, 1, __ATOMIC_RELAXED);
+}
+
+void MappedObject::unlinkMapping(VmaRegion* region) {
+    SpinlockGuard guard(mappingLock);
+    if (region->objPrev) {
+        region->objPrev->objNext = region->objNext;
+    } else if (mappingHead == region) {
+        mappingHead = region->objNext;
+    } else {
+        return;   // not on the list
+    }
+    if (region->objNext) region->objNext->objPrev = region->objPrev;
+    region->objPrev = region->objNext = nullptr;
+    __atomic_sub_fetch(&mappings_, 1, __ATOMIC_RELAXED);
+}
+
+
+namespace {
+// A region gets its object: a reference and a place in its list of mappings.
+void attachObject(VmaRegion* region, ProcessSharedState* space) {
+    region->space = space;
+    region->object->retain();
+    region->object->linkMapping(region);
+}
+}
 
 struct ProcessSharedState {
     MmLock mmLock;   // its regions and page-table entries (see MmLock)
@@ -62,6 +102,67 @@ struct ProcessSharedState {
     ProcessSharedState()
         : pageTable(nullptr), mmapBase(0x0000600000000000UL), refCount(1), vmaList(nullptr), vmaHint(nullptr) {}
 };
+
+int MappedObject::faultMap(uint64_t offset, bool write, PageTable* pml4, uint64_t va, uint64_t flags) {
+    (void)write;
+    if (flags & kFaultAroundOnly) return 0;
+    const uint64_t frame = faultPage(offset);
+    if (!frame) {
+        return 0;
+    }
+    VMM::MapPageInto(pml4, va, frame, flags | kSharedFrame);
+    return 1;
+}
+
+void MappedObject::forEachMapping(void (*fn)(void*, PageTable*, uint64_t, uint64_t, uint64_t), void* context) {
+    SpinlockGuard guard(mappingLock);
+    for (VmaRegion* r = mappingHead; r; r = r->objNext) {
+        if (r->space) fn(context, r->space->pageTable, r->start, r->end, r->fileOffset);
+    }
+}
+
+bool MappedObject::clearMappingsOf(uint64_t offset, uint64_t frame, uint64_t mustHave, PageTable** pml4s,
+                                   uint64_t* vas, uint32_t cap, uint32_t* count) {
+    bool more = false;
+    *count = 0;
+    SpinlockGuard guard(mappingLock);
+    for (VmaRegion* r = mappingHead; r; r = r->objNext) {
+        const uint64_t length = r->end - r->start;
+        if (offset < r->fileOffset || offset - r->fileOffset >= length || !r->space) continue;
+        if (*count == cap) {
+            more = true;
+            break;
+        }
+        const uint64_t va = r->start + (offset - r->fileOffset);
+        PageTable* pml4 = r->space->pageTable;
+        if (VMM::ClearLeafIfMaps(pml4, va, frame, mustHave)) {
+            pml4s[*count] = pml4;
+            vas[*count] = va;
+            (*count)++;
+        }
+    }
+    return more;
+}
+
+void MappedObject::unmapPageEverywhere(uint64_t offset, uint64_t frame, uint64_t mustHave) {
+    // Cleared under the object's page lock (no fault maps the old frame after
+    // it) and the list's; shot down after both are let go (a spinlock's
+    // waiters do not answer shootdowns). In passes of up to 32.
+    PageTable* pml4s[32];
+    uint64_t vas[32];
+    for (;;) {
+        uint32_t count = 0;
+        lockPages();
+        const bool more = clearMappingsOf(offset, frame, mustHave, pml4s, vas, 32, &count);
+        unlockPages();
+        for (uint32_t i = 0; i < count; i++) {
+            TLB::shootdown(pml4s[i], vas[i], 1);
+        }
+        if (!more) break;
+    }
+    PMM::FreeFrame(frame);
+}
+
 
 namespace {
 constexpr uint32_t kDefaultFileRights = HandleRightRead | HandleRightWrite | HandleRightDuplicate;
@@ -154,6 +255,11 @@ void releaseSharedState(ProcessSharedState* state) {
     if (state->pageTable) {
         for (VmaRegion* r = state->vmaList; r; r = r->next) {
             vmaWritebackRegion(state->pageTable, r);
+            // Off its object's list before the tables go: unmapPageEverywhere
+            // walks the tables of every region on it.
+            if (r->object) {
+                r->object->unlinkMapping(r);
+            }
         }
         VMM::FreeAddressSpace(state->pageTable);
     }
@@ -166,6 +272,7 @@ void releaseSharedState(ProcessSharedState* state) {
             VFS::get().close(v->file);
         }
         if (v->object) {
+            v->object->unlinkMapping(v);
             v->object->release();
         }
         delete v;
@@ -676,7 +783,10 @@ bool Process::cloneAddressSpaceFrom(Process* parent) {
                     // already a shared COW page from an earlier fork generation.
                     const bool cowShare = (flags & ReadWrite) || (flags & kCowPage);
 
-                    if (flags & kSharedFrame) {
+                    if ((flags & kSharedFrame) && (flags & (kBorrowedFrame | kPrivateObject))) {
+                        // A VMO snapshot's borrowed page: the child faults it
+                        // in again (and is then found when the borrow ends).
+                    } else if (flags & kSharedFrame) {
                         // IPC shared memory or the framebuffer BAR: shared writable
                         // across fork, owned by its manager (or MMIO). Never COW or
                         // refcount it here -- teardown must not free it either.
@@ -813,6 +923,26 @@ uint64_t vmaPageFlags(uint64_t prot) {
     return flags;
 }
 
+// An object region's page flags: a private one's pages are marked so fork
+// leaves them to the child's own snapshot.
+uint64_t objectPageFlags(const VmaRegion* region) {
+    return vmaPageFlags(region->prot) | (region->shared ? 0 : kPrivateObject);
+}
+
+// After a read fault on a private object region: up to 15 pages after it
+// that the object can give without making or reading one (file pages in
+// memory) are mapped too, as the file path does.
+void objectFaultAround(VmaRegion* region, PageTable* pml4, uint64_t va) {
+    if (region->shared) return;
+    for (uint64_t at = va + 0x1000, n = 0; at < region->end && n < 15; at += 0x1000, n++) {
+        if (VMM::VirtualToPhysicalIn(pml4, at)) continue;
+        if (region->object->faultMap(region->fileOffset + (at - region->start), false, pml4, at,
+                                     objectPageFlags(region) | MappedObject::kFaultAroundOnly) <= 0) {
+            break;
+        }
+    }
+}
+
 // Ensure no region straddles `addr`: if one does, split it in two at `addr`.
 bool vmaSplitAt(VmaRegion*& list, uint64_t addr) {
     for (VmaRegion* r = list; r; r = r->next) {
@@ -826,8 +956,9 @@ bool vmaSplitAt(VmaRegion*& list, uint64_t addr) {
             tail->file = r->file;
             tail->shared = r->shared;
             tail->object = r->object;
+            tail->denyProt = r->denyProt;
             if (tail->object) {
-                tail->object->retain();
+                attachObject(tail, r->space);
             }
             // The file window splits at `delta`: the tail starts that far in.
             tail->fileOffset = r->fileOffset + delta;
@@ -908,6 +1039,23 @@ bool Process::mmapAddFileRegion(uint64_t start, uint64_t length, uint64_t prot,
     if (file) {
         VFS::get().retain(file);   // the region owns a reference until dropped
     }
+    // A private mapping of a file the FileCache keeps (shared libraries,
+    // programs): a snapshot of the file's object (plans/objects.md step 4b),
+    // which borrows the file's pages until written; fork gives the child a
+    // strict snapshot of it.
+    if (file && !shared && FileCache::caches(file->getNode()) && (fileOffset & 0xFFF) == 0) {
+        if (SharedPages* filePages = SharedPages::forFile(file)) {
+            // From the file's start, as a region's fileOffset is its offset into
+            // the object.
+            SharedPages* snapshot = SharedPages::createChild(filePages, 0, fileOffset + length);
+            filePages->releaseFile();   // the snapshot holds it now
+            if (snapshot) {
+                node->object = snapshot;
+                attachObject(node, sharedState);
+                snapshot->releaseFile();   // the region's mapping keeps it
+            }
+        }
+    }
 
     // Insert keeping the list sorted by start address.
     VmaRegion** link = &sharedState->vmaList;
@@ -922,7 +1070,7 @@ bool Process::mmapAddFileRegion(uint64_t start, uint64_t length, uint64_t prot,
 // A region whose pages the caller has mapped already (kSharedFrame) and
 // `object` owns; the region keeps a reference to it until it is dropped.
 bool Process::mmapAddObjectRegion(uint64_t start, uint64_t length, uint64_t prot, MappedObject* object,
-                                  uint64_t offset) {
+                                  uint64_t offset, uint64_t denyProt) {
     if (!sharedState || length == 0 || !object) {
         return false;
     }
@@ -938,7 +1086,8 @@ bool Process::mmapAddObjectRegion(uint64_t start, uint64_t length, uint64_t prot
     node->shared = true;
     node->object = object;
     node->fileOffset = offset;
-    object->retain();
+    node->denyProt = denyProt;
+    attachObject(node, sharedState);
     VmaRegion** link = &sharedState->vmaList;
     while (*link && (*link)->start < start) {
         link = &(*link)->next;
@@ -969,6 +1118,9 @@ void Process::mmapRemoveRange(uint64_t start, uint64_t length) {
                 r->next = removed;
                 removed = r;
                 sharedState->vmaHint = nullptr;
+                if (r->object) {
+                    r->object->unlinkMapping(r);
+                }
             } else {
                 link = &r->next;
             }
@@ -1004,15 +1156,23 @@ void Process::mmapDiscardRange(uint64_t start, uint64_t length, void (*unmap)(Pa
     }
 }
 
-bool Process::mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot) {
+int Process::mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot) {
     if (!sharedState || length == 0) {
-        return false;
+        return 0;
     }
 
     const uint64_t end = start + length;
     MmLockGuard mm(&sharedState->mmLock);
-    if (!vmaSplitAt(sharedState->vmaList, start)) return false;
-    if (!vmaSplitAt(sharedState->vmaList, end)) return false;
+    // Protection 0 is read and write (see MemoryProtection).
+    const uint64_t wanted = prot == 0 ? (MemoryProtRead | MemoryProtWrite)
+                                      : (prot & (MemoryProtRead | MemoryProtWrite | MemoryProtExecute));
+    for (VmaRegion* r = sharedState->vmaList; r && r->start < end; r = r->next) {
+        if (r->end > start && (wanted & r->denyProt)) {
+            return -SysErrAccess;
+        }
+    }
+    if (!vmaSplitAt(sharedState->vmaList, start)) return 0;
+    if (!vmaSplitAt(sharedState->vmaList, end)) return 0;
 
     VmaRegion* before = nullptr;   // the last region that ends at or below the range
     for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
@@ -1027,7 +1187,7 @@ bool Process::mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot) {
     for (VmaRegion* r = before ? before : sharedState->vmaList; r && r->start <= end;) {
         VmaRegion* n = r->next;
         if (n && n->start == r->end && n->prot == r->prot && !r->file && !n->file &&
-            !r->object && !n->object && r->shared == n->shared) {
+            !r->object && !n->object && r->shared == n->shared && r->denyProt == n->denyProt) {
             r->end = n->end;
             r->next = n->next;
             sharedState->vmaHint = nullptr;
@@ -1036,7 +1196,7 @@ bool Process::mmapProtectRange(uint64_t start, uint64_t length, uint64_t prot) {
             r = n;
         }
     }
-    return true;
+    return 0;
 }
 
 void Process::mmapSyncRange(uint64_t start, uint64_t length) {
@@ -1479,22 +1639,36 @@ bool Process::tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode) {
         // a stale TLB entry, goes the usual way).
         if (errCode & kErrWrite) {
             handled = VMM::HandleCowFault(sharedState->pageTable, faultAddr);
+            // A write to a page a VMO snapshot borrowed: its own copy now.
+            if (!handled && (VMM::LeafEntryIn(sharedState->pageTable, va) & (kBorrowedFrame | kPrivateObject))) {
+                VmaRegion* region = findRegion(sharedState, va);
+                if (region && region->object && region->object->faultsWithoutBkl() &&
+                    (vmaPageFlags(region->prot) & ReadWrite)) {
+                    handled = region->object->faultMap(region->fileOffset + (va - region->start), true,
+                                                       sharedState->pageTable, va, objectPageFlags(region)) > 0;
+                }
+            }
         }
     } else if (VmaRegion* region = findRegion(sharedState, va)) {
         PageTable* pageTable = sharedState->pageTable;
         if (region->prot & MemoryProtNone) {
             // a guard page or a reservation: the usual way
-        } else if (VMM::VirtualToPhysicalIn(pageTable, va)) {
-            handled = true;   // another thread's fault mapped it
+        } else if (VMM::VirtualToPhysicalIn(pageTable, va) &&
+                   !((errCode & kErrWrite) && (VMM::LeafEntryIn(pageTable, va) & (kBorrowedFrame | kPrivateObject)))) {
+            handled = true;   // another thread's fault mapped it (a write to a borrowed page goes on)
+        } else if (region->object && VMM::VirtualToPhysicalIn(pageTable, va)) {
+            if (region->object->faultsWithoutBkl() && (vmaPageFlags(region->prot) & ReadWrite)) {
+                handled = region->object->faultMap(region->fileOffset + (va - region->start), true, pageTable, va,
+                                                   objectPageFlags(region)) > 0;
+            }
         } else if (!region->file && !region->object) {
             handled = mapAnonymous(sharedState, region, va);
         } else if (region->object) {
             // Shared memory (memfd, /dev/shm, MAP_SHARED|MAP_ANONYMOUS).
             if (region->object->faultsWithoutBkl()) {
-                if (const uint64_t frame = region->object->faultPage(region->fileOffset + (va - region->start))) {
-                    VMM::MapPageInto(pageTable, va, frame, vmaPageFlags(region->prot) | kSharedFrame);
-                    handled = true;
-                }
+                handled = region->object->faultMap(region->fileOffset + (va - region->start), (errCode & kErrWrite) != 0,
+                                                   pageTable, va, objectPageFlags(region)) > 0;
+                if (handled && !(errCode & kErrWrite)) objectFaultAround(region, pageTable, va);
             }
         } else if (!region->shared && FileCache::caches(region->file->getNode())) {
             // A page of a file mapped privately that is in memory already
@@ -1537,18 +1711,34 @@ again:
     if (region->prot & MemoryProtNone) {
         return false;   // a guard page or a reservation
     }
-    // Already backed (e.g. a duplicate fault) -> nothing to do.
+    // Already backed (e.g. a duplicate fault) -> nothing to do, but for a
+    // write to a page a VMO snapshot borrowed (faultMap makes its own copy).
     if (VMM::VirtualToPhysicalIn(sharedState->pageTable, va)) {
-        return true;
+        const uint64_t leaf = VMM::LeafEntryIn(sharedState->pageTable, va);
+        if (!(write && region->object && (leaf & (kBorrowedFrame | kPrivateObject)) && (vmaPageFlags(region->prot) & ReadWrite))) {
+            return true;
+        }
     }
     // An object gives its own pages (or none: one mapped whole when it was
     // made), never a place for an anonymous frame.
     if (region->object) {
-        const uint64_t shared = region->object->faultPage(region->fileOffset + (va - region->start));
+        const uint64_t at = region->fileOffset + (va - region->start);
+        const int shared = region->object->faultMap(at, write, sharedState->pageTable, va, objectPageFlags(region));
         if (!shared) {
+            // A file's VMO: the page is read first, without the address
+            // space's lock (the big kernel lock may go too), then found again.
+            if (fills++ < 3) {
+                MappedObject* object = region->object;
+                object->retain();
+                mm.drop();
+                const bool filled = object->fill(at);
+                object->release();
+                mm.take();
+                if (filled) goto again;
+            }
             return false;
         }
-        VMM::MapPageInto(sharedState->pageTable, va, shared, vmaPageFlags(region->prot) | kSharedFrame);
+        if (!write) objectFaultAround(region, sharedState->pageTable, va);
         return true;
     }
 
@@ -1650,11 +1840,28 @@ bool Process::mmapCloneRegionsFrom(const Process* parent) {
             VFS::get().close(old->file);
         }
         if (old->object) {
+            old->object->unlinkMapping(old);
             old->object->release();
         }
         delete old;
     }
     sharedState->vmaHint = nullptr;
+    // Private mappings' objects: the child gets a snapshot of each, one per
+    // object however many regions (split pieces) share it.
+    struct Pair {
+        SharedPages* from;
+        SharedPages* to;
+    };
+    Pair* pairs = nullptr;
+    uint32_t pairCount = 0, pairRoom = 0;
+    struct DropPairs {
+        Pair*& pairs;
+        uint32_t& count;
+        ~DropPairs() {
+            for (uint32_t i = 0; i < count; i++) pairs[i].to->releaseFile();   // the regions keep them
+            if (pairs) kfree(pairs);
+        }
+    } dropPairs{pairs, pairCount};
     VmaRegion** link = &sharedState->vmaList;
     for (VmaRegion* r = parent->sharedState->vmaList; r; r = r->next) {
         VmaRegion* copy = new VmaRegion{};
@@ -1669,12 +1876,46 @@ bool Process::mmapCloneRegionsFrom(const Process* parent) {
         copy->fileLength = r->fileLength;
         copy->shared = r->shared;
         copy->object = r->object;
+        copy->denyProt = r->denyProt;
         copy->next = nullptr;
         if (copy->file) {
             VFS::get().retain(copy->file);
         }
+        if (copy->object && !copy->shared) {
+            auto* from = static_cast<SharedPages*>(r->object);
+            SharedPages* to = nullptr;
+            for (uint32_t i = 0; i < pairCount && !to; i++) {
+                if (pairs[i].from == from) to = pairs[i].to;
+            }
+            if (!to) {
+                if (pairCount == pairRoom) {
+                    const uint32_t room = pairRoom ? pairRoom * 2 : 16;
+                    auto* grown = static_cast<Pair*>(kmalloc(room * sizeof(Pair)));
+                    if (!grown) {
+                        copy->object = nullptr;
+                        if (copy->file) VFS::get().close(copy->file);
+                        delete copy;
+                        return false;
+                    }
+                    for (uint32_t i = 0; i < pairCount; i++) grown[i] = pairs[i];
+                    if (pairs) kfree(pairs);
+                    pairs = grown;
+                    pairRoom = room;
+                }
+                to = SharedPages::forkCopy(from);
+                if (!to) {
+                    Cereal::get().write("[fork] no snapshot for a private mapping (too deep or no memory)\n");
+                    copy->object = nullptr;
+                    if (copy->file) VFS::get().close(copy->file);
+                    delete copy;
+                    return false;
+                }
+                pairs[pairCount++] = {from, to};
+            }
+            copy->object = to;
+        }
         if (copy->object) {
-            copy->object->retain();
+            attachObject(copy, sharedState);
         }
         *link = copy;
         link = &copy->next;
@@ -1726,6 +1967,10 @@ bool Process::replaceImageFrom(Process* image) {
     image->userStackSize = oldUserStackSize;
     image->userStack = oldUserStack;
     image->userStackHeapBacked = oldUserStackHeapBacked;
+    // Each region names the address space it belongs to (mapping records):
+    // the lists changed hands, so do their regions.
+    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) r->space = sharedState;
+    for (VmaRegion* r = image->sharedState->vmaList; r; r = r->next) r->space = image->sharedState;
 
     context.cr3 = reinterpret_cast<uint64_t>(sharedState->pageTable) & ADDR_MASK;
     context.xstate = reinterpret_cast<uint64_t>(fpuState);

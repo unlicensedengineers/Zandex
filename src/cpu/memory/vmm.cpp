@@ -334,8 +334,14 @@ bool protectLeaf(PageTable* pml4, uint64_t virtualAddr, uint64_t flags) {
     uint64_t pti = (virtualAddr >> 12) & 0x1FF;
     if (!(pt->entries[pti] & Present)) return false;
 
-    const uint64_t phys = pt->entries[pti] & ADDR_MASK;
-    pt->entries[pti] = phys | (flags & ~ADDR_MASK) | Present;
+    const uint64_t old = pt->entries[pti];
+    const uint64_t phys = old & ADDR_MASK;
+    // A borrowed page (a VMO snapshot's) stays read-only and borrowed; a
+    // private mapping's own page keeps its marks and takes the protection.
+    const uint64_t keep = ((old & kBorrowedFrame) ? (kBorrowedFrame | kSharedFrame) : 0) |
+                          ((old & kPrivateObject) ? (kPrivateObject | kSharedFrame) : 0);
+    const uint64_t leafFlags = (old & kBorrowedFrame) ? (flags & ~static_cast<uint64_t>(ReadWrite)) : flags;
+    pt->entries[pti] = phys | (leafFlags & ~ADDR_MASK) | keep | Present;
     return true;
 }
 
@@ -827,6 +833,50 @@ bool VMM::PermitsFaultedAccess(PageTable* pml4, uint64_t faultAddr, uint64_t err
         if (!(errCode & kErrUser) && user) return false;   // SMEP
     }
     return true;
+}
+
+bool VMM::ClearLeafIfMaps(PageTable* pml4, uint64_t virtualAddr, uint64_t physAddr, uint64_t mustHave) {
+    if (!pml4) return false;
+    uint64_t entry = pml4->entries[(virtualAddr >> 39) & 0x1FF];
+    if (!(entry & Present)) return false;
+    auto* pdpt = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    entry = pdpt->entries[(virtualAddr >> 30) & 0x1FF];
+    if (!(entry & Present) || (entry & LargePage)) return false;
+    auto* pd = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    entry = pd->entries[(virtualAddr >> 21) & 0x1FF];
+    if (!(entry & Present) || (entry & LargePage)) return false;
+    auto* pt = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    uint64_t* slot = &pt->entries[(virtualAddr >> 12) & 0x1FF];
+    uint64_t leaf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    while ((leaf & Present) && (leaf & ADDR_MASK) == physAddr && (leaf & mustHave) == mustHave) {
+        if (__atomic_compare_exchange_n(slot, &leaf, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VMM::BorrowLeafIfMaps(PageTable* pml4, uint64_t virtualAddr, uint64_t physAddr) {
+    if (!pml4) return false;
+    uint64_t entry = pml4->entries[(virtualAddr >> 39) & 0x1FF];
+    if (!(entry & Present)) return false;
+    auto* pdpt = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    entry = pdpt->entries[(virtualAddr >> 30) & 0x1FF];
+    if (!(entry & Present) || (entry & LargePage)) return false;
+    auto* pd = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    entry = pd->entries[(virtualAddr >> 21) & 0x1FF];
+    if (!(entry & Present) || (entry & LargePage)) return false;
+    auto* pt = reinterpret_cast<PageTable*>(entry & ADDR_MASK);
+    uint64_t* slot = &pt->entries[(virtualAddr >> 12) & 0x1FF];
+    uint64_t leaf = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    while ((leaf & Present) && (leaf & ADDR_MASK) == physAddr) {
+        const uint64_t borrowed = (leaf & ~static_cast<uint64_t>(ReadWrite)) | kSharedFrame | kBorrowedFrame;
+        if (borrowed == leaf ||
+            __atomic_compare_exchange_n(slot, &leaf, borrowed, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void VMM::UnmapPageFrom(PageTable* pml4, uint64_t virtualAddr) {

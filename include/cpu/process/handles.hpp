@@ -18,7 +18,8 @@ enum class HandleType : uint16_t {
   Font,
   Pipe,
   Socket,
-  Audio      // an audio device's stream (the Audio syscall)
+  Audio,     // an audio device's stream (the Audio syscall)
+  Vmo        // a virtual memory object (memory/vmo.hpp)
 };
 
 enum HandleRights : uint32_t {
@@ -29,7 +30,10 @@ enum HandleRights : uint32_t {
   HandleRightSignal = 1 << 3,
   HandleRightWait = 1 << 4,
   HandleRightControl = 1 << 5,
-  HandleRightDuplicate = 1 << 6
+  HandleRightDuplicate = 1 << 6,
+  HandleRightTransfer = 1 << 7,   // may be sent to another process
+  HandleRightExecute = 1 << 8,    // may be mapped executable
+  HandleRightResize = 1 << 9      // its size may change
 };
 
 using HandleRetainFn = void (*)(void* object);

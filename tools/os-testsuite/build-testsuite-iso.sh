@@ -31,8 +31,14 @@ compile_freestanding() { # <src> <out>
   local src="$1" out="$2"
   # RUNNER_EXTRA_CFLAGS lets callers tune the build, e.g. -DSOAK_MB=1024 for the
   # dedicated large-RAM soak boot.
+  # clang's own freestanding headers and ilibcxx's <instantos/...> (vmo.h);
+  # a compiler without -print-resource-dir (the GCC cross) builds without them.
+  local inc=() resdir
+  if resdir="$("$CC" -print-resource-dir 2>/dev/null)" && [ -d "$resdir/include" ]; then
+    inc=(-isystem "$resdir/include" -I"$ROOT/outside/iUserApps/outside/ilibcxx/include")
+  fi
   "$CC" $CC_TARGET_FLAG -ffreestanding -fPIE -fno-stack-protector \
-    -nostdinc -O1 ${RUNNER_EXTRA_CFLAGS:-} -c "$src" -o "$out.o"
+    -nostdinc "${inc[@]}" -O1 ${RUNNER_EXTRA_CFLAGS:-} -c "$src" -o "$out.o"
   "$LD" --gc-sections --build-id=none --hash-style=sysv -z max-page-size=0x1000 \
     -pie -e _start --dynamic-linker /lib/ld-instantos.so -o "$out" "$out.o"
 }
