@@ -633,6 +633,13 @@ bool AHCIController::initialize() {
     Console::get().log("[AHCI] HBA Capabilities: 0x{}", hba->cap);
     Console::get().log("[AHCI] Number of ports: {}", ((hba->cap >> 0) & 0x1F) + 1);
 
+    // Not an AHCI register block (nothing behind the BAR, or a controller that
+    // only claims to be one): leave it alone.
+    if (hba->vs == 0 || hba->vs == 0xFFFFFFFFu || hba->cap == 0xFFFFFFFFu) {
+        Console::get().log("[AHCI] No AHCI registers at this controller; skipped");
+        return false;
+    }
+
     uint32_t pi = hba->pi;
     Console::get().log("[AHCI] Port Implemented register: 0x{}", pi);
 
