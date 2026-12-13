@@ -132,7 +132,7 @@ The kernel's log goes to `serial.log`. Both scripts pass `-no-reboot -no-shutdow
 
 ## Licence
 
-Zandex's own code is released into the public domain under [the Unlicense](LICENSE): copy, change, publish, sell or build on it, for anything. The ports and bundled projects below keep their own licences.
+Zandex is free software under [the GNU General Public License, version 2](LICENSE): copy, change, share and sell it, as long as what you pass on comes with its source under the same licence. GPL-2 lets the kernel carry drivers from Linux. The ports and bundled projects below keep their own licences.
 
 ## Credits
 
