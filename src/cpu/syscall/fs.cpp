@@ -1,3 +1,5 @@
+#include <abi/dir.hpp>
+#include <abi/task.hpp>
 #include <cpu/klock.hpp>
 #include <cpu/syscall/unix_socket.hpp>
 #include <graphics/intel_gen9_drm.hpp>
@@ -475,6 +477,18 @@ bool makeAbsolutePathImpl(const char* path, char* out) {
 PathCopyStatus copyUserPathDetailed(uint64_t path, char* pathname, bool* requiresDirectory = nullptr) {
     if (requiresDirectory) {
         *requiresDirectory = false;
+    }
+    // A path the native directory calls resolved (abi/dir.cpp, through
+    // Syscall::abiFileCall): a kernel buffer, already absolute.
+    if (Process* p = Scheduler::get().getCurrentProcess()) {
+        for (const char* k : p->abiKernelPaths) {
+            if (k && path == reinterpret_cast<uint64_t>(k)) {
+                strncpy(pathname, k, 255);
+                pathname[255] = '\0';
+                if (requiresDirectory) *requiresDirectory = rawPathRequiresDirectory(k);
+                return PathCopyStatus::Ok;
+            }
+        }
     }
     if (!Syscall::isValidUserPointer(path, 1)) {
         return PathCopyStatus::Invalid;
@@ -2528,6 +2542,67 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
     }
 }
 
+// Native pseudo-terminals (abi/abi.hpp PtyCreate/PtyControl): what the
+// terminal did with /dev/ptmx, ioctl and kill.
+uint64_t Syscall::abiPty(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current) return syscall_error(SysErrInvalid);
+    if (op == 0) {   // create: a1 = uint64_t[2] for the master and the slave
+        const uint64_t master = openPtyMaster(current, kOpenReadWrite | kOpenCloseOnExec);
+        if (static_cast<int64_t>(master) < 0) return master;
+        HandleEntry* entry = current->getHandle(master);
+        auto* fd = entry ? reinterpret_cast<FileDescriptor*>(entry->object) : nullptr;
+        PtyDevice* dev = fd ? ptyDeviceFromMasterNode(fd->getNode()) : nullptr;
+        const uint64_t slave = dev ? openPtySlave(current, dev->getIndex(), kOpenReadWrite | kOpenCloseOnExec)
+                                   : syscall_error(SysErrInvalid);
+        if (static_cast<int64_t>(slave) < 0) {
+            sys_close(master);
+            return slave;
+        }
+        const uint64_t both[2] = {master, slave};
+        if (!copyToUser(a1, both, sizeof(both))) {
+            sys_close(master);
+            sys_close(slave);
+            return syscall_error(SysErrFault);
+        }
+        return 0;
+    }
+    HandleEntry* entry = current->getHandle(a1);
+    if (!entry || entry->type != HandleType::File || !entry->object) return syscall_error(SysErrBadFile);
+    auto* fd = reinterpret_cast<FileDescriptor*>(entry->object);
+    PtyDevice* dev = ptyDeviceFromMasterNode(fd->getNode());
+    if (!dev) return syscall_error(SysErrInvalid);   // the master only
+    switch (op) {
+    case 1: {   // size: a2 rows, a3 columns
+        KernelWinsize ws{};
+        dev->getWinsize(&ws);
+        ws.ws_row = static_cast<uint16_t>(a2);
+        ws.ws_col = static_cast<uint16_t>(a3);
+        dev->setWinsize(&ws);
+        return 0;
+    }
+    case 2: {   // foreground: a2 a Process handle
+        const uint32_t pid = Abi::processPidOf(current, a2);
+        if (!pid) return syscall_error(SysErrNoProcess);
+        dev->setForegroundPgid(pid);
+        return 0;
+    }
+    case 3: {   // hang up: SIGHUP to the foreground process, as a closed terminal
+        const uint32_t pid = dev->getForegroundPgid();
+        Process* target = pid ? Scheduler::get().getProcessByPID(pid) : nullptr;
+        if (target && target->getState() != ProcessState::Terminated) {
+            const SignalInfo info{SI_KERNEL, 0, 0, 0, 0};
+            target->sendSignal(SIGHUP, &info);
+        }
+        return 0;
+    }
+    case 4:     // its number (the slave is /dev/pts/N for posix programs)
+        return dev->getIndex();
+    default:
+        return syscall_error(SysErrInvalid);
+    }
+}
+
 uint64_t Syscall::sys_ioctl(uint64_t handle, uint64_t request, uint64_t arg) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) {
@@ -3204,6 +3279,47 @@ uint64_t Syscall::sys_seek(uint64_t handle, uint64_t offset, uint64_t whence) {
     return result < 0 ? syscall_error(SysErrPipe) : static_cast<uint64_t>(result);
 }
 
+// The native directory calls (abi/dir.cpp) on a path they resolved: the posix
+// calls' own checks, with the path taken from the kernel.
+uint64_t Syscall::abiFileCall(AbiFileOp op, const char* path, const char* path2, uint64_t a, uint64_t b) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current || !path) return syscall_error(SysErrInvalid);
+    struct Scope {
+        Process* p;
+        ~Scope() { p->abiKernelPaths[0] = p->abiKernelPaths[1] = nullptr; }
+    } scope{current};
+    current->abiKernelPaths[0] = path;
+    current->abiKernelPaths[1] = path2;
+    const uint64_t p1 = reinterpret_cast<uint64_t>(path);
+    switch (op) {
+    case AbiFileOp::Open: return sys_open(p1, a, b);
+    case AbiFileOp::Mkdir: return sys_mkdir(p1, a);
+    case AbiFileOp::Unlink: return sys_unlink(p1);
+    case AbiFileOp::Rmdir: return sys_rmdir(p1);
+    case AbiFileOp::Rename: return path2 ? sys_rename(p1, reinterpret_cast<uint64_t>(path2)) : syscall_error(SysErrInvalid);
+    case AbiFileOp::Stat:
+    case AbiFileOp::Lstat: {
+        if (pathParentDeniesSearch(path)) return syscall_error(SysErrAccess);
+        auto* out = reinterpret_cast<FileStats*>(a);
+        const int r = op == AbiFileOp::Stat ? VFS::get().stat(path, out) : VFS::get().lstat(path, out);
+        return r == 0 ? 0 : missingPathError(path);
+    }
+    case AbiFileOp::Readdir: {
+        if (pathParentDeniesSearch(path)) return syscall_error(SysErrAccess);
+        FileStats stats {};
+        if (VFS::get().stat(path, &stats) != 0) return missingPathError(path);
+        if (stats.type != FileType::Directory) return syscall_error(SysErrNotDirectory);
+        if ((stats.mode & kModeReadBits) == 0) return syscall_error(SysErrAccess);
+        uint64_t readCount = 0;
+        if (VFS::get().readdir(path, reinterpret_cast<::DirEntry*>(a), b, &readCount) != 0) {
+            return syscall_error(SysErrNoEntry);
+        }
+        return readCount;
+    }
+    }
+    return syscall_error(SysErrInvalid);
+}
+
 uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
     char pathname[256];
     uint64_t error = 0;
@@ -3256,6 +3372,20 @@ uint64_t Syscall::sys_readdir(uint64_t path, uint64_t entries, uint64_t count) {
     if (!outEntries) {
         delete[] vfsEntries;
         return syscall_error(SysErrNoMemory);
+    }
+
+    // A native program's "/" holds its namespace's names only (abi/dir.hpp).
+    if (pathEquals(pathname, "/")) {
+        Process* current = Scheduler::get().getCurrentProcess();
+        uint64_t kept = 0;
+        for (uint64_t i = 0; i < readCount; ++i) {
+            if (Abi::rootEntryVisible(current, vfsEntries[i].name)) vfsEntries[kept++] = vfsEntries[i];
+        }
+        readCount = kept;
+        if (readCount == 0) {
+            delete[] vfsEntries;
+            return 0;
+        }
     }
 
     for (uint64_t i = 0; i < readCount; i++) {

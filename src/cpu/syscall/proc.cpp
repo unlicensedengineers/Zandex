@@ -1,3 +1,7 @@
+#include <abi/abi.hpp>
+#include <cpu/cpuid.hpp>
+#include <abi/dir.hpp>
+#include <abi/task.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/process/scheduler.hpp>
@@ -332,6 +336,8 @@ uint64_t Syscall::sys_fork() {
         asm volatile("mov %0, %%cr3" :: "r"(userCR3) : "memory");
         return syscall_error(SysErrNoMemory);
     }
+    child->setAbiKind(parent->abiKind());
+    Abi::namespaceCopy(parent, child);
 
     // Inherit the parent's demand-paged mmap region list (lazy pages fault in
     // per-child; already-faulted pages are shared copy-on-write above).
@@ -759,6 +765,44 @@ uint64_t Syscall::sys_getppid() {
     return current ? current->getParentPID() : 0;
 }
 
+// process_spawn's half (abi/task.cpp): the program loaded as sys_spawn loads
+// it, its parent, handles and the rest left to the caller.
+Process* Abi::loadProgram(uint64_t path, uint64_t argv, uint64_t envp, uint64_t* error) {
+    char pathname[256];
+    if (!Syscall::copyUserString(path, pathname, sizeof(pathname))) {
+        *error = syscall_error(SysErrInvalid);
+        return nullptr;
+    }
+    char absolutePath[256];
+    if (pathname[0] == '\0' || !Syscall::makeAbsolutePath(pathname, absolutePath)) {
+        *error = syscall_error(pathname[0] ? SysErrNameTooLong : SysErrNoEntry);
+        return nullptr;
+    }
+    int argc = 0;
+    const char** kernelArgv = nullptr;
+    if (!copyStringVectorFromUser(argv, &argc, &kernelArgv)) {
+        *error = syscall_error(SysErrInvalid);
+        return nullptr;
+    }
+    int envc = 0;
+    const char** kernelEnvp = nullptr;
+    if (envp && !copyStringVectorFromUser(envp, &envc, &kernelEnvp)) {
+        freeStringVector(kernelArgv, argc);
+        *error = syscall_error(SysErrInvalid);
+        return nullptr;
+    }
+    // With the kernel's address space, as sys_spawn explains.
+    uint64_t callerCR3;
+    asm volatile("mov %%cr3, %0" : "=r"(callerCR3));
+    VMM::SetAddressSpace(VMM::GetKernelAddressSpace());
+    Process* child = ProcessExecutor::loadUserBinaryWithArgs(absolutePath, argc, kernelArgv, envc, kernelEnvp);
+    asm volatile("mov %0, %%cr3" : : "r"(callerCR3) : "memory");
+    freeStringVector(kernelArgv, argc);
+    freeStringVector(kernelEnvp, envc);
+    if (!child) *error = syscall_error(SysErrNoEntry);
+    return child;
+}
+
 uint64_t Syscall::sys_spawn(uint64_t path, uint64_t argv, uint64_t envp) {
     char pathname[256];
     if (!copyUserString(path, pathname, sizeof(pathname))) {
@@ -1081,6 +1125,53 @@ uint64_t Syscall::sys_thread_clone(uint64_t entry, uint64_t userStack) {
     return static_cast<uint64_t>(thread->getPID());
 }
 
+uint64_t Syscall::linuxCloneThread(uint64_t newStack, uint64_t fsBase) {
+    Process* current = Scheduler::get().getCurrentProcess();
+    if (!current || newStack == 0) {
+        return syscall_error(SysErrInvalid);
+    }
+    Process* thread = new Process(Scheduler::get().allocatePID(), current, Process::kNoUserStack);
+    if (!thread || !thread->getPageTable() || !thread->getKernelStack()) {
+        delete thread;
+        return syscall_error(SysErrNoMemory);
+    }
+    auto* object = new ThreadObject();
+    if (!object) {
+        delete thread;
+        return syscall_error(SysErrNoMemory);
+    }
+    object->tid = thread->getPID();
+    object->refCount = 1;
+    object->completed = false;
+    object->exitCode = 0;
+    object->process = thread;
+
+    thread->setThreadObject(object);
+    thread->setParentPID(current->getPID());
+    thread->setUID(current->getUID());
+    thread->setGID(current->getGID());
+    thread->setSessionID(current->getSessionID());
+    thread->setPriority(current->getPriority());
+    thread->setCpuAffinity(current->getCpuAffinity());
+    thread->setCwd(current->getCwd());
+    thread->setName(current->getName());
+    thread->setExePath(current->getExePath());
+    thread->setUserStack(newStack);
+    thread->getSignalHandler()->blocked = current->getSignalHandler()->blocked;
+    if (current->userFpuState && thread->userFpuState) {
+        memcpy(thread->userFpuState, current->userFpuState, CPU::extendedStateSize());
+    }
+
+    // As fork's child: every register the caller had, rax 0, its own stack.
+    ProcessContext ctx = *current->getContext();
+    ctx.rsp = newStack;
+    thread->setUserFsBase(fsBase);
+    thread->setupForkResume(ctx, fsBase);
+    thread->setState(ProcessState::Ready);
+    Scheduler::get().addProcess(thread);
+    return static_cast<uint64_t>(thread->getPID());
+}
+
 uint64_t Syscall::sys_thread_exit(uint64_t code) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) {
@@ -1204,7 +1295,9 @@ extern "C" void saveSyscallState(uint64_t* stack) {
     PerCPUData* cpu = getPerCPU();
     const bool parkedDead = cpu->deferredProcess &&
                             cpu->deferredProcess->getState() == ProcessState::Terminated;
-    if (running && !parkedDead && (syscallRunsWithoutBkl(stack[14]) || cpuTimeOfSelf(stack, running))) {
+    // A Linux program's numbers are Linux's (abi/linux.cpp): always locked.
+    if (running && !parkedDead && running->abiKind() != Abi::KindLinux &&
+        (syscallRunsWithoutBkl(stack[14]) || cpuTimeOfSelf(stack, running))) {
         running->syscallUnlocked = true;
         // What KernelLock::enter would have done at the outermost entry.
         Scheduler::get().onKernelEntry();

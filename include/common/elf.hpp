@@ -20,6 +20,7 @@ static constexpr uint16_t MachineX86_64 = 0x3E;
 static constexpr uint32_t ProgramLoad = 1;
 static constexpr uint32_t ProgramDynamic = 2;
 static constexpr uint32_t ProgramInterp = 3;
+static constexpr uint32_t ProgramNote = 4;
 static constexpr uint32_t ProgramPhdr = 6;
 
 static constexpr uint32_t FlagExecute = 1;
@@ -72,6 +73,10 @@ static constexpr uint64_t AuxUid = 11;
 static constexpr uint64_t AuxEuid = 12;
 static constexpr uint64_t AuxGid = 13;
 static constexpr uint64_t AuxEgid = 14;
+static constexpr uint64_t AuxHwcap = 16;
+static constexpr uint64_t AuxClktck = 17;
+static constexpr uint64_t AuxSecure = 23;
+static constexpr uint64_t AuxRandom = 25;
 static constexpr uint64_t AuxExecFn = 31;
 
 struct Header64 {

@@ -1,3 +1,5 @@
+#include <abi/dir.hpp>
+#include <abi/abi.hpp>
 #include <memory/mapped_object.hpp>
 #include <cpu/process/process.hpp>
 #include <memory/mm_lock.hpp>
@@ -98,6 +100,11 @@ struct ProcessSharedState {
     // and a big program has thousands. Cleared whenever a region is freed.
     VmaRegion* vmaHint;
     uint64_t cpuCycles = 0;   // run by all its threads (cpu/stats.hpp)
+    uint8_t abi = 0;          // abi/abi.hpp Kind: posix unless its program says native
+    uint64_t posixSeen[4] = {};   // posix calls already logged for a native process
+    void* abiTask = nullptr;      // abi/task.cpp's Task, with a reference, while it lives
+    void* abiNamespace = nullptr; // abi/dir.cpp's Namespace, owned
+    void* linuxState = nullptr;   // abi/linux.cpp's LinuxState, owned
 
     ProcessSharedState()
         : pageTable(nullptr), mmapBase(0x0000600000000000UL), refCount(1), vmaList(nullptr), vmaHint(nullptr) {}
@@ -249,6 +256,10 @@ void releaseSharedState(ProcessSharedState* state) {
     }
 
     state->handleTable.closeAll();
+    Abi::namespaceRelease(state->abiNamespace);
+    state->abiNamespace = nullptr;
+    Abi::linuxRelease(state->linuxState);
+    state->linuxState = nullptr;
     // Flush dirty MAP_SHARED file mappings while the address space (and its
     // frames) are still live. The region keeps its own reference to the backing
     // file, so it survives handleTable.closeAll() above.
@@ -594,6 +605,10 @@ int Process::openHandleCount() const {
 Process::~Process() {
     if (state == ProcessState::Blocked) schedBlockedChanged(this, false);
     dropFdStash();
+    if (linuxScratch) {
+        kfree(linuxScratch);
+        linuxScratch = nullptr;
+    }
     futexForget(this);
     IPCManager::get().cleanupProcess(this);
     // The compositor's scanout buffers must not stay on screen without it.
@@ -1944,6 +1959,47 @@ bool Process::mmapCloneRegionsFrom(const Process* parent) {
     return true;
 }
 
+uint8_t Process::abiKind() const {
+    return sharedState ? sharedState->abi : 0;
+}
+
+void Process::setAbiKind(uint8_t kind) {
+    if (sharedState) sharedState->abi = kind;
+}
+
+void* Process::abiNamespace() const {
+    return sharedState ? sharedState->abiNamespace : nullptr;
+}
+
+void Process::setAbiNamespace(void* ns) {
+    if (sharedState) sharedState->abiNamespace = ns;
+}
+
+void* Process::linuxState() const {
+    return sharedState ? sharedState->linuxState : nullptr;
+}
+
+void Process::setLinuxState(void* s) {
+    if (sharedState) sharedState->linuxState = s;
+}
+
+void* Process::abiTask() const {
+    return sharedState ? sharedState->abiTask : nullptr;
+}
+
+void Process::setAbiTask(void* task) {
+    if (sharedState) sharedState->abiTask = task;
+}
+
+bool Process::markPosixCallSeen(uint32_t number) {
+    if (!sharedState || number >= 256) return false;
+    const uint64_t bit = 1ULL << (number & 63);
+    uint64_t& word = sharedState->posixSeen[number >> 6];
+    if (word & bit) return false;
+    word |= bit;
+    return true;
+}
+
 bool Process::replaceImageFrom(Process* image) {
     if (!image || !sharedState || !image->sharedState || !image->sharedState->pageTable) {
         return false;
@@ -1965,6 +2021,8 @@ bool Process::replaceImageFrom(Process* image) {
     sharedState->vmaList = image->sharedState->vmaList;
     sharedState->vmaHint = nullptr;
     image->sharedState->vmaHint = nullptr;
+    sharedState->abi = image->sharedState->abi;   // the new program's personality
+    for (uint64_t& w : sharedState->posixSeen) w = 0;
     userStackBase = image->userStackBase;
     userStackSize = image->userStackSize;
     userStack = image->userStack;

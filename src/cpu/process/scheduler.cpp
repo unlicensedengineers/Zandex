@@ -1,3 +1,4 @@
+#include <abi/task.hpp>
 #include <cpu/stats.hpp>
 #include <memory/vmm.hpp>
 #include <memory/heap.hpp>
@@ -1203,6 +1204,7 @@ void Scheduler::onProcessTerminated(Process* process) {
         return;
     }
     process->markTerminationHandled();
+    Abi::taskTerminated(process);   // its Process handles see Terminated
 
     // However the main thread died, its threads go with it. wait() does not
     // report it until they are all reaped (findChild).

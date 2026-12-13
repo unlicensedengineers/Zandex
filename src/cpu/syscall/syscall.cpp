@@ -1,3 +1,4 @@
+#include <abi/abi.hpp>
 #include <cpu/stats.hpp>
 #include <cpu/klock.hpp>
 #include <cpu/clipboard.hpp>
@@ -160,6 +161,13 @@ void Syscall::setKernelStack(uint64_t stack) {
 }
 
 uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
+    // Zandex's own calls (plans/native-abi.md); the posix numbers below stay.
+    if (syscall_num >= Abi::kNativeBase) {
+        return Abi::handleNative(Scheduler::get().getCurrentProcess(), syscall_num, arg1, arg2, arg3, arg4, arg5);
+    }
+    if (!Abi::posixCallAllowed(Scheduler::get().getCurrentProcess(), syscall_num)) {
+        return syscall_error(SysErrNoSys);
+    }
     switch ((SyscallNumber)syscall_num) {
         using enum SyscallNumber;
         case OSInfo:
@@ -572,7 +580,17 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
 
 extern "C" uint64_t user_copy(void* dst, const void* src, uint64_t n);
 
+// A Linux call's translated arguments (abi/linux.cpp) live in a kernel buffer
+// the calls it makes take as the program's own memory.
+static inline bool inKernelArgs(uint64_t ptr, size_t size) {
+    Process* p = Scheduler::get().getCurrentProcess();
+    return p && p->kernelArgHi && ptr >= p->kernelArgLo && ptr + size >= ptr && ptr + size <= p->kernelArgHi;
+}
+
 bool Syscall::isValidUserPointer(uint64_t ptr, size_t size) {
+    if (inKernelArgs(ptr, size)) {
+        return true;
+    }
     if (size == 0) {
         return ptr < 0x0000800000000000ULL;
     }
@@ -626,6 +644,7 @@ bool Syscall::isValidUserPointer(uint64_t ptr, size_t size) {
 bool Syscall::isWritableUserRange(uint64_t ptr, size_t size) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current || size == 0) return true;
+    if (inKernelArgs(ptr, size)) return true;
     PageTable* pml4 = current->getPageTable();
     const uint64_t lastPage = (ptr + size - 1) & ~0xFFFULL;
     for (uint64_t page = ptr & ~0xFFFULL; page <= lastPage;) {
@@ -749,11 +768,13 @@ extern "C" uint64_t syscallHandler(uint64_t syscall_num, uint64_t arg1, uint64_t
 
     Debug::beginSyscallTrace(current, syscall_num, arg1, arg2, arg3, arg4, arg5);
     uint64_t result;
+    const bool linuxCall = current && current->abiKind() == Abi::KindLinux;
     {
-        StorageLock::AllowUnlocked unlocked(storageMayRunUnlocked(syscall_num));
+        StorageLock::AllowUnlocked unlocked(!linuxCall && storageMayRunUnlocked(syscall_num));
         getPerCPU()->currentSyscall = syscall_num;
         const uint64_t profileStart = Profiler::active() ? Profiler::cycles() : 0;
-        result = Syscall::get().handle(syscall_num, arg1, arg2, arg3, arg4, arg5);
+        result = linuxCall ? Abi::linuxSyscall(current)
+                           : Syscall::get().handle(syscall_num, arg1, arg2, arg3, arg4, arg5);
         getPerCPU()->currentSyscall = ~0ULL;   // this thread may have moved CPUs
         if (profileStart) {
             Profiler::noteSyscall(syscall_num, Profiler::cycles() - profileStart);

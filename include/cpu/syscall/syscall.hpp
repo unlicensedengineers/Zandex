@@ -1255,6 +1255,7 @@ enum SyscallErrno : int {
     SysErrAlready = 114,
     SysErrInProgress = 115,
     SysErrNotConnected = 107,
+    SysErrCanceled = 125,
 };
 
 constexpr uint64_t syscall_error(SyscallErrno error) {
@@ -1304,6 +1305,19 @@ public:
     static bool copyUserString(uint64_t ptr, char* dest, size_t destSize);
     // Joins a relative path to the cwd and normalizes it (out: 512 bytes).
     static bool makeAbsolutePath(const char* path, char* out);
+    // The native directory calls (abi/dir.cpp): a posix file call on an
+    // absolute path in kernel memory. Stat/Lstat fill a FileStats* (a),
+    // Readdir a ::DirEntry[b] (a); Open takes flags (a) and mode (b), Mkdir the mode (a).
+    enum class AbiFileOp { Open, Mkdir, Unlink, Rmdir, Rename, Stat, Lstat, Readdir };
+    uint64_t abiFileCall(AbiFileOp op, const char* path, const char* path2, uint64_t a, uint64_t b);
+    // Native pseudo-terminals: op 0 create (a1: uint64_t[2] out), on a master
+    // (a1): 1 size (a2 rows, a3 columns), 2 foreground (a2 Process handle),
+    // 3 hang up, 4 its number.
+    uint64_t abiPty(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3);
+    // A Linux clone(CLONE_THREAD): a thread resuming as the caller does, with
+    // rax 0, on `newStack` with the FS base `fsBase` (abi/linux.cpp).
+    uint64_t linuxCloneThread(uint64_t newStack, uint64_t fsBase);
+    friend struct LinuxCalls;
     
 private:
     uint64_t sys_exit(uint64_t code);

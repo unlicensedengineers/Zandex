@@ -70,6 +70,9 @@ fi
 # instantos-cpuclock.patch: pthread_getcpuclockid/clock_getcpuclockid give
 # Linux-encoded CPU-time clocks (Java asked thousands of times, each printing
 # "always returns ENOENT").
+# instantos-spawn.patch: posix_spawn without fork, through the kernel's
+# process_spawn in its posix-child mode (the sysdeps' __instantos_spawn); the
+# fork path stays for what it cannot do the same way (plans/native-abi.md step 7).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -77,7 +80,8 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-keys.patch" "$ROOT/tools/mlibc/instantos-uio.patch" \
              "$ROOT/tools/mlibc/instantos-unicode.patch" "$ROOT/tools/mlibc/instantos-strftime.patch" \
              "$ROOT/tools/mlibc/instantos-mutex-destroy.patch" "$ROOT/tools/mlibc/instantos-dlopen.patch" \
-             "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch"; do
+             "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch" \
+             "$ROOT/tools/mlibc/instantos-spawn.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

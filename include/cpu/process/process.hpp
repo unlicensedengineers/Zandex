@@ -240,6 +240,17 @@ public:
   void setExitCode(int code) { exitCode = code; }
   // The signal it died of (wait reports WIFSIGNALED), 0 if it exited.
   int termSignal = 0;
+  // Kernel buffers the posix file calls take as paths while abi/dir.cpp runs
+  // them (Syscall::abiFileCall); null otherwise.
+  const char* abiKernelPaths[2] = {nullptr, nullptr};
+  // The Linux personality (abi/linux.cpp), per thread: a kernel buffer the
+  // syscalls take as user memory while a Linux call is translated, its
+  // CLONE_CHILD_CLEARTID word, and a count that makes absolute paths resolve
+  // in the Linux tree while it is above 0 (exec of a Linux program's loader).
+  uint8_t* linuxScratch = nullptr;
+  uint64_t kernelArgLo = 0, kernelArgHi = 0;
+  uint64_t linuxClearTid = 0;
+  uint32_t linuxPaths = 0;
 
   Process *next;
   Process *allNext;
@@ -594,6 +605,19 @@ public:
   }
 
   const char* getName() const { return name; }
+  // The process's personality (abi/abi.hpp: 0 posix, 1 native), shared by its threads.
+  uint8_t abiKind() const;
+  void setAbiKind(uint8_t kind);
+  // True the first time a posix call number is seen from this process.
+  bool markPosixCallSeen(uint32_t number);
+  // The process's Task object (abi/task.cpp) once something asked for one.
+  void* abiTask() const;
+  void setAbiTask(void* task);
+  // Its namespace (abi/dir.cpp), made at first use; shared by its threads.
+  void* abiNamespace() const;
+  void* linuxState() const;          // abi/linux.cpp's LinuxState, owned
+  void setLinuxState(void* state);
+  void setAbiNamespace(void* ns);
   void setName(const char* value) {
     if (!value) {
       name[0] = '\0';

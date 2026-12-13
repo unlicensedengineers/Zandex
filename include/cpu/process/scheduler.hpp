@@ -81,6 +81,7 @@ public:
     void kickCpuRunning(Process* proc);
 
     uint32_t allocatePID();
+    uint32_t peekNextPID() const { return nextPID; }   // the next allocatePID(), under the big kernel lock
 
     // SMP. Each CPU has its own idle process (created by the boot CPU, see
     // SMP::startAPs). runIdleOnThisCpu() is how an application processor

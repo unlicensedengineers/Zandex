@@ -31,7 +31,7 @@ done
 INC="$OUT/include"
 OBJ="$OUT/obj"
 rm -rf "$INC" "$OBJ"
-mkdir -p "$INC/ui" "$INC/instantos" "$OBJ"
+mkdir -p "$INC/ui" "$INC/instantos" "$INC/zandex" "$OBJ"
 cp "$APP/mlibc/shim/"*.hpp "$INC/"
 for header in resizer.hpp anti_aliasing.hpp service_protocol.hpp svg_renderer.hpp time.hpp timezone.hpp \
               stb_image.h stb_image_write.h stb_truetype.h; do
@@ -53,6 +53,7 @@ cp "$ILIBCXX/include/instantos/paths.h" "$INC/instantos/"
 cp "$ILIBCXX/include/instantos/clipboard.h" "$INC/instantos/"   # screenshots, Super+V
 cp "$ILIBCXX/include/instantos/settings.h" "$INC/instantos/"    # the settings store
 cp "$ILIBCXX/include/instantos/accounts.h" "$INC/instantos/"    # sign-in, lock
+cp "$ILIBCXX"/include/zandex/*.h "$INC/zandex/"                 # the native calls (process_end at sign-out)
 
 CXXFLAGS=(--target=x86_64-unknown-elf -std=c++23 -O2 -finline-functions -fPIE -fno-stack-protector
           -fno-rtti -fno-exceptions -nostdlibinc -nostdinc++

@@ -1,0 +1,221 @@
+--- a/options/posix/generic/spawn.cpp
++++ b/options/posix/generic/spawn.cpp
+@@ -9,6 +9,8 @@
+ #include <stdlib.h>
+ #include <signal.h>
+ #include <sys/wait.h>
++#include <sys/stat.h>
++#include <string.h>
+ 
+ #include <bits/ensure.h>
+ #include <mlibc/debug.hpp>
+@@ -187,10 +189,209 @@
+ 	_exit(127);
+ }
+ 
++/* InstantOS: posix_spawn without fork. The kernel starts the program as our
++ * child with the descriptors we name (plans/native-abi.md step 7), so a
++ * spawn costs a program load, not a copy of our address space. The file
++ * actions are worked out here against a map of the child's fds; anything this
++ * cannot do the same way (setsid, reset ids, scheduling, fchdir, a signal we
++ * ignore or block that the child would keep) takes the fork path below. The
++ * sysdeps give the two hooks; without them it is always the fork path. */
++extern "C" int __instantos_fd_top(void) __attribute__((weak));
++extern "C" int __instantos_spawn(pid_t *pid, const char *path, char *const argv[], char *const envp[],
++		const int *map, int count, const char *cwd) __attribute__((weak));
++
++static int join_path(char *out, size_t size, const char *dir, const char *path) {
++	if(path[0] == '/') {
++		if(strlen(path) >= size)
++			return ENAMETOOLONG;
++		strcpy(out, path);
++		return 0;
++	}
++	size_t d = strlen(dir), n = strlen(path);
++	if(d + 1 + n >= size)
++		return ENAMETOOLONG;
++	memmove(out, dir, d);
++	out[d] = '/';
++	memcpy(out + d + 1, path, n + 1);
++	return 0;
++}
++
++static int fast_spawn_one(pid_t *res, const char *path, const posix_spawn_file_actions_t *fa,
++		char *const argv[], char *const envp[]) {
++	int top = __instantos_fd_top();
++	int count = top;
++	struct fdop *first = nullptr;
++	if(fa && fa->__actions) {
++		for(first = (struct fdop *)fa->__actions; first->next; first = first->next);
++		for(struct fdop *op = first; op; op = op->prev)
++			if(op->fd + 1 > count)
++				count = op->fd + 1;
++	}
++	/* map[fd]: our fd that the child's fd is while the actions run;
++	 * cloexec[fd]: whether it goes at the exec (a dup2 clears it). */
++	int *map = (int *)malloc(sizeof(int) * (count ? count : 1));
++	int *opened = (int *)malloc(sizeof(int) * (count ? count : 1));
++	char *cloexec = (char *)malloc(count ? count : 1);
++	if(!map || !opened || !cloexec) {
++		free(map);
++		free(opened);
++		free(cloexec);
++		return ENOMEM;
++	}
++	int openedCount = 0;
++	for(int fd = 0; fd < count; fd++) {
++		int flags = fd < top ? fcntl(fd, F_GETFD) : -1;
++		map[fd] = flags >= 0 ? fd : -1;
++		cloexec[fd] = flags >= 0 && (flags & FD_CLOEXEC);
++	}
++	char cwd[PATH_MAX];
++	cwd[0] = 0;
++	char joined[PATH_MAX];
++	int ec = 0;
++	for(struct fdop *op = first; op && !ec; op = op->prev) {
++		switch(op->cmd) {
++		case FDOP_CLOSE:
++			map[op->fd] = -1;
++			break;
++		case FDOP_DUP2:
++			if(op->srcfd < 0 || op->srcfd >= count) {
++				ec = EBADF;
++			} else if(map[op->srcfd] < 0) {
++				ec = EBADF;
++			} else {
++				/* dup2 onto itself clears FD_CLOEXEC too. */
++				map[op->fd] = map[op->srcfd];
++				cloexec[op->fd] = 0;
++			}
++			break;
++		case FDOP_OPEN: {
++			const char *where = op->path;
++			if(cwd[0] && op->path[0] != '/') {
++				if((ec = join_path(joined, sizeof joined, cwd, op->path)))
++					break;
++				where = joined;
++			}
++			int fd = open(where, op->oflag | O_CLOEXEC, op->mode);
++			if(fd < 0) {
++				ec = errno;
++				break;
++			}
++			opened[openedCount++] = fd;
++			map[op->fd] = fd;
++			cloexec[op->fd] = (op->oflag & O_CLOEXEC) != 0;
++			break;
++		}
++		case FDOP_CHDIR: {
++			char base[PATH_MAX];
++			if(!cwd[0] && !getcwd(cwd, sizeof cwd)) {
++				ec = errno;
++				break;
++			}
++			strcpy(base, cwd);
++			if((ec = join_path(cwd, sizeof cwd, base, op->path)))
++				break;
++			struct stat st;
++			if(stat(cwd, &st) < 0)
++				ec = errno;
++			else if(!S_ISDIR(st.st_mode))
++				ec = ENOTDIR;
++			break;
++		}
++		default:
++			ec = ENOSYS;   /* fchdir: the fork path */
++			break;
++		}
++	}
++	for(int fd = 0; fd < count; fd++)
++		if(cloexec[fd])
++			map[fd] = -1;
++	/* The kernel gives a child without fd 0, 1 or 2 the console there: a
++	 * closed one is the fork path's. */
++	for(int fd = 0; fd < 3 && !ec; fd++)
++		if(fd >= count || map[fd] < 0)
++			ec = ENOSYS;
++	if(!ec)
++		ec = __instantos_spawn(res, path, argv, envp, map, count, cwd[0] ? cwd : nullptr);
++	for(int i = 0; i < openedCount; i++)
++		close(opened[i]);
++	free(map);
++	free(opened);
++	free(cloexec);
++	return ec;
++}
++
++static int fast_spawn(pid_t *res, const char *path, const posix_spawn_file_actions_t *fa,
++		const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
++	if(!__instantos_spawn || !__instantos_fd_top)
++		return ENOSYS;
++	const short supported = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
++		POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_USEVFORK;
++	if(attr->__flags & ~supported)
++		return ENOSYS;
++	/* The kernel's child starts with no signal blocked and every
++	 * disposition the default: the same only when the child would get that. */
++	sigset_t mask;
++	if(attr->__flags & POSIX_SPAWN_SETSIGMASK)
++		mask = attr->__mask;
++	else
++		pthread_sigmask(SIG_BLOCK, nullptr, &mask);
++	for(int i = 1; i < NSIG; i++)
++		if(sigismember(&mask, i) == 1)
++			return ENOSYS;
++	for(int i = 1; i < NSIG; i++) {
++		if(i >= 32 && i < 35)
++			continue;   /* the C library's own */
++		if((attr->__flags & POSIX_SPAWN_SETSIGDEF) && sigismember(&attr->__def, i) == 1)
++			continue;
++		struct sigaction sa;
++		if(sigaction(i, nullptr, &sa) == 0 && sa.sa_handler == SIG_IGN)
++			return ENOSYS;
++	}
++	if(!envp)
++		envp = environ;
++	if(!attr->__fn || strchr(path, '/'))
++		return fast_spawn_one(res, path, fa, argv, envp);
++	/* posix_spawnp: each PATH entry in turn, as execvpe. */
++	const char *search = getenv("PATH");
++	if(!search)
++		search = "/usr/local/bin:/bin:/usr/bin";
++	int ec = ENOENT;
++	bool denied = false;
++	while(*search) {
++		const char *end = strchr(search, ':');
++		size_t len = end ? (size_t)(end - search) : strlen(search);
++		char full[PATH_MAX];
++		if(len + 1 + strlen(path) < sizeof full) {
++			if(len) {
++				memcpy(full, search, len);
++				full[len] = '/';
++				strcpy(full + len + 1, path);
++			} else {
++				strcpy(full, path);
++			}
++			ec = fast_spawn_one(res, full, fa, argv, envp);
++			if(ec == 0 || (ec != ENOENT && ec != ENOTDIR && ec != EACCES))
++				return ec;
++			if(ec == EACCES)
++				denied = true;
++		}
++		if(!end)
++			break;
++		search = end + 1;
++	}
++	return denied ? EACCES : ENOENT;
++}
++
+ int posix_spawn(pid_t *__restrict res, const char *__restrict path,
+ 		const posix_spawn_file_actions_t *file_actions,
+ 		const posix_spawnattr_t *__restrict attrs,
+ 		char *const argv[], char *const envp[]) {
++	{
++		const posix_spawnattr_t none = {};
++		int fast = fast_spawn(res, path, file_actions, attrs ? attrs : &none, argv, envp);
++		if(fast != ENOSYS)
++			return fast;
++	}
+ 	pid_t pid;
+ 	int ec = 0, cs;
+ 	struct args args;

@@ -1,5 +1,6 @@
 #include <fs/vfs/vfs.hpp>
 #include <fs/file_locks.hpp>
+#include <abi/abi.hpp>
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
 #include <fs/storage/storage_lock.hpp>
@@ -678,6 +679,14 @@ restart:
 
             char resolved[256];
             if (target[0] == '/') {
+                // A Linux program's absolute links point into its own tree.
+                char linuxTarget[256];
+                if (Abi::linuxPathsActive() && Abi::linuxHostPath(target, linuxTarget, sizeof(linuxTarget))) {
+                    if (!copyPath(target, linuxTarget)) {
+                        setLastError(kErrNoEntry);
+                        return nullptr;
+                    }
+                }
                 if (!copyPath(resolved, target)) {
                     setLastError(kErrNoEntry);
                     return nullptr;

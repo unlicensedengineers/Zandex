@@ -1,6 +1,7 @@
 // The Vmo (193) and Handle (194) syscalls: virtual memory objects and the
 // handles that hold them (plans/objects.md, step 1; <instantos/vmo.h>).
 
+#include <abi/wait.hpp>
 #include <cpu/process/process.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/shm.hpp>
@@ -297,13 +298,33 @@ uint64_t Syscall::sys_handle(uint64_t op, uint64_t a, uint64_t b, uint64_t c) {
         HandleInfo info{};
         info.type = static_cast<uint32_t>(entry->type);
         info.rights = entry->rights;
-        info.id = entry->type == HandleType::Vmo ? static_cast<Vmo*>(entry->object)->id() : 0;
+        info.id = entry->type == HandleType::Vmo ? static_cast<Vmo*>(entry->object)->id() : Abi::objectId(entry);
         return copyToUser(b, &info, sizeof(info)) ? 0 : syscall_error(SysErrFault);
     }
-    // Only VMOs move between handles and processes this way so far.
-    if (entry->type != HandleType::Vmo) return syscall_error(SysErrOperationNotSupported);
-    Vmo* vmo = static_cast<Vmo*>(entry->object);
+    // VMOs, events and ports move between handles this way; VMOs and events
+    // also between processes (a port's waits name its owner's handles).
+    const HandleType type = entry->type;
+    if (type != HandleType::Vmo && type != HandleType::Event && type != HandleType::Port &&
+        type != HandleType::Channel && type != HandleType::Process && type != HandleType::Job &&
+        type != HandleType::Directory) {
+        return syscall_error(SysErrOperationNotSupported);
+    }
+    if (static_cast<HandleOp>(op) == HandleOp::Send && type == HandleType::Port) {
+        return syscall_error(SysErrOperationNotSupported);
+    }
+    void* object = entry->object;
+    const HandleRetainFn retainFn = entry->retain;
+    const HandleReleaseFn releaseFn = entry->release;
     const uint32_t rights = entry->rights;
+    // Takes the reference `retainFn` just added (released on failure).
+    auto install = [&](Process* into, uint32_t withRights) -> uint64_t {
+        const uint64_t handle = into->allocateHandle(type, withRights, object, retainFn, releaseFn);
+        if (handle == static_cast<uint64_t>(-1)) {
+            if (releaseFn) releaseFn(object);
+            return syscall_error(SysErrNoMemory);
+        }
+        return handle;
+    };
 
     switch (static_cast<HandleOp>(op)) {
     case HandleOp::Duplicate:
@@ -312,10 +333,10 @@ uint64_t Syscall::sys_handle(uint64_t op, uint64_t a, uint64_t b, uint64_t c) {
         if (!replace && !(rights & HandleRightDuplicate)) return syscall_error(SysErrAccess);
         const uint32_t wanted = b == kHandleSameRights ? rights : static_cast<uint32_t>(b);
         if (b != kHandleSameRights && (b > 0xFFFFFFFFULL || (wanted & ~rights))) return syscall_error(SysErrInvalid);
-        vmo->retain();
-        const uint64_t handle = installVmo(current, vmo, wanted);
+        if (retainFn) retainFn(object);
+        const uint64_t handle = install(current, wanted);
         if (static_cast<int64_t>(handle) < 0) return handle;
-        if (replace) current->closeHandle(a, HandleType::Vmo);
+        if (replace) current->closeHandle(a, type);
         return handle;
     }
     case HandleOp::Send: {
@@ -323,10 +344,10 @@ uint64_t Syscall::sys_handle(uint64_t op, uint64_t a, uint64_t b, uint64_t c) {
         if (c & ~kHandleSendMove) return syscall_error(SysErrInvalid);
         Process* target = b <= UINT32_MAX ? Scheduler::get().getProcessByPID(static_cast<uint32_t>(b)) : nullptr;
         if (!target || target->getState() == ProcessState::Terminated) return syscall_error(SysErrNoProcess);
-        vmo->retain();
-        const uint64_t handle = installVmo(target, vmo, rights);
+        if (retainFn) retainFn(object);
+        const uint64_t handle = install(target, rights);
         if (static_cast<int64_t>(handle) < 0) return handle;
-        if (c & kHandleSendMove) current->closeHandle(a, HandleType::Vmo);
+        if (c & kHandleSendMove) current->closeHandle(a, type);
         return handle;
     }
     case HandleOp::Info:

@@ -19,7 +19,12 @@ enum class HandleType : uint16_t {
   Pipe,
   Socket,
   Audio,     // an audio device's stream (the Audio syscall)
-  Vmo        // a virtual memory object (memory/vmo.hpp)
+  Vmo,       // a virtual memory object (memory/vmo.hpp)
+  Port,      // a queue of packets: signals of watched objects, user packets (abi/wait.hpp)
+  Event,     // signal bits a program sets and clears (abi/wait.hpp)
+  Channel,   // one end of a message pipe carrying bytes and handles (abi/channel.hpp)
+  Job,       // a group of processes killed as one (abi/task.hpp); Process handles hold a Task
+  Directory  // a place in the file tree to open beneath (abi/dir.hpp)
 };
 
 enum HandleRights : uint32_t {

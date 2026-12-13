@@ -1,3 +1,4 @@
+#include <abi/task.hpp>
 #include <cpu/stats.hpp>
 #include <memory/mm_lock.hpp>
 #include <cpu/profiler.hpp>
@@ -291,6 +292,7 @@ static void handleException(InterruptFrame* frame) {
             // exceptionHandler saved the program's vector registers into
             // userFpuState on entry; saving them again here would take the
             // kernel's values instead.
+            Abi::reportException(current, frame->interrupt, frame->rip, frame->errCode);
             Console::get().drawText("User process crash.\n");
             Debug::printCurrentProcessSummary();
             Console::get().drawText("free memory: ");

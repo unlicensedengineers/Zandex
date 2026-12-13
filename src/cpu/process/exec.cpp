@@ -1,6 +1,9 @@
 #include <time/time_page.hpp>
 #include <cpu/process/exec.hpp>
 #include <common/elf.hpp>
+#include <abi/abi.hpp>
+#include <common/krandom.hpp>
+#include <cpu/process/scheduler.hpp>
 #include <memory/pmm.hpp>
 #include <memory/vmm.hpp>
 #include <memory/heap.hpp>
@@ -152,6 +155,15 @@ uint64_t pageFlagsFromElf(uint32_t flags) {
     return pageFlags;
 }
 
+bool containsText(const char* text, const char* part) {
+    for (; *text; ++text) {
+        size_t i = 0;
+        while (part[i] && text[i] == part[i]) ++i;
+        if (!part[i]) return true;
+    }
+    return false;
+}
+
 struct LoadedElfImage {
     uint64_t base = 0;
     uint64_t entry = 0;
@@ -160,6 +172,7 @@ struct LoadedElfImage {
     uint64_t phnum = 0;
     bool hasInterpreter = false;
     char interpreter[128] = {};
+    uint8_t abi = Abi::KindPosix;   // from the main image's ABI note
 };
 
 bool validateElfHeader(const void* image, size_t imageSize, const Elf::Header64** outHeader) {
@@ -252,6 +265,17 @@ bool loadElfImage(Process* proc, const ElfSource& src, uint64_t dynamicBase,
             phdrAddress = loadBias + ph.virtualAddress;
         }
 
+        if (ph.type == Elf::ProgramNote && allowInterpreter && ph.fileSize >= 12 && ph.fileSize <= 512) {
+            uint8_t notes[512];
+            if (src.read(ph.offset, notes, ph.fileSize)) {
+                const Abi::Kind kind = Abi::kindFromNotes(notes, ph.fileSize);
+                if (kind == Abi::KindNative || (kind == Abi::KindLinux && loaded->abi == Abi::KindPosix)) {
+                    loaded->abi = kind;
+                }
+            }
+            continue;
+        }
+
         if (ph.type == Elf::ProgramInterp) {
             if (!allowInterpreter || ph.fileSize == 0 || ph.fileSize >= sizeof(loaded->interpreter)) {
                 return false;
@@ -261,6 +285,10 @@ bool loadElfImage(Process* proc, const ElfSource& src, uint64_t dynamicBase,
             }
             loaded->interpreter[ph.fileSize] = '\0';
             loaded->hasInterpreter = true;
+            // glibc's loader: an unmodified Linux program (abi/linux.cpp).
+            if (containsText(loaded->interpreter, "/ld-linux") && loaded->abi == Abi::KindPosix) {
+                loaded->abi = Abi::KindLinux;
+            }
             continue;
         }
 
@@ -518,6 +546,15 @@ bool setupInitialStack(Process* proc, const char* execPath, const InitialStackIn
         }
     }
 
+    // AT_RANDOM: 16 bytes glibc takes its stack guard and pointer guard from.
+    uint8_t random[16];
+    kernel_fill_entropy(random, sizeof(random));
+    stack -= sizeof(random);
+    const uint64_t randomAddress = stack;
+    if (!copyIntoProcess(pageTable, randomAddress, random, sizeof(random))) {
+        return false;
+    }
+
     Elf::AuxEntry64 aux[] = {
         { Elf::AuxPhdr, info.phdr },
         { Elf::AuxPhent, info.phent },
@@ -530,6 +567,9 @@ bool setupInitialStack(Process* proc, const char* execPath, const InitialStackIn
         { Elf::AuxGid, proc->getGID() },
         { Elf::AuxEgid, proc->getGID() },
         { Elf::AuxExecFn, execFnAddress },
+        { Elf::AuxRandom, randomAddress },
+        { Elf::AuxClktck, 100 },
+        { Elf::AuxSecure, 0 },
         { TimePage::kAuxTimePage, TimePage::mapInto(pageTable) ? TimePage::kUserAddress : 0 },
         { Elf::AuxNull, 0 },
     };
@@ -653,12 +693,25 @@ Process* createProcessFromSource(const ElfSource& image, int argc, const char** 
         return nullptr;
     }
 
+    proc->setAbiKind(mainImage.abi);
     uint64_t startEntry = mainImage.entry;
     uint64_t interpreterBase = 0;
 
     if (mainImage.hasInterpreter) {
         ElfSource interpSource;
-        if (!openElfSource(mainImage.interpreter, &interpSource)) {
+        // A Linux program's loader lives in the Linux tree (/Linux).
+        char interpPath[256];
+        if (mainImage.abi == Abi::KindLinux && Abi::linuxHostPath(mainImage.interpreter, interpPath, sizeof(interpPath))) {
+            strncpy(mainImage.interpreter, interpPath, sizeof(mainImage.interpreter) - 1);
+            mainImage.interpreter[sizeof(mainImage.interpreter) - 1] = '\0';
+        }
+        // Its links (/lib64/ld-linux-x86-64.so.2 -> /lib/...) too.
+        Process* caller = Scheduler::get().getCurrentProcess();
+        const bool linuxLoader = mainImage.abi == Abi::KindLinux && caller;
+        if (linuxLoader) caller->linuxPaths++;
+        const bool interpOpened = openElfSource(mainImage.interpreter, &interpSource);
+        if (linuxLoader) caller->linuxPaths--;
+        if (!interpOpened) {
             Console::get().drawText("[PROC] failed to read ELF interpreter: ");
             Console::get().drawText(mainImage.interpreter);
             Console::get().drawText("\n");
@@ -778,6 +831,21 @@ Process* ProcessExecutor::loadUserBinaryWithArgs(const char* path, int argc, con
         }
 
         closeElfSource(&source);
+
+        // A script of the Linux tree, or one a Linux program runs: its
+        // interpreter is the Linux tree's (#!/bin/sh is Ubuntu's dash).
+        {
+            const char* root = Abi::kLinuxRoot;
+            size_t r = 0;
+            while (root[r] && curPath[r] == root[r]) ++r;
+            const bool inLinuxTree = !root[r] && curPath[r] == '/';
+            char mapped[256];
+            if ((inLinuxTree || Abi::linuxPathsActive()) && interp[0] == '/' &&
+                Abi::linuxHostPath(interp, mapped, sizeof(mapped))) {
+                strncpy(interp, mapped, sizeof(interp) - 1);
+                interp[sizeof(interp) - 1] = '\0';
+            }
+        }
 
         if (depth == MAX_SHEBANG_DEPTH ||
             ownedCount + 3 > static_cast<int>(sizeof(owned) / sizeof(owned[0]))) {
