@@ -25,7 +25,8 @@ update=()
 rel="$ROOT/build/release"
 if [ -s "$rel/manifest" ]; then
   # which objects the server lacks (the rest it has from earlier releases)
-  python3 -c 'import json,sys; print(json.dumps({"hashes": [l.split()[1] for l in open(sys.argv[1]) if l.startswith("f ")]}))' \
+  # each hash once: files with the same contents share one object
+  python3 -c 'import json,sys; print(json.dumps({"hashes": sorted({l.split()[1] for l in open(sys.argv[1]) if l.startswith("f ")})}))' \
     "$rel/manifest" > "$tmp/hashes.json"
   code=$(curl -sS -o "$tmp/missing.json" -w '%{http_code}' --retry 2 --proto '=https' --tlsv1.2 --max-redirs 0 \
     -H @"$tmp/auth" -H 'Content-Type: application/json' --data-binary @"$tmp/hashes.json" "$API/api/v1/os/objects/missing")
@@ -39,7 +40,7 @@ if [ -s "$rel/manifest" ]; then
 fi
 if [ -n "$rel" ] && [ -s "$rel/manifest" ]; then
   mkdir -p "$tmp/up/objects" "$tmp/up/patches"
-  python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["missing"]))' "$tmp/missing.json" |
+  python3 -c 'import json,sys; print("\n".join(sorted(set(json.load(open(sys.argv[1]))["missing"]))))' "$tmp/missing.json" |
     while read -r h; do [ -n "$h" ] && ln -s "$rel/objects/$h" "$tmp/up/objects/$h"; done
   for p in "$rel"/patches/*.zst; do [ -e "$p" ] && ln -s "$p" "$tmp/up/patches/"; done
   tar -C "$tmp/up" -chf "$tmp/objects.tar" objects patches
