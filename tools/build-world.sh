@@ -65,6 +65,7 @@ for t in sed grep gzip tar awk diff cmp m4 find xargs; do
   step "$t"       "$B/$t"                               tools/build-gnu-tool.sh "$t"
 done
 step zlib         "$B/mlibc-root/lib/libz.a"            tools/build-zlib.sh
+step zstd         "$B/mlibc-root/lib/libzstd.a"         tools/build-zstd.sh
 step openssl      "$B/openssl/libcrypto.so.3"           tools/build-openssl.sh
 step libcurl      "$B/mlibc-root/lib/libcurl.a"         tools/build-libcurl.sh
 step curl         "$B/curl/curl"                        tools/build-curl.sh

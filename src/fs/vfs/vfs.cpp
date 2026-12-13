@@ -71,21 +71,6 @@ bool appendPath(char* dest, const char* suffix) {
     return true;
 }
 
-bool parentPathForResolvedPrefix(const char* path, const char* component, char* parent) {
-    const uint64_t pathLen = pathLength(path);
-    const uint64_t compLen = pathLength(component);
-    if (compLen == 0 || compLen > pathLen) return false;
-    uint64_t end = pathLen - compLen;
-    if (end > 0 && path[end - 1] == '/') end--;
-    if (end == 0) {
-        parent[0] = '/';
-        parent[1] = '\0';
-        return true;
-    }
-    for (uint64_t i = 0; i < end && i < 255; ++i) parent[i] = path[i];
-    parent[end] = '\0';
-    return true;
-}
 }
 
 VFS vfsInstance;
@@ -699,7 +684,20 @@ restart:
                 }
             } else {
                 char parent[256];
-                if (!parentPathForResolvedPrefix(path, token, parent) || !copyPath(resolved, parent)) {
+                // The link's directory: the path up to this component. (Taken
+                // from the path's end before, which is right only for the last
+                // component: /proc/self/status looked for /proc/self/st/123.)
+                // relativePath is the path's tail below the mount.
+                uint64_t end = pathLength(path) - pathLength(relativePath) + static_cast<uint64_t>(token - pathCopy);
+                if (end > 0 && path[end - 1] == '/') end--;
+                if (end == 0) {
+                    parent[0] = '/';
+                    parent[1] = '\0';
+                } else {
+                    for (uint64_t c = 0; c < end && c < 255; ++c) parent[c] = path[c];
+                    parent[end < 255 ? end : 255] = '\0';
+                }
+                if (!copyPath(resolved, parent)) {
                     setLastError(kErrNoEntry);
                     return nullptr;
                 }

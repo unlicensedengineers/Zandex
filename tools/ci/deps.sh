@@ -11,5 +11,5 @@ $SUDO apt-get install -y -q --no-install-recommends \
   cmake ninja-build meson make nasm pkg-config \
   autoconf automake libtool bison flex gawk gperf texinfo perl \
   python3 python3-pil git curl wget ca-certificates unzip xz-utils file \
-  xorriso mtools dosfstools e2fsprogs parted \
+  xorriso mtools dosfstools e2fsprogs parted zstd \
   libgmp-dev libmpc-dev libmpfr-dev libpng-dev libjpeg-dev

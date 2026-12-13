@@ -1,0 +1,13 @@
+#!/bin/sh
+# Prism Launcher on Zandex. Qt (the qt6 item) and libc++ (libcxx) are under
+# /usr when installed for everyone, ~/.local/lib for one account, where the
+# loader and Qt do not look by themselves; Java started from here (the game)
+# inherits the library path. Prism finds its jars in ../share/PrismLauncher.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -d "$HOME/.local/lib" ]; then
+  export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if [ -d "$HOME/.local/lib/qt6/plugins" ]; then
+  export QT_PLUGIN_PATH="$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+fi
+exec "$here/libexec/prismlauncher" "$@"

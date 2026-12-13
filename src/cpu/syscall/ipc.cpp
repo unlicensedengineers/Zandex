@@ -651,7 +651,8 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
                              action == static_cast<uint64_t>(WindowControlAction::RequestMinimize) ||
                              action == static_cast<uint64_t>(WindowControlAction::RequestPointerLock) ||
                              action == static_cast<uint64_t>(WindowControlAction::ReleasePointerLock) ||
-                             action == static_cast<uint64_t>(WindowControlAction::WarpPointer);
+                             action == static_cast<uint64_t>(WindowControlAction::WarpPointer) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestResize);
     if (current && ownerAction) {
         // A program asks for (or leaves) fullscreen on a window of its own; the
         // compositor sees the request in the window's state and carries it out.
@@ -691,6 +692,17 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
             }
             Keyboard::get().warpPointer(window->getX() + 1 + px, window->getY() + 40 + py);
             return 0;
+        }
+        if (what == WindowControlAction::RequestResize) {
+            const uint32_t state = window->getState();
+            if ((window->getFlags() & WindowFlagPopup) != 0 ||
+                (state & (WindowStateClosed | WindowStateMaximized | WindowStateFullscreen)) != 0 ||
+                maxWidth < 1 || maxHeight < 1 || maxWidth > 8192 || maxHeight > 8192) {
+                return static_cast<uint64_t>(-1);
+            }
+            return IPCManager::get().resizeWindow(window->getID(), static_cast<int32_t>(maxWidth),
+                                                  static_cast<int32_t>(maxHeight))
+                ? 0 : static_cast<uint64_t>(-1);
         }
         return IPCManager::get().controlWindow(window->getID(), what, px, py, static_cast<int32_t>(maxWidth),
                                                static_cast<int32_t>(maxHeight))

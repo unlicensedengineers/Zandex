@@ -233,7 +233,11 @@ enum class WindowControlAction : uint32_t {
     ReleasePointerLock = 15,
     // The owner (or the compositor), on a focused window: the pointer to
     // (x, y) of its content (maxXY = x | y << 32); a Move event follows.
-    WarpPointer = 16
+    WarpPointer = 16,
+    // The owner, on an ordinary window of its own that is neither maximized
+    // nor fullscreen: its content becomes maxWidth x maxHeight (1 to 8192);
+    // a Resized event follows. Programs whose windows size themselves (Qt).
+    RequestResize = 17
 };
 
 struct WindowInfo {

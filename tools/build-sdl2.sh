@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SDL2 for Zandex: SDL 2.32.10 cross-built against mlibc with drivers of its
 # own (tools/sdl-port: video through compositor windows, sound through
-# audio-manager; OpenGL and OpenGL ES through Mesa's EGL), installed into the sysroot for later ports and
+# audio-manager; OpenGL and OpenGL ES through Mesa's EGL, Vulkan surfaces
+# as VK_INSTANTOS_surface through the system's loader), installed into the sysroot for later ports and
 # as the Store item `sdl2` (build/sdl2/item: libSDL2, headers, sdl2-config,
 # pkg-config file), plus build/sdl2/sdl-check (tools/run-sdl-check.sh).
 set -euo pipefail
@@ -38,7 +39,7 @@ rm -rf "$src"; tar -C "$WORK_DIR" -xf "$tarball"
 
 # The drivers, registered first for __INSTANTOS__ (instantos-cc defines it).
 mkdir -p "$src/src/video/zandex" "$src/src/audio/zandex"
-cp "$PORT/video/SDL_zandexvideo.c" "$src/src/video/zandex/"
+cp "$PORT/video/SDL_zandexvideo.c" "$PORT/video/SDL_zandexvulkan.c" "$src/src/video/zandex/"
 cp "$PORT/audio/SDL_zandexaudio.c" "$src/src/audio/zandex/"
 python3 - "$src" <<'PY'
 import sys, pathlib
@@ -75,7 +76,7 @@ rm -rf "$WORK_DIR/build" "$stage"
 cmake -S "$src" -B "$WORK_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/tools/ladybird-port/toolchain.cmake" -DCMAKE_INSTALL_PREFIX=/usr \
   -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF \
-  -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_VULKAN=OFF \
+  -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_KMSDRM=OFF -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_VULKAN=ON -DSDL_RENDER_VULKAN=OFF \
   -DSDL_ALSA=OFF -DSDL_PULSEAUDIO=OFF -DSDL_PIPEWIRE=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF -DSDL_OSS=OFF \
   -DSDL_ESD=OFF -DSDL_ARTS=OFF -DSDL_NAS=OFF -DSDL_LIBSAMPLERATE=OFF -DSDL_DBUS=OFF -DSDL_IBUS=OFF \
   -DSDL_FCITX=OFF -DSDL_LIBUDEV=OFF -DSDL_HIDAPI=OFF -DSDL_RPATH=OFF -DSDL_DISKAUDIO=ON -DSDL_DUMMYAUDIO=ON \
@@ -103,9 +104,9 @@ llvm-strip --strip-unneeded "$files/lib/"libSDL2-2.0.so.0.* 2>/dev/null || true
 cat > "$out/item/meta" <<EOF
 kind=package
 name=SDL2
-version=$SDL_VERSION-2
+version=$SDL_VERSION-3
 summary=Simple DirectMedia Layer: windows, input and sound for games
-description=SDL $SDL_VERSION gives games and media programs a window, the keyboard, mouse and sound in one portable library. On Zandex its windows are compositor windows and its sound goes through the system mixer. OpenGL and OpenGL ES come from the system's Mesa: on the GPU where there is one, else drawn in software.
+description=SDL $SDL_VERSION gives games and media programs a window, the keyboard, mouse and sound in one portable library. On Zandex its windows are compositor windows and its sound goes through the system mixer. OpenGL and OpenGL ES come from the system's Mesa: on the GPU where there is one, else drawn in software. Vulkan surfaces come from the system's Vulkan loader.
 category=Developer tools
 publisher=libsdl.org
 license=zlib
@@ -118,3 +119,5 @@ EOF
 printf 'SDL2 %s: %s (%s), sdl-check in %s\n' "$SDL_VERSION" "$out/item" "$(du -sh "$files" | cut -f1)" "$out"
 "$CC" -O2 -I"$MLIBC_ROOT/include/SDL2" -D_REENTRANT "$PORT/sdl_gl_check.c" -L"$MLIBC_ROOT/lib" -lSDL2 \
   -o "$out/sdl-gl-check"
+"$CC" -O2 -I"$MLIBC_ROOT/include/SDL2" -I"$src/src/video/khronos" -D_REENTRANT "$PORT/sdl_vk_check.c" \
+  -L"$MLIBC_ROOT/lib" -lSDL2 -o "$out/sdl-vk-check"

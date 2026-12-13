@@ -7,10 +7,12 @@
 # SDL_GL=1 runs tools/sdl-port/sdl_gl_check.c instead (OpenGL ES 2, desktop
 # OpenGL and the opengles2 renderer through Mesa's EGL; the image needs Mesa)
 # with tools/sdl-port/gl_check.py: "[sdl-gl-check] SCORE ... fail=0".
+# SDL_VK=1: sdl-vk-check with tools/sdl-port/vk_check.py (Vulkan windows).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROG=sdl-check CHECK="$ROOT/tools/sdl-port/check.py"
 [ "${SDL_GL:-0}" = 1 ] && { PROG=sdl-gl-check; CHECK="$ROOT/tools/sdl-port/gl_check.py"; }
+[ "${SDL_VK:-0}" = 1 ] && { PROG=sdl-vk-check; CHECK="$ROOT/tools/sdl-port/vk_check.py"; }
 OUT="${OUT_DIR:-$ROOT/build/$PROG}"
 ISO="${ISO:-$ROOT/build/iboot.iso}"
 [ -f "$ISO" ] || { echo "missing $ISO" >&2; exit 2; }
@@ -24,7 +26,11 @@ cp "$ROOT/build/sdl2/$PROG" "$w/stage/sdltest/"
 cat > "$w/stage/autorun.sh" <<EOF
 exec > /autorun.log 2>&1
 export LD_LIBRARY_PATH=/usr/lib HOME=/root
-/sdltest/$PROG
+if [ $PROG = sdl-vk-check ]; then
+  /sdltest/$PROG > /dev/console 2>&1; echo "SDLVKEXIT \$?" > /dev/console
+else
+  /sdltest/$PROG
+fi
 EOF
 truncate -s 512M "$w/disk.img"
 mke2fs -q -F -b 4096 -O "has_journal,extent,filetype,sparse_super,^metadata_csum,^64bit,^uninit_bg,^dir_index" \

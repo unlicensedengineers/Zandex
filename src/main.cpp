@@ -14,6 +14,7 @@
 #include <fs/storage/storage.hpp>
 #include <fs/initrd/initrd.hpp>
 #include <fs/devfs/devfs.hpp>
+#include <fs/procfs/procfs.hpp>
 #include <iboot/memory.hpp>
 #include <cpu/gdt/gdt.hpp>
 #include <cpu/percpu.hpp>
@@ -28,6 +29,7 @@
 #include <graphics/framebuffer.hpp>
 #include <graphics/gpu.hpp>
 #include <boot/splash.hpp>
+#include <update/apply.hpp>
 #include <graphics/console.hpp>
 #include <cpu/acpi/acpi.hpp>
 #include <cpu/acpi/pci_bus.hpp>
@@ -1269,6 +1271,9 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
     const bool installedRoot = VFS::get().stat("/.installed", &installedStats) == 0;
     if (installedRoot) {
         Cereal::get().write("[boot] installed system: /bin and /lib from the root partition\n");
+        // An update chosen at the last restart (or Troubleshoot's Go back)
+        // goes in now, before anything runs from the root.
+        SystemUpdate::applyPending();
     }
 
     if (bootInfo->initrdBase && bootInfo->initrdSize) {
@@ -1402,6 +1407,15 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 // /etc/services: the DNS resolver looks up the "domain"
                 // service to obtain UDP port 53. Without this entry
                 // getaddrinfo() fails with EAI_SERVICE.
+                // Troubleshoot's "Start with safe settings": the compositor
+                // draws in software, and the disk's own /drivers stay unloaded.
+                {
+                    char safe[8] = {};
+                    if (BootConfig::get("zandex.safe", safe, sizeof(safe)) && safe[0] == '1') {
+                        writeSystemFile("/etc/zandex-safe", "1\n");
+                        Cereal::get().write("[boot] safe settings (Troubleshoot)\n");
+                    }
+                }
                 writeSystemFile("/etc/services",
                     "domain\t53/tcp\n"
                     "domain\t53/udp\n"
@@ -1482,8 +1496,11 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
             // /sys: as much of Linux's sysfs as libdrm reads to identify the
             // GPU's render node (intel_gen9_sysfs.cpp); empty without one.
             static RamFS sysfs;
-            if (VFS::get().mount(&sysfs, "/sys") == 0 && intel_gen9::IntelGen9Driver::get().isInitialized()) {
-                drm::publishSysfs();
+            if (VFS::get().mount(&sysfs, "/sys") == 0) {
+                publishCpuSysfs();
+                if (intel_gen9::IntelGen9Driver::get().isInitialized()) {
+                    drm::publishSysfs();
+                }
             }
 
 
@@ -1496,7 +1513,12 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 // asks for a NIC (docs/idrv.md): the root disk's /drivers
                 // first, so a module there replaces the system's of that name,
                 // then /System/Drivers (the initrd's, or an installed disk's).
-                ModuleLoader::loadBootModules("/drivers");
+                {
+                    char safe[8] = {};
+                    if (!(BootConfig::get("zandex.safe", safe, sizeof(safe)) && safe[0] == '1')) {
+                        ModuleLoader::loadBootModules("/drivers");
+                    }
+                }
                 ModuleLoader::loadBootModules("/System/Drivers");
                 Debug::initializeKernelSymbols();
                 // graphics-compositor takes over the framebuffer, so login starts it after authentication.
@@ -1515,6 +1537,8 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                 launchInitrdService("/bin/network-manager");
                 launchInitrdService("/bin/font-manager");
                 launchInitrdService("/bin/audio-manager");
+                // System updates: checks, and downloads when asked (plans/update-service.md).
+                launchInitrdService("/bin/update-manager");
                 launchInitrdService("/bin/session-manager");
                 BootSplash::progress(880);
                 launchInitrdService("/bin/login");

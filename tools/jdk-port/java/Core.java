@@ -271,6 +271,15 @@ public class Core {
             Files.delete(dir.resolve("c.txt"));
             return ok && !Files.exists(dir.resolve("c.txt"));
         });
+        // LinuxFileStore finds the mount in /proc/mounts ("Mount point not
+        // found" without it); the CPU count from /proc and /sys.
+        test("FileStore of a file and of /proc: mount point, type, space", () -> {
+            java.nio.file.FileStore root = Files.getFileStore(Path.of("/java")), tmp = Files.getFileStore(dir);
+            java.nio.file.FileStore proc = Files.getFileStore(Path.of("/proc/cpuinfo"));
+            check("  " + root + " (" + root.type() + "), " + tmp + ", " + proc + " (" + proc.type() + ")", true, null);
+            return root.getTotalSpace() > 0 && proc.type().equals("proc")
+                    && Files.readString(Path.of("/proc/cpuinfo")).contains("processor");
+        });
         test("FileChannel positional reads from 4 threads at once", () -> {
             Path f = dir.resolve("pos.bin");
             byte[] data = new byte[1 << 20];

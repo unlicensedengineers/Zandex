@@ -347,6 +347,9 @@ instantos_image_get_buffers(struct dri_drawable *driDrawable, unsigned int forma
    buffers->back = NULL;
 
    if (dri2_surf->base.Type == EGL_WINDOW_BIT) {
+      /* swrast asks here first: its window buffers are its own (put_image2). */
+      if (dri2_dpy->swrast)
+         return 0;
       if (buffer_mask & __DRI_IMAGE_BUFFER_BACK) {
          if (!instantos_get_back(dri2_dpy, dri2_surf))
             return 0;

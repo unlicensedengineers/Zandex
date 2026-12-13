@@ -75,6 +75,20 @@ typedef struct {
 #endif
 } ZX_Window;
 
+/* For SDL_zandexvulkan.c: the compositor window a Vulkan surface goes on. */
+uint64_t ZX_WindowHandle(SDL_Window *window)
+{
+    ZX_Window *data = (ZX_Window *)window->driverdata;
+    return data ? (uint64_t)data->win.window : 0;
+}
+
+#ifdef SDL_VIDEO_VULKAN
+int ZX_Vulkan_LoadLibrary(_THIS, const char *path);
+void ZX_Vulkan_UnloadLibrary(_THIS);
+SDL_bool ZX_Vulkan_GetInstanceExtensions(_THIS, SDL_Window *window, unsigned *count, const char **names);
+SDL_bool ZX_Vulkan_CreateSurface(_THIS, SDL_Window *window, VkInstance instance, VkSurfaceKHR *surface);
+#endif
+
 static void ZX_FreeSurface(long surface)
 {
     if (surface) {
@@ -487,6 +501,12 @@ static SDL_VideoDevice *ZX_CreateDevice(void)
     device->GL_GetSwapInterval = SDL_EGL_GetSwapInterval;
     device->GL_SwapWindow = ZX_GL_SwapWindow;
     device->GL_DeleteContext = SDL_EGL_DeleteContext;
+#endif
+#ifdef SDL_VIDEO_VULKAN
+    device->Vulkan_LoadLibrary = ZX_Vulkan_LoadLibrary;
+    device->Vulkan_UnloadLibrary = ZX_Vulkan_UnloadLibrary;
+    device->Vulkan_GetInstanceExtensions = ZX_Vulkan_GetInstanceExtensions;
+    device->Vulkan_CreateSurface = ZX_Vulkan_CreateSurface;
 #endif
     device->free = ZX_DeleteDevice;
     return device;

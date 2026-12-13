@@ -21,6 +21,7 @@ constexpr uint8_t kIcmpEchoRequestType = 8;
 constexpr int kSolSocket = 1;
 constexpr int kSoReuseAddr = 2;
 constexpr int kSoKeepAlive = 9;
+constexpr int kSoOobInline = 10;   // urgent data is never set apart, so it is inline either way
 constexpr int kSoBroadcast = 6;
 constexpr int kSoLinger = 13;
 constexpr int kSoReceiveBuffer = 8;
@@ -128,6 +129,7 @@ struct SocketObject {
     int sendBufferSize;
     bool reuseAddress;
     bool keepAlive;
+    bool oobInline;
     bool broadcast;
     bool lingerEnabled;
     int lingerSeconds;
@@ -2891,6 +2893,8 @@ uint64_t Syscall::sys_getsockopt(
             return copyIntOptionToUser(socket->reuseAddress ? 1 : 0, optionValue, optionLength);
         case kSoKeepAlive:
             return copyIntOptionToUser(socket->keepAlive ? 1 : 0, optionValue, optionLength);
+        case kSoOobInline:
+            return copyIntOptionToUser(socket->oobInline ? 1 : 0, optionValue, optionLength);
         case kSoBroadcast:
             return copyIntOptionToUser(socket->broadcast ? 1 : 0, optionValue, optionLength);
         case kSoReceiveBuffer:
@@ -2993,6 +2997,12 @@ uint64_t Syscall::sys_setsockopt(
                 return syscall_error(SysErrInvalid);
             }
             socket->keepAlive = value != 0;
+            return 0;
+        case kSoOobInline:
+            if (!copyIntOptionFromUser(optionValue, optionLength, &value)) {
+                return syscall_error(SysErrInvalid);
+            }
+            socket->oobInline = value != 0;
             return 0;
         case kSoBroadcast:
             if (!copyIntOptionFromUser(optionValue, optionLength, &value)) {

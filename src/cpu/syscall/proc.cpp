@@ -24,10 +24,11 @@ constexpr uint64_t kMaxThreadStackSize = 256 * PAGE_SIZE;
 constexpr uint64_t kWaitNoHang = 1;    // WNOHANG
 constexpr uint64_t kWaitUntraced = 2;  // WUNTRACED  (no-op: no job-control stop state)
 constexpr uint64_t kWaitContinued = 8; // WCONTINUED (no-op: no job-control continue state)
+constexpr uint64_t kWaitNoWait = 0x01000000; // WNOWAIT: report the child, leave it waitable
 // Options we accept from userspace. WUNTRACED/WCONTINUED are tolerated so that
 // libc wrappers passing them don't fail; we simply never report stopped or
 // continued children because the kernel has no such states yet.
-constexpr uint64_t kWaitOptionMask = kWaitNoHang | kWaitUntraced | kWaitContinued;
+constexpr uint64_t kWaitOptionMask = kWaitNoHang | kWaitUntraced | kWaitContinued | kWaitNoWait;
 constexpr uint32_t kMsrFsBase = 0xC0000100;
 
 uint64_t alignUp(uint64_t value, uint64_t alignment) {
@@ -520,7 +521,9 @@ uint64_t Syscall::sys_wait(uint64_t pid, uint64_t statusPtr, uint64_t options) {
                 return syscall_error(SysErrInvalid);
             }
 
-            Scheduler::get().removeProcess(childPid);
+            if ((options & kWaitNoWait) == 0) {
+                Scheduler::get().removeProcess(childPid);
+            }
             return childPid;
         }
 

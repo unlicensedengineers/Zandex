@@ -3,6 +3,7 @@
 #include <common/string.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <fs/initrd/initrd.hpp>
+#include <fs/procfs/procfs.hpp>
 #include <fs/vfs/vfs.hpp>
 
 namespace {
@@ -119,10 +120,11 @@ void Layout::mountSystemTrees(void* initrd, size_t initrdSize, bool installedRoo
         }
     }
 
-    // There is no procfs, but Linux programs expect the directory: Chromium's
-    // GPU process stops at start when open("/proc") fails (sandbox_linux.cc's
-    // proc_fd check, even without the sandbox), as on an installed disk.
-    if (!exists("/proc")) {
+    // /proc (fs/procfs): what Linux programs read there (cpuinfo, meminfo,
+    // mounts, self ...), over whatever an installed disk has at /proc.
+    // Chromium's GPU process stops at start when open("/proc") fails
+    // (sandbox_linux.cc's proc_fd check, even without the sandbox).
+    if (vfs.mount(new ProcFS, "/proc", true, "proc") != 0 && !exists("/proc")) {
         vfs.mount(VFS::newMountDirectory(), "/proc", true);
     }
 }

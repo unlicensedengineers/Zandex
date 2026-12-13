@@ -22,5 +22,10 @@ void redraw();
 void escape();
 // The compositor has the screen.
 void finish();
+// Setup 12 "Installing update" (an update applied at boot, update/apply.cpp)
+// in place of the picture, at `permille`; updatingDone() puts the boot
+// picture back.
+void updating(int permille);
+void updatingDone();
 
 }

@@ -325,8 +325,36 @@ if(EXISTS "${INSTANTOS_MLIBC_LIB_DIR}/libc.so" AND EXISTS "${INSTANTOS_MLIBC_LIB
         )
         list(APPEND NET_TOOLS_INITRD_ENTRIES bin/store:${NET_TOOLS_DIR}/store
             ssl/store-ca.pem:${CMAKE_SOURCE_DIR}/assets/store/store-ca.pem
-            ssl/store-key.pem:${CMAKE_SOURCE_DIR}/assets/store/store-key.pem)
+            ssl/store-key.pem:${CMAKE_SOURCE_DIR}/assets/store/store-key.pem
+            ssl/release-key.pem:${CMAKE_SOURCE_DIR}/assets/update/release-key.pem)
         list(APPEND NET_TOOLS_DEPENDS ${NET_TOOLS_DIR}/store)
+    endif()
+    # System updates (plans/update-service.md): /bin/zupdate, also run as the
+    # boot service /bin/update-manager. libcurl (static, OpenSSL), zlib for the
+    # objects, zstd's decoder for the patches (tools/build-zstd.sh).
+    set(ZUPDATE_LIBS ${CMAKE_BINARY_DIR}/mlibc-root/lib/libcurl.a ${CMAKE_BINARY_DIR}/mlibc-root/lib/libz.a
+        ${CMAKE_BINARY_DIR}/mlibc-root/lib/libzstd.a ${CMAKE_BINARY_DIR}/mlibc-root/lib/libcrypto.so)
+    set(ZUPDATE_OK ON)
+    foreach(lib IN LISTS ZUPDATE_LIBS)
+        if(NOT EXISTS "${lib}")
+            set(ZUPDATE_OK OFF)
+        endif()
+    endforeach()
+    if(ZUPDATE_OK AND EXISTS "${CMAKE_SOURCE_DIR}/assets/update/release-key.pem")
+        add_custom_command(
+            OUTPUT ${NET_TOOLS_DIR}/zupdate
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${NET_TOOLS_DIR}
+            COMMAND ${CMAKE_C_COMPILER} ${NET_TOOLS_CFLAGS} -c ${NET_TOOLS_SOURCE_DIR}/zupdate.c -o ${NET_TOOLS_DIR}/zupdate.o
+            COMMAND ${CMAKE_C_COMPILER} ${NET_TOOLS_LDFLAGS} -L${CMAKE_BINARY_DIR}/mlibc-root/lib -o ${NET_TOOLS_DIR}/zupdate
+                ${NET_TOOLS_DIR}/zupdate.o ${CMAKE_BINARY_DIR}/mlibc-root/lib/libcurl.a ${CMAKE_BINARY_DIR}/mlibc-root/lib/libzstd.a
+                ${CMAKE_BINARY_DIR}/mlibc-root/lib/libz.a -lssl -lcrypto -lc
+            DEPENDS ${NET_TOOLS_SOURCE_DIR}/zupdate.c ${INSTANTOS_MLIBC_LIB_DIR}/libc.so ${ZUPDATE_LIBS}
+                ${CMAKE_SOURCE_DIR}/outside/iUserApps/outside/ilibcxx/include/instantos/settings.h
+            COMMENT "Building zupdate against mlibc"
+            VERBATIM
+        )
+        list(APPEND NET_TOOLS_INITRD_ENTRIES bin/zupdate:${NET_TOOLS_DIR}/zupdate bin/update-manager:${NET_TOOLS_DIR}/zupdate)
+        list(APPEND NET_TOOLS_DEPENDS ${NET_TOOLS_DIR}/zupdate)
     endif()
     # A bundle's NAME.app that runs stuff/bin/NAME (Ladybird's). The image keeps
     # Ladybird's bundle files in /lib/install/Ladybird: instant-install --update
@@ -684,6 +712,25 @@ add_custom_command(
 )
 add_custom_target(boot_initrd DEPENDS ${BOOT_INITRD_IMG})
 
+# The system's version (/System/version) and manifest (/System/manifest: every
+# file of the tree by SHA-256, what the update service compares; written by
+# tools/update/make-manifest.py when the initrd is packed). CI sets
+# ZANDEX_VERSION (0.1.0-alpha.N) and ZANDEX_CHANNEL in the environment.
+if(DEFINED ENV{ZANDEX_VERSION})
+    set(ZANDEX_VERSION "$ENV{ZANDEX_VERSION}" CACHE STRING "the system's version" FORCE)
+elseif(NOT DEFINED ZANDEX_VERSION)
+    set(ZANDEX_VERSION "0.1.0-dev" CACHE STRING "the system's version")
+endif()
+if(DEFINED ENV{ZANDEX_CHANNEL})
+    set(ZANDEX_CHANNEL "$ENV{ZANDEX_CHANNEL}" CACHE STRING "the system's update channel" FORCE)
+elseif(NOT DEFINED ZANDEX_CHANNEL)
+    set(ZANDEX_CHANNEL "alpha" CACHE STRING "the system's update channel")
+endif()
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/system-version
+    CONTENT "version=${ZANDEX_VERSION}\nchannel=${ZANDEX_CHANNEL}\n" @ONLY)
+set(SYSTEM_MANIFEST ${CMAKE_BINARY_DIR}/system-manifest)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
 # Every initrd entry. Also written to build/initrd-entries.txt, one per line,
 # so test images (tools/run-netsurf-suite.sh) can start from the real system.
 set(INSTANTOS_INITRD_ENTRIES
@@ -745,6 +792,8 @@ set(INSTANTOS_INITRD_ENTRIES
         System/Boot/iboot.efi:${CMAKE_BINARY_DIR}/BOOTX64.EFI
         System/Boot/kernel.efi:${CMAKE_BINARY_DIR}/INSTANTOS.EFI
         System/Boot/initrd:${BOOT_INITRD_IMG}
+        System/version:${CMAKE_BINARY_DIR}/system-version
+        System/manifest:${SYSTEM_MANIFEST}
         lib/ld-instantos.so:${CMAKE_BINARY_DIR}/ld-instantos.so
         lib/libinstant.so:${CMAKE_BINARY_DIR}/libinstant.so
         lib/libm.so.6:${CMAKE_BINARY_DIR}/libinstant.so
@@ -759,10 +808,12 @@ file(WRITE "${CMAKE_BINARY_DIR}/initrd-entries.txt" "${INSTANTOS_INITRD_ENTRY_LI
 
 add_custom_command(
     OUTPUT ${INITRD_IMG}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/update/make-manifest.py
+        ${CMAKE_BINARY_DIR}/initrd-entries.txt ${CMAKE_BINARY_DIR}/system-version ${SYSTEM_MANIFEST}
     COMMAND ${MKINITRD_EXE}
         ${INITRD_IMG}
         ${INSTANTOS_INITRD_ENTRIES}
-    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} cube tiles ui-demo notepad task-manager settings store music photos notes calendar calculator clock mail weather installer welcome input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting notify runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ZANDEX_THEME_FILE} ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-dark.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
+    DEPENDS mkInitrd_proj INSTANTOS.EFI BOOTX64.EFI ${BOOT_INITRD_IMG} ${CMAKE_BINARY_DIR}/system-version ${CMAKE_SOURCE_DIR}/tools/update/make-manifest.py cube tiles ui-demo notepad task-manager settings store music photos notes calendar calculator clock mail weather installer welcome input-manager graphics-compositor storage-manager log-saver gpu-test reboot process-manager network-manager font-manager audio-manager play audioctl clip settings-manager setting notify runas session-manager login background-switcher file-browser terminal net-smoke ld-instantos ilibcxx ${TCC_INITRD_DEPENDS} ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/JetBrainsMono-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/Inter-SemiBold.ttf ${ZANDEX_THEME_FILE} ${ASTER_THEME_FILE} ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Bold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansNotch-ExtraLight.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Regular.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-Medium.ttf ${CMAKE_SOURCE_DIR}/assets/fonts/StackSansText-SemiBold.ttf ${CMAKE_SOURCE_DIR}/assets/cursors/default.png ${CMAKE_SOURCE_DIR}/assets/images/InstantOS_sapph.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-orbit-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-tide-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-horizon-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-stack-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-arcs-dark.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-light.png ${CMAKE_SOURCE_DIR}/assets/backgrounds/zandex-pebbles-dark.png ${BASH_INITRD_DEPENDS} ${NET_TOOLS_DEPENDS} ${NETSURF_INITRD_DEPENDS} ${INSTANTOS_ICON_FILES} ${COMPOSITOR_MLIBC_DEPENDS} ${IDRV_INITRD_DEPENDS} ${APP_BUNDLE_DEPENDS}
     VERBATIM
 )
 

@@ -91,6 +91,7 @@ constexpr uint64_t kOpenAppend = 02000;
 constexpr uint64_t kOpenNonBlock = 04000;
 constexpr uint64_t kOpenDirectory = 0200000;
 constexpr uint64_t kOpenNoFollow = 0400000;
+constexpr uint64_t kOpenTmpFileBit = 020000000; // __O_TMPFILE (O_TMPFILE is it | O_DIRECTORY)
 // Flags the kernel accepts but does not act on: TTY / large-file / durability
 // advisory bits that GNU userland (gzip/grep/tar/coreutils, autotools configure)
 // routinely ORs into open()/openat(). The open path only inspects the acted-upon
@@ -1554,6 +1555,14 @@ uint64_t Syscall::sys_open(uint64_t path, uint64_t flags, uint64_t mode) {
     Process* current = Scheduler::get().getCurrentProcess();
     if (!current) return syscall_error(SysErrInvalid);
 
+    // O_TMPFILE (an unnamed file, made visible later by linkat of
+    // /proc/self/fd/N): no file system here has it. Linux answers such a file
+    // system with EOPNOTSUPP, which Qt (QTemporaryFile, QSaveFile) and glib take
+    // as "make a named temporary file instead"; EINVAL made Qt's saves fail
+    // once /proc existed (it tries O_TMPFILE only when /proc is there).
+    if ((flags & kOpenTmpFileBit) != 0) {
+        return syscall_error(SysErrOperationNotSupported);
+    }
     if ((flags & ~kOpenSupportedFlags) != 0 || (flags & kOpenAccessModeMask) == kOpenAccessModeMask) {
         return syscall_error(SysErrInvalid);
     }

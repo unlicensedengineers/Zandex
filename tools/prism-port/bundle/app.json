@@ -1,0 +1,16 @@
+// Prism Launcher, /Apps/PrismLauncher (plans/layout.md): Prism's tree is in
+// stuff/ (tools/prism-port/make-items.sh), prismlauncher.app runs
+// stuff/bin/prismlauncher.
+{
+	"name": "Prism Launcher",
+	"description": {
+		"default": "Minecraft launcher: instances, versions, mods and accounts",
+	},
+	"launch": "prismlauncher.app",
+	"icon": "prismlauncher.svg",
+	"keywords": ["minecraft", "launcher", "game", "games", "mods", "java"],
+	"extra": {
+		"window": "Prism Launcher",   // "Prism Launcher 12.0.0"
+		"note": "Minecraft",
+	},
+}

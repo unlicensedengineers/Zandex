@@ -62,8 +62,22 @@ jobs:
             !build/*.iso
           key: ports-v1-${{ hashFiles('tools/build-*.sh', 'tools/fetch-*.sh', 'tools/netsurf-port/**', 'tools/ci/deps.sh', '.github/workflows/alpha.yml', 'outside/iUserApps/outside/mlibc-sysdeps/**') }}
 
+      - name: Version
+        id: v
+        run: |
+          echo "version=${VERSION_BASE}-alpha.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "notes=$(git log -1 --format='%h %s' | tr -cd '[:print:]' | cut -c1-200)" >> "$GITHUB_OUTPUT"
+
+      # the image carries its version (/System/version) and manifest
       - name: Build Zandex
+        env:
+          ZANDEX_VERSION: ${{ steps.v.outputs.version }}
+          ZANDEX_CHANNEL: alpha
         run: bash tools/build-world.sh
+
+      # the system update: objects of every file, patches against the last alphas
+      - name: Update files
+        run: bash tools/update/make-release.sh
 
       - name: Build logs
         if: always()
@@ -76,17 +90,19 @@ jobs:
             fi
           done
 
-      - name: Version
-        id: v
-        run: |
-          echo "version=${VERSION_BASE}-alpha.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          echo "notes=$(git log -1 --format='%h %s' | tr -cd '[:print:]' | cut -c1-200)" >> "$GITHUB_OUTPUT"
-
       - name: Keep the ISO with the run
         uses: actions/upload-artifact@v4
         with:
           name: iso
           path: build/iboot.iso
+          retention-days: 14
+          compression-level: 0
+
+      - name: Keep the update with the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: update
+          path: build/release
           retention-days: 14
           compression-level: 0
 
@@ -108,6 +124,11 @@ jobs:
         with:
           name: iso
           path: build
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: update
+          path: build/release
 
       - name: Publish to pkg.zandex.org
         env:

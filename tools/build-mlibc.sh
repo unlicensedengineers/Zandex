@@ -148,6 +148,9 @@ cmp -s "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h" ||
   install -D -m 644 "$CLIPBOARD_H" "$MLIBC_INSTALL_DIR/include/instantos/clipboard.h"
 # Screen capture (the compositor's capture sessions: capture-test, Chromium's
 # desktop capturer, the screen recorder).
+SETTINGS_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/settings.h"
+cmp -s "$SETTINGS_H" "$MLIBC_INSTALL_DIR/include/instantos/settings.h" ||
+  install -D -m 644 "$SETTINGS_H" "$MLIBC_INSTALL_DIR/include/instantos/settings.h"
 CAPTURE_H="$ROOT/outside/iUserApps/outside/ilibcxx/include/instantos/capture.h"
 cmp -s "$CAPTURE_H" "$MLIBC_INSTALL_DIR/include/instantos/capture.h" ||
   install -D -m 644 "$CAPTURE_H" "$MLIBC_INSTALL_DIR/include/instantos/capture.h"

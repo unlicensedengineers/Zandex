@@ -3328,6 +3328,43 @@ static void test_async_signals(void){
 // Many handles (handles.cpp: chunks made as needed, up to MaxHandles) and
 // RLIMIT_NOFILE (GetRlimit/SetRlimit).
 enum { N_GETRLIMIT=177, N_SETRLIMIT=178, RLIM_NOFILE=7, E_MFILE=24 };
+// /proc (src/fs/procfs): made up when read.
+static i64 slurp(const char* path,char* buf,u64 cap){
+    i64 fd=t_open(path,0,0); if(fd<0) return fd;
+    u64 n=0; for(;;){ i64 r=SC3(N_READ,fd,buf+n,cap-1-n); if(r<=0) break; n+=(u64)r; if(n+1>=cap) break; }
+    SC1(N_CLOSE,fd); buf[n]=0; return (i64)n;
+}
+static void test_procfs(void){
+    section("/proc");
+    static char b[16384]; i64 n;
+    n=slurp("/proc/cpuinfo",b,sizeof b);
+    checkv(n>0&&contains(b,(u64)n,"processor\t: 0")&&contains(b,(u64)n,"flags\t\t:")&&contains(b,(u64)n," sse2"),"cpuinfo: processor 0, flags",n);
+    n=slurp("/proc/meminfo",b,sizeof b);
+    checkv(n>0&&contains(b,(u64)n,"MemTotal:")&&contains(b,(u64)n,"MemAvailable:")&&contains(b,(u64)n," kB\n"),"meminfo: MemTotal, MemAvailable",n);
+    n=slurp("/proc/stat",b,sizeof b);
+    checkv(n>0&&smemcmp(b,"cpu  ",5)==0&&contains(b,(u64)n,"\ncpu0 ")&&contains(b,(u64)n,"btime "),"stat: cpu, cpu0, btime",n);
+    n=slurp("/proc/mounts",b,sizeof b);
+    checkv(n>0&&contains(b,(u64)n," /proc proc ro "),"mounts lists /proc",n);
+    n=slurp("/proc/uptime",b,sizeof b); checkv(n>3&&contains(b,(u64)n,"."),"uptime",n);
+    n=slurp("/proc/loadavg",b,sizeof b); checkv(n>0&&contains(b,(u64)n,"/"),"loadavg",n);
+    i64 pid=SC0(N_GETPID);
+    char want[16]; int w=0; { char t[16]; int k=0; i64 v=pid; do{t[k++]=(char)('0'+v%10);v/=10;}while(v); while(k) want[w++]=t[--k]; want[w]=0; }
+    char lb[64]; memset(lb,0,sizeof lb); i64 r=SC3(N_READLINK,"/proc/self",lb,sizeof lb);
+    checkv(r==w&&smemcmp(lb,want,(u64)w)==0,"readlink /proc/self = own pid",r);
+    n=slurp("/proc/self/status",b,sizeof b);
+    checkv(n>0&&contains(b,(u64)n,"Pid:\t")&&contains(b,(u64)n,want),"/proc/self/status names the pid",n);
+    n=slurp("/proc/self/stat",b,sizeof b); checkv(n>0&&smemcmp(b,want,(u64)w)==0,"/proc/self/stat starts with the pid",n);
+    memset(lb,0,sizeof lb); r=SC3(N_READLINK,"/proc/self/exe",lb,sizeof lb); checkv(r>1&&lb[0]=='/',"readlink /proc/self/exe is a path",r);
+    n=slurp("/proc/self/cmdline",b,sizeof b); checkv(n>1&&b[n-1]==0,"cmdline ends with NUL",n);
+    struct Stat st; memset(&st,0,sizeof st);
+    ok(SC2(N_STAT,"/proc/self",&st),"stat /proc/self (follows to the pid dir)");
+    err(SC2(N_STAT,"/proc/999999",&st),E_NOENT,"no such process: ENOENT");
+    err(t_open("/proc/cpuinfo",1,0),30,"write: EROFS");
+    n=slurp("/sys/devices/system/cpu/online",b,sizeof b); checkv(n>0&&b[0]=='0',"/sys/devices/system/cpu/online",n);
+    /* O_TMPFILE (020000000|O_DIRECTORY, read-write): EOPNOTSUPP as on Linux, so Qt falls back to a named file */
+    err(t_open("/tmp",020200002,0600),95,"O_TMPFILE: EOPNOTSUPP");
+}
+
 static void test_many_handles(void){
     section("many handles, RLIMIT_NOFILE");
     struct { u64 cur,max; } r={0,0};
@@ -3446,6 +3483,7 @@ void _start(void){
     test_vmo_children();     // snapshots, slices, commit/decommit/zero (step 2)
     test_vmo_files();        // a file's pages as a VMO (step 3)
     test_fault_keeps_simd(); // a page fault must not change the program's xmm registers
+    test_procfs();       // /proc and /sys/devices/system/cpu
     test_fd_path();      // P2.1c: fd->path syscall + *at resolve/compose mechanism
     test_modules();      // .idrv driver modules: ModuleList/ModuleLoad, the disk's /drivers
 

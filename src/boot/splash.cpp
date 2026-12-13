@@ -96,4 +96,25 @@ void finish() {
     gActive = false;
 }
 
+namespace {
+bool gUpdating = false;
+int gUpdateTurn = 0;
+}
+
+void updating(int permille) {
+    if (!gActive || !gFramebuffer) return;
+    const iboot::splash::Target t = target();
+    const bool whole = !gUpdating;
+    gUpdating = true;
+    gUpdateTurn = (gUpdateTurn + 9) % 1000;
+    iboot::splash::updating(t, gUpdateTurn, permille / 10, whole);
+    flush(0, 0, t.width, t.height);
+}
+
+void updatingDone() {
+    if (!gUpdating) return;
+    gUpdating = false;
+    redraw();
+}
+
 }  // namespace BootSplash

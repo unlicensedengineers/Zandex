@@ -1,0 +1,8 @@
+{
+    "name": "qView",
+    "description": { "default": "A minimal image viewer: open a picture, then flip through its folder" },
+    "launch": "qview.app",
+    "icon": "qview.svg",
+    "keywords": ["image", "picture", "photo", "viewer", "png", "jpeg", "gif", "svg"],
+    "extra": { "window": "qView", "note": "Images" }
+}

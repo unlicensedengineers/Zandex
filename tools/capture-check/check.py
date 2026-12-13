@@ -33,9 +33,9 @@ QCODES = {" ": ("spc",), "|": ("shift", "backslash"), ">": ("shift", "dot"), "/"
           "-": ("minus",), "_": ("shift", "minus"), "&": ("shift", "7"), "2": ("2",)}
 
 TASKBAR_H, TASKBAR_MARGIN, TRAY = 52, 12, 36
-ACCENT = (0x62, 0x49, 0xd8)   # accent/primary, light mode
-DANGER_SOFT = (0xfc, 0xe4, 0xe9)   # status/danger-bg: the sharing button
-DANGER = (0xb4, 0x37, 0x4c)        # status/danger
+ACCENT = (0x25, 0x59, 0xe0)   # accent/primary, Zandex light (action)
+DANGER_SOFT = (0xfd, 0xee, 0xe6)   # status/danger-bg (Zandex light): the sharing button
+DANGER = (0xb4, 0x48, 0x1a)        # status/danger (Zandex light)
 
 
 def pixel(img, x, y):
@@ -217,7 +217,7 @@ class Check:
         time.sleep(1.5)
         card = self.shot("question")
         # The card (440 x 200, centred) is white over a white window; its Allow
-        # button is the accent (Aster's violet).
+        # button is the accent (Zandex blue).
         box = (w // 2 - 220, h // 2 - 100, w // 2 + 220, h // 2 + 100)
         allow, _ = card.find(ACCENT, box)
         self.check(allow > 400, "the question is drawn in the middle of the screen, Allow in the accent",
