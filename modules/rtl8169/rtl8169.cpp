@@ -254,6 +254,24 @@ void writeHex(uint64_t value, int digits) {
     log(text);
 }
 
+void writeDecimal(uint32_t value) {
+    char digits[11];
+    int k = 0;
+    do { digits[k++] = static_cast<char>('0' + value % 10); value /= 10; } while (value && k < 10);
+    char text[11];
+    int n = 0;
+    while (k) text[n++] = digits[--k];
+    text[n] = '\0';
+    log(text);
+}
+
+// The 1st, 10th, 100th, ... time: enough to see in a PC's log whether frames
+// go out and come in at all, without filling it.
+bool logPoint(uint32_t n) {
+    while (n >= 10 && n % 10 == 0) n /= 10;
+    return n == 1;
+}
+
 int irqClaim(void* context);
 uint32_t irqHandle(void*) { return IDRV_IRQ_NET_RECEIVE; }
 const IdrvIrqOps kIrqOps = {irqClaim, irqHandle};
@@ -327,6 +345,12 @@ private:
     uint16_t txCurrent;
 
     uint8_t macAddr[6];
+
+    // Diagnostics for real hardware (logged at logPoint counts).
+    uint32_t txCount;
+    uint32_t rxCount;
+    uint32_t rxErrors;
+    uint32_t irqCount;
 };
 
 RTL8169 gNic;
@@ -645,6 +669,18 @@ void RTL8169::start() {
     write32(REG_MAR0 + 4, 0xFFFFFFFFu);
     write32(REG_MAR0, 0xFFFFFFFFu);
     write32(REG_RX_CONFIG, rxConfig | RX_ACCEPT_BROADCAST | RX_ACCEPT_MULTICAST | RX_ACCEPT_MY_PHYS);
+
+    log("[net] rtl8169: started, rx config ");
+    writeHex(read32(REG_RX_CONFIG), 8);
+    log(" tx config ");
+    writeHex(read32(REG_TX_CONFIG), 8);
+    log(" cmd ");
+    writeHex(read8(REG_CHIP_CMD), 2);
+    if (!is8125(macVersion)) {
+        log(" misc ");
+        writeHex(read32(REG_MISC), 8);
+    }
+    log("\n");
 }
 
 void RTL8169::setupInterrupts() {
@@ -669,6 +705,13 @@ bool RTL8169::claimInterrupt() {
         return false;
     }
     irqAck(status);
+    if (logPoint(++irqCount)) {
+        log("[net] rtl8169: interrupt ");
+        writeDecimal(irqCount);
+        log(", status ");
+        writeHex(status, is8125(macVersion) ? 8 : 4);
+        log("\n");
+    }
     // The receive ring ran full (the kernel drained it too late) or the chip's
     // FIFO did: frames were lost. Logged at the 1st, 10th, 100th, ... time, so
     // a PC log shows whether stalled connections had lost packets under them.
@@ -727,6 +770,23 @@ bool RTL8169::sendPacket(const void* data, size_t len) {
     } else {
         write8(REG_TX_POLL, TX_POLL_NORMAL);
     }
+    if (logPoint(++txCount)) {
+        // The chip clears OWN on each frame it has sent: if nearly all stay
+        // owned, nothing leaves the card.
+        uint32_t waiting = 0;
+        for (size_t i = 0; i < TX_DESCRIPTORS; ++i) {
+            if (txRing[i].opts1 & DESC_OWN) ++waiting;
+        }
+        log("[net] rtl8169: sent ");
+        writeDecimal(txCount);
+        log(" frames, ");
+        writeDecimal(waiting);
+        log(" not yet taken by the chip; received ");
+        writeDecimal(rxCount);
+        log(", errors ");
+        writeDecimal(rxErrors);
+        log("\n");
+    }
     return true;
 }
 
@@ -751,6 +811,17 @@ int RTL8169::receivePacket(void* buffer, size_t maxLen) {
             const size_t copied = frame < maxLen ? frame : maxLen;
             memcpy(buffer, rxBuffers + rxCurrent * BUFFER_SIZE, copied);
             result = static_cast<int>(copied);
+            if (logPoint(++rxCount)) {
+                log("[net] rtl8169: received ");
+                writeDecimal(rxCount);
+                log(" frames\n");
+            }
+        } else if (logPoint(++rxErrors)) {
+            log("[net] rtl8169: bad frame ");
+            writeDecimal(rxErrors);
+            log(", descriptor status ");
+            writeHex(status, 8);
+            log("\n");
         }
         const bool last = rxCurrent == RX_DESCRIPTORS - 1;
         desc.opts2 = 0;

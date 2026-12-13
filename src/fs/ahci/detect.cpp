@@ -29,20 +29,32 @@ bool AHCIDetector::checkDevice(uint8_t bus, uint8_t slot, uint8_t func, uint64_t
     uint8_t subclass = pciConfigReadByte(bus, slot, func, PCI_SUBCLASS);
     uint8_t progIF = pciConfigReadByte(bus, slot, func, PCI_PROG_IF);
     
-    const bool ahci = classCode == PCI_CLASS_MASS_STORAGE && subclass == PCI_SUBCLASS_SATA && progIF == PCI_PROG_IF_AHCI;
+    if (classCode != PCI_CLASS_MASS_STORAGE) return false;
+
+    const bool ahci = subclass == PCI_SUBCLASS_SATA && progIF == PCI_PROG_IF_AHCI;
     // Intel's SATA controllers in RAID (RST) mode say "RAID controller" but are
     // AHCI underneath, with the same registers behind BAR5; Linux's ahci driver
     // takes them the same way. Many desktops ship set to RAID. initialize()
     // refuses one whose registers don't read as AHCI.
-    const bool intelRaid = vendorID == 0x8086 && classCode == PCI_CLASS_MASS_STORAGE &&
-                           subclass == PCI_SUBCLASS_RAID &&
-                           (pciConfigReadDword(bus, slot, func, PCI_BAR5) & 0x1) == 0 &&
-                           (pciConfigReadDword(bus, slot, func, PCI_BAR5) & 0xFFFFFFF0) != 0;
+    const uint32_t bar5Low = pciConfigReadDword(bus, slot, func, PCI_BAR5);
+    const bool bar5Is64 = (bar5Low & 0x7) == 0x4;
+    const uint32_t bar5High = bar5Is64 ? pciConfigReadDword(bus, slot, func, PCI_BAR5 + 4) : 0;
+    const bool bar5Memory = (bar5Low & 0x1) == 0 && ((bar5Low & 0xFFFFFFF0) != 0 || bar5High != 0);
+    const bool intelRaid = vendorID == 0x8086 && subclass == PCI_SUBCLASS_RAID && bar5Memory;
+
+    // Every storage controller, and what became of it: a PC that shows no
+    // disks says why in its log (dmesg | grep AHCI).
+    Console::get().log("[AHCI] storage controller {}:{}.{} vendor {} device {} class 1/{}/{} BAR5 {}:{} -> {}",
+                       (unsigned)bus, (unsigned)slot, (unsigned)func,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(vendorID)),
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(pciConfigReadWord(bus, slot, func, PCI_DEVICE_ID))),
+                       (unsigned)subclass, (unsigned)progIF,
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(bar5High)),
+                       reinterpret_cast<void*>(static_cast<uintptr_t>(bar5Low)),
+                       ahci ? "AHCI, used" : intelRaid ? "Intel RAID mode, used as AHCI"
+                       : subclass == PCI_SUBCLASS_RAID ? "RAID, skipped (not Intel, or no memory BAR5)"
+                       : "not SATA AHCI, skipped");
     if (ahci || intelRaid) {
-        if (intelRaid) {
-            Console::get().log("[AHCI] Intel SATA controller in RAID mode (device {}): using it as AHCI",
-                               reinterpret_cast<void*>(static_cast<uintptr_t>(pciConfigReadWord(bus, slot, func, PCI_DEVICE_ID))));
-        }
         uint32_t bar5 = pciConfigReadDword(bus, slot, func, PCI_BAR5);
         Console::get().drawText("[AHCI] BAR5 raw: 0x");
         Console::get().drawHex(bar5);
