@@ -20,3 +20,4 @@ t /Linux/usr/bin/python3 -c 'import threading; r=[]; ts=[threading.Thread(target
 /bin/dmesg | grep -E "\[linux\]|crash|\[signal\]" >> $L 2>&1
 echo END >> $L
 sync
+/bin/poweroff

@@ -663,6 +663,12 @@ foreach(bundle "Terminal terminal terminal terminal"
         Apps/${bundle_name}/${bundle_file}.svg:${CMAKE_SOURCE_DIR}/assets/icons/${bundle_icon}.svg)
     list(APPEND APP_BUNDLE_DEPENDS ${bundle_json})
 endforeach()
+# Ubuntu: the Terminal under another name, which runs /Linux/bin/bash.
+list(APPEND APP_BUNDLE_ENTRIES
+    Apps/Ubuntu/app.json:${CMAKE_SOURCE_DIR}/outside/iUserApps/terminal/ubuntu.json
+    Apps/Ubuntu/ubuntu.app:${CMAKE_BINARY_DIR}/terminal
+    Apps/Ubuntu/ubuntu.svg:${CMAKE_SOURCE_DIR}/assets/icons/terminal.svg)
+list(APPEND APP_BUNDLE_DEPENDS ${CMAKE_SOURCE_DIR}/outside/iUserApps/terminal/ubuntu.json)
 
 # The theme files: each one's source is a compiled-in copy in the UI library
 # (Zandex is the default the library falls back to), so the two cannot

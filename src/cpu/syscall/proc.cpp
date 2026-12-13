@@ -454,11 +454,19 @@ uint64_t Syscall::sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
         return syscall_error(SysErrInvalid);
     }
     current->closeOnExecHandles();
+    // A Linux program's descriptor table goes on only into another Linux
+    // program (src/abi/linux.cpp finishes it at the first call); anything
+    // else takes the fd stash instead.
+    if (current->abiKind() != Abi::KindLinux && current->linuxState()) {
+        Abi::linuxRelease(current->linuxState());
+        current->setLinuxState(nullptr);
+    }
     current->setName(absolutePath);
 
     uint64_t kernelStack = current->getKernelStack() & ~0xFULL;
     kernelStack -= 8;
-    *reinterpret_cast<uint64_t*>(kernelStack) = current->getUserStack();
+    // Bit 0: a Linux program (processTrampoline enters it with rdx 0).
+    *reinterpret_cast<uint64_t*>(kernelStack) = current->getUserStack() | (current->abiKind() == Abi::KindLinux ? 1 : 0);
     kernelStack -= 8;
     *reinterpret_cast<uint64_t*>(kernelStack) = entry;
 

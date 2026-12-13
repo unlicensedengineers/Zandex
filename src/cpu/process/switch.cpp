@@ -76,6 +76,9 @@ extern "C" __attribute__((naked)) void processTrampoline() {
         "mov rsp, r12\n"
         "mov rax, [rsp + 0]\n"
         "mov rbx, [rsp + 8]\n"
+        // Bit 0 of the user stack word: a Linux program (rdx 0 at entry).
+        "mov r12, rbx\n"
+        "and rbx, -2\n"
         "add rsp, 16\n"
         "push 0x1B\n"
         "push rbx\n"
@@ -95,13 +98,17 @@ extern "C" __attribute__((naked)) void processTrampoline() {
         "xor r9, r9\n"
         "xor r10, r10\n"
         "xor r11, r11\n"
-        "xor r12, r12\n"
         "xor r13, r13\n"
         "xor r14, r14\n"
         "xor r15, r15\n"
         "swapgs\n"   // kernel GS -> user GS (see percpu.hpp)
         "mov rcx, [rbx]\n"
         "lea rdx, [rbx + 8]\n"
+        "test r12b, 1\n"
+        "jz 1f\n"
+        "xor edx, edx\n"
+        "1:\n"
+        "xor r12, r12\n"
         "iretq\n"
         ".att_syntax prefix\n"
     );

@@ -285,6 +285,26 @@ static void handleException(InterruptFrame* frame) {
         default: break;
         }
         if (current && current->takeFaultSignal(frame, faultSignal, faultInfo)) {
+            // A fault a program's own handler takes is otherwise silent; the
+            // first few are logged (a handler that returns faults again).
+            static uint32_t handledLeft = 12;
+            if (handledLeft) {
+                --handledLeft;
+                auto& con = Console::get();
+                con.drawText("[signal] pid ");
+                con.drawNumber(static_cast<int64_t>(current->getPID()));
+                con.drawText(" (");
+                con.drawText(current->getName());
+                con.drawText(") fault ");
+                con.drawNumber(static_cast<int64_t>(frame->interrupt));
+                con.drawText(" at rip ");
+                con.drawHex(frame->rip);
+                con.drawText(" addr ");
+                con.drawHex(faultInfo.addr);
+                con.drawText(" err ");
+                con.drawHex(frame->errCode);
+                con.drawText(", to its handler\n");
+            }
             return;
         }
 

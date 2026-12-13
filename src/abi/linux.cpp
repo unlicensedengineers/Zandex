@@ -19,9 +19,11 @@
 #include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/tty/pty.hpp>
+#include <cpu/syscall/epoll.hpp>
 #include <fs/vfs/vfs.hpp>
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
+#include <memory/vmm.hpp>
 
 namespace Abi {
 
@@ -40,6 +42,9 @@ struct LinuxState {
   LinuxFd* fds;
   int cap;
   uint32_t umask;
+  // Set before exec: a successful exec never comes back to the caller (the
+  // new image starts at once), so the new program's first call finishes it.
+  bool execPending;
 };
 
 int64_t err(int e) { return -static_cast<int64_t>(e); }
@@ -53,7 +58,9 @@ bool startsWithDir(const char* path, const char* dir) {
 }
 
 // The system's own trees a Linux program sees as they are.
-const char* const kHostTrees[] = {"/proc", "/dev", "/sys", "/tmp", "/Users", "/XTDrives", "/Apps", "/Linux"};
+const char* const kHostTrees[] = {"/proc", "/dev", "/sys", "/tmp", "/Users", "/XTDrives", "/Apps", "/Linux",
+                                  // the network's, kept by network-manager
+                                  "/etc/resolv.conf", "/etc/hosts", "/etc/hostname"};
 
 bool growFds(LinuxState* st, int need) {
   if (need <= st->cap) return true;
@@ -77,6 +84,7 @@ LinuxState* newState() {
   st->fds = nullptr;
   st->cap = 0;
   st->umask = 022;
+  st->execPending = false;
   if (!growFds(st, 64)) {
     kfree(st);
     return nullptr;
@@ -92,6 +100,17 @@ bool handleAlive(Process* p, uint64_t h) {
 // that exec'd it (or posix_spawn's), else stdin/stdout/stderr.
 LinuxState* stateOf(Process* p) {
   auto* st = static_cast<LinuxState*>(p->linuxState());
+  if (st && st->execPending) {
+    // After a Linux program exec'd another: the table goes on, less what
+    // close-on-exec closed; the stash made for the exec is not needed.
+    st->execPending = false;
+    p->dropFdStash();
+    p->linuxClearTid = 0;
+    for (int i = 0; i < st->cap; ++i) {
+      if (st->fds[i].handle != kFree && !handleAlive(p, st->fds[i].handle)) st->fds[i] = {kFree, 0};
+      st->fds[i].dirPos = 0;
+    }
+  }
   if (st) return st;
   st = newState();
   if (!st) return nullptr;
@@ -791,36 +810,27 @@ struct LinuxCalls {
       if (st->fds[i].handle != Abi::kFree) top = i + 1;
     }
     if (top < 3) top = 3;
+    // Handles close-on-exec will close are left out.
     if (uint64_t* stash = p->makeFdStash(top)) {
       for (int i = 0; i < top; ++i) {
         const uint64_t h = st->fds[i].handle;
+        bool cloexec = false;
+        if (h != Abi::kFree && h >= 3 && p->getHandleCloseOnExec(h, &cloexec) && cloexec) {
+          stash[i] = 0;
+          continue;
+        }
         stash[i] = h == Abi::kFree ? (i < 3 ? static_cast<uint64_t>(i) : 0) : h;
       }
       p->setFdStashCount(top);
     }
+    // Success does not return here: the new image starts at once. A Linux
+    // program finishes the table at its first call (stateOf); for a posix or
+    // native one the table is dropped there too (linuxSyscall is never
+    // reached, so releaseSharedState frees it at the end).
+    st->execPending = true;
     const uint64_t r = s.sys_exec(ptr(host), argv, envp);
-    if (Abi::isErr(r)) {
-      p->dropFdStash();
-      return r;
-    }
-    p->linuxClearTid = 0;
-    if (p->abiKind() == Abi::KindLinux) {
-      // Still Linux: the table goes on, less what close-on-exec closed.
-      p->dropFdStash();
-      for (int i = 0; i < st->cap; ++i) {
-        if (st->fds[i].handle != Abi::kFree && !Abi::handleAlive(p, st->fds[i].handle)) st->fds[i] = {Abi::kFree, 0};
-        st->fds[i].dirPos = 0;
-      }
-    } else {
-      // A posix or native program: its libc takes the stash, less closed ones.
-      if (uint64_t* stash = p->getFdStash()) {
-        for (int i = 3; i < p->getFdStashCount(); ++i) {
-          if (stash[i] && !Abi::handleAlive(p, stash[i])) stash[i] = 0;
-        }
-      }
-      Abi::linuxRelease(st);
-      p->setLinuxState(nullptr);
-    }
+    st->execPending = false;
+    p->dropFdStash();
     return r;
   }
 
@@ -1010,6 +1020,195 @@ struct LinuxCalls {
   }
 
   // Socket calls with an address the kernel takes as an IPv4 sockaddr_in.
+  // ---- sendmsg/recvmsg: AF_UNIX ones carry descriptors (SCM_RIGHTS) ----
+  struct LinuxMsghdr {
+    uint64_t name;
+    uint32_t nameLen, pad0;
+    uint64_t iov, iovLen, control, controlLen;
+    int32_t flags, pad1;
+  };
+
+  // The data of an iovec array: one piece as it is, several gathered into
+  // scratch (up to 16 KiB: a short send, as a stream socket may make).
+  bool gather(const LinuxMsghdr& m, uint64_t* buf, uint64_t* len) {
+    if (m.iovLen == 0) { *buf = 0; *len = 0; return true; }
+    if (m.iovLen == 1) {
+      uint64_t v[2];
+      if (!fromUser(v, m.iov, 16)) return false;
+      *buf = v[0];
+      *len = v[1];
+      return true;
+    }
+    uint8_t* out = static_cast<uint8_t*>(take(16384));
+    if (!out || m.iovLen > 1024) return false;
+    uint64_t n = 0;
+    for (uint64_t i = 0; i < m.iovLen && n < 16384; ++i) {
+      uint64_t v[2];
+      if (!fromUser(v, m.iov + i * 16, 16)) return false;
+      const uint64_t part = v[1] < 16384 - n ? v[1] : 16384 - n;
+      if (part && !fromUser(out + n, v[0], part)) return false;
+      n += part;
+    }
+    *buf = ptr(out);
+    *len = n;
+    return true;
+  }
+
+  uint64_t sendmsg(int64_t fd, uint64_t user, uint64_t flags) {
+    const int64_t h = handleOf(fd);
+    if (h < 0) return Abi::uerr(SysErrBadFile);
+    LinuxMsghdr m;
+    if (!fromUser(&m, user, sizeof(m))) return Abi::uerr(SysErrFault);
+    uint64_t buf, len;
+    if (!gather(m, &buf, &len)) return Abi::uerr(SysErrFault);
+    // SCM_RIGHTS descriptors as handles.
+    auto* handles = static_cast<uint64_t*>(take(kSocketMaxRights * 8));
+    if (!handles) return Abi::uerr(SysErrNoMemory);
+    uint32_t count = 0;
+    if (m.control && m.controlLen >= 16) {
+      uint8_t* c = static_cast<uint8_t*>(take(m.controlLen > 4096 ? 4096 : m.controlLen));
+      const uint64_t cl = m.controlLen > 4096 ? 4096 : m.controlLen;
+      if (!c || !fromUser(c, m.control, cl)) return Abi::uerr(SysErrFault);
+      for (uint64_t at = 0; at + 16 <= cl;) {
+        uint64_t clen;
+        int32_t level, type;
+        memcpy(&clen, c + at, 8);
+        memcpy(&level, c + at + 8, 4);
+        memcpy(&type, c + at + 12, 4);
+        if (clen < 16 || at + clen > cl) break;
+        if (level == 1 && type == 1) {   // SOL_SOCKET, SCM_RIGHTS
+          for (uint64_t o = 16; o + 4 <= clen && count < kSocketMaxRights; o += 4) {
+            int32_t f;
+            memcpy(&f, c + at + o, 4);
+            const int64_t fh = handleOf(f);
+            if (fh < 0) return Abi::uerr(SysErrBadFile);
+            handles[count++] = static_cast<uint64_t>(fh);
+          }
+        }
+        at += (clen + 7) & ~7ULL;
+      }
+    }
+    auto* k = static_cast<SocketMessage*>(take(sizeof(SocketMessage)));
+    if (!k) return Abi::uerr(SysErrNoMemory);
+    *k = SocketMessage{buf, len, ptr(handles), count, 0};
+    const uint64_t r = s.sys_socket_sendmsg(static_cast<uint64_t>(h), ptr(k), flags);
+    if (r != Abi::uerr(SysErrOperationNotSupported)) return r;
+    // Not AF_UNIX: plain send/sendto.
+    if (count) return Abi::uerr(SysErrOperationNotSupported);
+    if (m.name && m.nameLen) {
+      auto* addr = static_cast<uint8_t*>(take(128));
+      if (!addr || !fromUser(addr, m.name, m.nameLen > 128 ? 128 : m.nameLen)) return Abi::uerr(SysErrFault);
+      return s.sys_sendto(static_cast<uint64_t>(h), buf, len, flags, ptr(addr));
+    }
+    return s.sys_send(static_cast<uint64_t>(h), buf, len, flags);
+  }
+
+  uint64_t recvmsg(int64_t fd, uint64_t user, uint64_t flags) {
+    const int64_t h = handleOf(fd);
+    if (h < 0) return Abi::uerr(SysErrBadFile);
+    LinuxMsghdr m;
+    if (!fromUser(&m, user, sizeof(m))) return Abi::uerr(SysErrFault);
+    // One piece: read straight into it; several: into scratch, then scattered.
+    uint64_t buf = 0, len = 0;
+    uint8_t* bounce = nullptr;
+    if (m.iovLen == 1) {
+      uint64_t v[2];
+      if (!fromUser(v, m.iov, 16)) return Abi::uerr(SysErrFault);
+      buf = v[0];
+      len = v[1];
+    } else if (m.iovLen > 1) {
+      if (m.iovLen > 1024) return Abi::uerr(SysErrInvalid);
+      for (uint64_t i = 0; i < m.iovLen; ++i) {
+        uint64_t v[2];
+        if (!fromUser(v, m.iov + i * 16, 16)) return Abi::uerr(SysErrFault);
+        len += v[1];
+      }
+      if (len > 16384) len = 16384;
+      bounce = static_cast<uint8_t*>(take(16384));
+      if (!bounce) return Abi::uerr(SysErrNoMemory);
+      buf = ptr(bounce);
+    }
+    const uint32_t room = m.control && m.controlLen > 16 ? static_cast<uint32_t>((m.controlLen - 16) / 4) : 0;
+    const uint32_t cap = room < kSocketMaxRights ? room : kSocketMaxRights;
+    auto* handles = static_cast<uint64_t*>(take(kSocketMaxRights * 8));
+    auto* k = static_cast<SocketMessage*>(take(sizeof(SocketMessage)));
+    if (!handles || !k) return Abi::uerr(SysErrNoMemory);
+    *k = SocketMessage{buf, len, ptr(handles), cap, 0};
+    uint64_t r = s.sys_socket_recvmsg(static_cast<uint64_t>(h), ptr(k), flags);
+    uint32_t got = 0, outFlags = 0;
+    if (r == Abi::uerr(SysErrOperationNotSupported)) {
+      r = recvfrom(h, buf, len, flags, m.name, m.name ? user + 8 : 0);
+      if (Abi::isErr(r)) return r;
+    } else {
+      if (Abi::isErr(r)) return r;
+      got = k->handleCount;
+      outFlags = k->flags;
+      if (m.name) {   // AF_UNIX peers have no names here
+        const uint32_t zero = 0;
+        toUser(user + 8, &zero, 4);
+      }
+    }
+    if (bounce) {
+      uint64_t done = 0;
+      for (uint64_t i = 0; i < m.iovLen && done < r; ++i) {
+        uint64_t v[2];
+        if (!fromUser(v, m.iov + i * 16, 16)) return Abi::uerr(SysErrFault);
+        const uint64_t part = v[1] < r - done ? v[1] : r - done;
+        if (part && !toUser(v[0], bounce + done, part)) return Abi::uerr(SysErrFault);
+        done += part;
+      }
+    }
+    // Received handles become descriptors in one SCM_RIGHTS message.
+    uint64_t controlLen = 0;
+    if (got) {
+      uint8_t* c = static_cast<uint8_t*>(take(16 + got * 4 + 8));
+      if (!c) return Abi::uerr(SysErrNoMemory);
+      const uint64_t clen = 16 + got * 4;
+      const int32_t level = 1, type = 1;
+      memcpy(c, &clen, 8);
+      memcpy(c + 8, &level, 4);
+      memcpy(c + 12, &type, 4);
+      for (uint32_t i = 0; i < got; ++i) {
+        int64_t nfd = Abi::fdInstall(st, handles[i]);
+        if (nfd >= 0 && (flags & 0x40000000)) s.sys_fcntl(handles[i], 2, 1);   // MSG_CMSG_CLOEXEC
+        const int32_t f = static_cast<int32_t>(nfd);
+        memcpy(c + 16 + i * 4, &f, 4);
+      }
+      controlLen = (clen + 7) & ~7ULL;
+      if (controlLen > m.controlLen) controlLen = clen;
+      if (!toUser(m.control, c, clen)) return Abi::uerr(SysErrFault);
+    }
+    const int32_t mflags = static_cast<int32_t>(outFlags);
+    toUser(user + 40, &controlLen, 8);
+    toUser(user + 48, &mflags, 4);
+    return r;
+  }
+
+  // mremap: shrink in place, else (MREMAP_MAYMOVE) a new anonymous mapping
+  // with the contents copied. Fine for malloc's chunks and private copies.
+  uint64_t mremap(uint64_t old, uint64_t oldLen, uint64_t newLen, uint64_t flags) {
+    oldLen = (oldLen + 4095) & ~4095ULL;
+    newLen = (newLen + 4095) & ~4095ULL;
+    if (newLen == 0 || (old & 4095)) return Abi::uerr(SysErrInvalid);
+    if (newLen <= oldLen) {
+      if (newLen < oldLen) s.sys_munmap(old + newLen, oldLen - newLen);
+      return old;
+    }
+    if (!(flags & 1)) return Abi::uerr(SysErrNoMemory);
+    const uint64_t to = s.sys_mmap(0, newLen, 0);
+    if (Abi::isErr(to)) return to;
+    for (uint64_t off = 0; off < oldLen; off += 16384) {
+      const uint64_t part = oldLen - off < 16384 ? oldLen - off : 16384;
+      uint8_t* b = scratch + Abi::kScratchBytes - 16384;
+      if (!fromUser(b, old + off, part) || !toUser(to + off, b, part)) {
+        s.sys_munmap(to, newLen);
+        return Abi::uerr(SysErrFault);
+      }
+    }
+    s.sys_munmap(old, oldLen);
+    return to;
+  }
+
   uint64_t recvfrom(int64_t h, uint64_t buf, uint64_t len, uint64_t flags, uint64_t addr, uint64_t addrLen) {
     if (!addr || !addrLen) return s.sys_recv(static_cast<uint64_t>(h), buf, len, flags);
     auto* src = static_cast<uint8_t*>(take(16));
@@ -1099,9 +1298,68 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
       return select(a1, a2, a3, a4, ms);
     }
     case 24: return s.sys_yield();
-    case 25: return Abi::uerr(SysErrNoMemory);   // mremap: glibc's realloc copies instead
+    case 25: return mremap(a1, a2, a3, a4);
+    case 46: return sendmsg(i1, a2, a3);
+    case 307: case 299: {   // sendmmsg, recvmmsg: one message at a time (struct mmsghdr is 64 bytes)
+      const uint64_t max = a3 > 1024 ? 1024 : a3;
+      uint64_t done = 0;
+      for (; done < max; ++done) {
+        const uint64_t mark = used;
+        const uint64_t r = n == 307 ? sendmsg(i1, a2 + done * 64, a4)
+                                    : recvmsg(i1, a2 + done * 64, done ? (a4 | 0x40) : a4);   // MSG_DONTWAIT after the first
+        used = mark;
+        if (Abi::isErr(r)) {
+          if (done) break;
+          return r;
+        }
+        const uint32_t len = static_cast<uint32_t>(r);
+        if (!toUser(a2 + done * 64 + 56, &len, 4)) return Abi::uerr(SysErrFault);
+      }
+      return done;
+    }
+    case 47: return recvmsg(i1, a2, a3);
+    case 213: return install(evt::sysEpoll(0, 0, 0, 0, 0));
+    case 291: return install(evt::sysEpoll(0, a1, 0, 0, 0));
+    case 233: {   // epoll_ctl(epfd, op, fd, event)
+      LX_FD(i1, ep);
+      int64_t fh = H(static_cast<int32_t>(a3));
+      if (fh < 0) return Abi::uerr(SysErrBadFile);
+      return evt::sysEpoll(1, ep, a2, fh, a4);
+    }
+    case 232: case 281: {   // epoll_wait, epoll_pwait (the mask is not applied)
+      LX_FD(i1, ep);
+      const int32_t t = static_cast<int32_t>(a4);
+      return evt::sysEpoll(2, ep, a2, a3, t < 0 ? ~0ULL : static_cast<uint64_t>(t));
+    }
+    case 441: {   // epoll_pwait2: a timespec
+      LX_FD(i1, ep);
+      return evt::sysEpoll(2, ep, a2, a3, msFromTimespec(a4));
+    }
+    case 284: return install(evt::sysEventFd(a1, 0));
+    case 290: return install(evt::sysEventFd(a1, a2));
+    case 322: return execve(a2, a3, a4, i1, a5);   // execveat
+    case 277: return 0;                            // sync_file_range
+    case 285: return 0;                            // fallocate: files grow as written
     case 26: return s.sys_msync(a1, a2, a3);
-    case 27: return Abi::uerr(SysErrNoSys);      // mincore
+    case 27: {   // mincore: ENOMEM unless every page is mapped; mapped ones count as resident
+      if (a1 & 4095) return Abi::uerr(SysErrInvalid);
+      const uint64_t pages = (a2 + 4095) / 4096;
+      for (uint64_t at = a1, end = a1 + pages * 4096; at < end;) {
+        uint64_t regionEnd = 0;
+        if (p->mmapRegionAt(at, nullptr, &regionEnd) && regionEnd > at) {
+          at = regionEnd;
+          continue;
+        }
+        if (!(VMM::LeafEntryIn(p->getPageTable(), at) & Present)) return Abi::uerr(SysErrNoMemory);
+        at += 4096;
+      }
+      uint8_t* v = static_cast<uint8_t*>(take(4096));
+      if (!v) return Abi::uerr(SysErrNoMemory);
+      memset(v, 1, 4096);
+      for (uint64_t at = 0; at < pages; at += 4096)
+        if (!toUser(a3 + at, v, pages - at < 4096 ? pages - at : 4096)) return Abi::uerr(SysErrFault);
+      return 0;
+    }
     case 28: return 0;                           // madvise
     case 32: { LX_FD(i1, h); const uint64_t d = s.sys_dup(h); if (!Abi::isErr(d)) s.sys_fcntl(d, 2, 0); return install(d); }
     case 33: return dupTo(i1, static_cast<int32_t>(a2), false);
@@ -1159,7 +1417,14 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
       const int32_t fds[2] = {static_cast<int32_t>(a), static_cast<int32_t>(b)};
       return toUser(a4, fds, 8) ? 0 : Abi::uerr(SysErrFault);
     }
-    case 54: { LX_FD(i1, h); return s.sys_setsockopt(h, a2, a3, a4, a5); }
+    case 54: {
+      LX_FD(i1, h);
+      const uint64_t r = s.sys_setsockopt(h, a2, a3, a4, a5);
+      // Options Linux has and this stack does not (IP_RECVERR, which glibc's
+      // resolver needs, TCP_* tuning): taken, as if set.
+      if (r == Abi::uerr(SysErrProtoOpt) && (a2 == 0 || a2 == 6 || a2 == 41)) return 0;
+      return r;
+    }
     case 55: { LX_FD(i1, h); return s.sys_getsockopt(h, a2, a3, a4, a5); }
     case 56: return clone(a1, a2, a3, a4, a5);
     case 57: case 58: return forkLike(17, 0, 0, 0);
@@ -1295,7 +1560,19 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
       return toUser(a2, &t, sizeof(t)) ? 0 : Abi::uerr(SysErrFault);
     }
     case 230: return sleepFor(a1, a2, a3);
-    case 231: return s.sys_exit(a1 & 0xff);
+    case 231: {
+      s.sys_exit(a1 & 0xff);
+      // Never back here; if it is, say so and end it again.
+      auto& con = Console::get();
+      con.drawText("[linux] pid ");
+      con.drawNumber(static_cast<int64_t>(p->getPID()));
+      con.drawText(" came back from exit_group (thread ");
+      con.drawNumber(p->isThread() ? 1 : 0);
+      con.drawText(", state ");
+      con.drawNumber(static_cast<int64_t>(p->getState()));
+      con.drawText(")\n");
+      for (;;) s.sys_exit(a1 & 0xff);
+    }
     case 234: return s.sys_tgkill(a1, a2, a3);
     case 235: { LX_PATH(-100, a1, host); const uint64_t now = s.sys_getunixtime(); return s.sys_utime(ptr(host), now, now, 0); }
     case 257: { LX_PATH(i1, a2, host); return install(s.sys_open(ptr(host), a3, a4)); }
@@ -1325,6 +1602,12 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
     case 271: return poll(a1, a2, msFromTimespec(a3));
     case 273: return 0;                            // set_robust_list
     case 280: {   // utimensat(dirfd, path, times, flags)
+      if (a2 && (a4 & 0x100)) {
+        // AT_SYMLINK_NOFOLLOW on a symlink: its own times are not kept, and
+        // following it would touch (or miss) its target.
+        auto* k = static_cast<Stat*>(take(sizeof(Stat)));
+        if (k && !Abi::isErr(statAt(i1, a2, 0x100, k)) && (k->st_mode & 0170000) == 0120000) return 0;
+      }
       const uint64_t now = s.sys_getunixtime();
       uint64_t at = now, mt = now;
       if (a3) {

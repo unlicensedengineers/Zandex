@@ -411,7 +411,17 @@ bool loadElfImage(Process* proc, const ElfSource& src, uint64_t dynamicBase,
     }
 
     if (phdrAddress == 0) {
+        // No PT_PHDR (static programs): where the segment holding the
+        // program headers puts them.
         phdrAddress = loadBias + header->programHeaderOffset;
+        for (uint16_t i = 0; i < phCount; ++i) {
+            const Elf::ProgramHeader64& ph = phdrs[i];
+            if (ph.type == Elf::ProgramLoad && header->programHeaderOffset >= ph.offset &&
+                header->programHeaderOffset < ph.offset + ph.fileSize) {
+                phdrAddress = loadBias + ph.virtualAddress + (header->programHeaderOffset - ph.offset);
+                break;
+            }
+        }
     }
 
     loaded->base = loadBias;
@@ -612,8 +622,10 @@ bool setupInitialStack(Process* proc, const char* execPath, const InitialStackIn
 
     proc->setUserStack(stack);
 
+    // Bit 0 marks a Linux program: processTrampoline enters it with rdx 0,
+    // as Linux does (static glibc takes rdx as a function for atexit).
     uint64_t* userRspOnKernelStack = reinterpret_cast<uint64_t*>(proc->getContext()->rsp + 8);
-    *userRspOnKernelStack = stack;
+    *userRspOnKernelStack = stack | (proc->abiKind() == Abi::KindLinux ? 1 : 0);
     return true;
 }
 
