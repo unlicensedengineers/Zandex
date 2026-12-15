@@ -35,6 +35,7 @@
 #define __cacheline_aligned_in_smp __attribute__((aligned(64)))
 #define ____cacheline_aligned __attribute__((aligned(64)))
 #define ____cacheline_aligned_in_smp __attribute__((aligned(64)))
+#define ____cacheline_internodealigned_in_smp __attribute__((aligned(64)))
 #define __init
 #define __exit
 #define __initdata
@@ -59,6 +60,9 @@
 #define __inline inline
 #define __stringify_1(x...) #x
 #define __stringify(x...) __stringify_1(x)
+#define __MODULE_STRING(x) __stringify(x)
+#define prefetch(x) __builtin_prefetch(x)
+#define prefetchw(x) __builtin_prefetch(x, 1)
 #define ___PASTE(a, b) a##b
 #define __PASTE(a, b) ___PASTE(a, b)
 #define __UNIQUE_ID(prefix) __PASTE(__PASTE(__UNIQUE_ID_, prefix), __COUNTER__)
@@ -103,6 +107,7 @@ void lkpi_cpu_relax(void);
 #define container_of_const(ptr, type, member) container_of(ptr, type, member)
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #define struct_size(p, member, count) (sizeof(*(p)) + sizeof(*(p)->member) * (count))
+#define struct_size_t(type, member, count) struct_size((type*)NULL, member, count)
 #define flex_array_size(p, member, count) (sizeof(*(p)->member) * (count))
 #define array_size(a, b) ((size_t)(a) * (size_t)(b))
 #define array3_size(a, b, c) ((size_t)(a) * (size_t)(b) * (size_t)(c))
@@ -147,16 +152,31 @@ void lkpi_cpu_relax(void);
 #define module_param(name, type, perm)
 #define module_param_named(name, value, type, perm)
 #define module_param_array(name, type, nump, perm)
+#define module_param_array_named(name, array, type, nump, perm)
 #define module_param_string(name, string, len, perm)
 #define module_param_cb(name, ops, arg, perm)
 #define THIS_MODULE ((struct module*)0)
+/* modules are never unloaded: references always succeed */
+#define try_module_get(m) true
+#define module_put(m) do { (void)(m); } while (0)
+#define __module_get(m) do { (void)(m); } while (0)
+#define request_module(fmt, ...) (-ENOENT)
+#define request_module_nowait request_module
+#define __malloc __attribute__((__malloc__))
 #define KBUILD_BASENAME KBUILD_MODNAME
 struct module;
 /* The module's entry points, one name per initcall level, so several Linux
  * subsystems can share a module: the glue runs them in Linux's order
  * (subsys, fs, device = module_init, late; LKPI_IDRV_MODULE_INITCALLS).
  * Modules are never unloaded, so exit functions are kept but not called. */
+#ifdef LKPI_LIBRARY_FILE
+/* A library file of Linux's (8390.c, a PHY driver) has a module_init of its
+ * own; the driver's file owns the module's entry, and the library's is
+ * LKPI_LIBRARY_INIT (lkpi_libinit_<file>), run by the glue if it needs it. */
+#define module_init(fn) int LKPI_LIBRARY_INIT(void) { return fn(); }
+#else
 #define module_init(fn) int lkpi_module_init_fn(void) { return fn(); }
+#endif
 #define device_initcall(fn) module_init(fn)
 #define subsys_initcall(fn) int lkpi_initcall_subsys(void) { return fn(); }
 #define fs_initcall(fn) int lkpi_initcall_fs(void) { return fn(); }
@@ -291,6 +311,14 @@ static inline s64 div64_s64(s64 a, s64 b) { return a / b; }
 static inline u64 div64_ul(u64 a, unsigned long b) { return a / b; }
 static inline u64 div_u64_rem(u64 a, u32 b, u32* r) { *r = a % b; return a / b; }
 static inline u64 mul_u32_u32(u32 a, u32 b) { return (u64)a * b; }
+/* a * b / c with a 128-bit product (arch/x86's: mul, then div); the quotient
+ * must fit in 64 bits, as Linux requires. Modules have no __udivti3. */
+static inline u64 mul_u64_u64_div_u64(u64 a, u64 b, u64 c) {
+    u64 q, hi, lo;
+    __asm__("mulq %3" : "=a"(lo), "=d"(hi) : "a"(a), "rm"(b));
+    __asm__("divq %4" : "=a"(q), "=d"(hi) : "a"(lo), "d"(hi), "rm"(c));
+    return q;
+}
 static inline int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
 static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
 static inline int ffs(int x) { return __builtin_ffs(x); }
@@ -319,6 +347,19 @@ static inline u32 reciprocal_scale(u32 val, u32 ep_ro) { return (u32)(((u64)val 
 #define __LITTLE_ENDIAN_BITFIELD 1
 #define swab16(x) ((u16)__builtin_bswap16((u16)(x)))
 #define swab32(x) ((u32)__builtin_bswap32((u32)(x)))
+#define swab32s(p) ((void)(*(p) = swab32(*(p))))
+#ifndef __ALIGN_MASK
+#define __ALIGN_MASK(x, mask) (((x) + (mask)) & ~(mask))
+#endif
+#ifndef EBADRQC
+#define EBADRQC 56
+#endif
+#ifndef EMEDIUMTYPE
+#define EMEDIUMTYPE 124
+#endif
+#ifndef ENOSR
+#define ENOSR 63
+#endif
 #define swab64(x) ((u64)__builtin_bswap64((u64)(x)))
 #define __swab16 swab16
 #define __swab32 swab32
@@ -327,6 +368,11 @@ static inline u32 reciprocal_scale(u32 val, u32 ep_ro) { return (u32)(((u64)val 
 #define cpu_to_le32(x) ((__le32)(u32)(x))
 #define cpu_to_le64(x) ((__le64)(u64)(x))
 #define le16_to_cpu(x) ((u16)(__le16)(x))
+/* In place: nothing to swap on x86. */
+#define le16_to_cpus(p) do { (void)(p); } while (0)
+#define le32_to_cpus(p) do { (void)(p); } while (0)
+#define cpu_to_le16s(p) do { (void)(p); } while (0)
+#define cpu_to_le32s(p) do { (void)(p); } while (0)
 #define le32_to_cpu(x) ((u32)(__le32)(x))
 #define le64_to_cpu(x) ((u64)(__le64)(x))
 #define cpu_to_be16(x) ((__be16)swab16(x))
@@ -406,6 +452,12 @@ static inline bool test_and_change_bit(long nr, volatile unsigned long* addr) {
     return (__atomic_fetch_xor(&addr[BIT_WORD(nr)], BIT_MASK(nr), __ATOMIC_SEQ_CST) & BIT_MASK(nr)) != 0;
 }
 #define __set_bit(nr, addr) ((addr)[BIT_WORD(nr)] |= BIT_MASK(nr))
+/* Little-endian bit numbering is the native one on x86. */
+#define set_bit_le(nr, addr) set_bit(nr, (volatile unsigned long*)(addr))
+#define clear_bit_le(nr, addr) clear_bit(nr, (volatile unsigned long*)(addr))
+#define __set_bit_le(nr, addr) __set_bit(nr, (unsigned long*)(addr))
+#define __clear_bit_le(nr, addr) __clear_bit(nr, (unsigned long*)(addr))
+#define test_bit_le(nr, addr) test_bit(nr, (const volatile unsigned long*)(addr))
 #define __clear_bit(nr, addr) ((addr)[BIT_WORD(nr)] &= ~BIT_MASK(nr))
 #define __change_bit(nr, addr) ((addr)[BIT_WORD(nr)] ^= BIT_MASK(nr))
 #define __assign_bit(nr, addr, v) do { if (v) __set_bit(nr, addr); else __clear_bit(nr, addr); } while (0)
@@ -426,6 +478,8 @@ unsigned long find_next_zero_bit(const unsigned long* addr, unsigned long size, 
 unsigned long find_last_bit(const unsigned long* addr, unsigned long size);
 #define for_each_set_bit(bit, addr, size) \
     for ((bit) = find_first_bit((addr), (size)); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
+#define for_each_set_bit_from(bit, addr, size) \
+    for ((bit) = find_next_bit((addr), (size), (bit)); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
 #define for_each_clear_bit(bit, addr, size) \
     for ((bit) = find_first_zero_bit((addr), (size)); (bit) < (size); (bit) = find_next_zero_bit((addr), (size), (bit) + 1))
 static inline void bitmap_zero(unsigned long* dst, unsigned int nbits) {
@@ -455,6 +509,19 @@ static inline bool bitmap_and(unsigned long* d, const unsigned long* a, const un
     unsigned long r = 0;
     for (unsigned int i = 0; i < BITS_TO_LONGS(n); ++i) r |= (d[i] = a[i] & b[i]);
     return r != 0;
+}
+static inline bool bitmap_andnot(unsigned long* d, const unsigned long* a, const unsigned long* b, unsigned int n) {
+    unsigned long r = 0;
+    for (unsigned int i = 0; i < BITS_TO_LONGS(n); ++i) r |= (d[i] = a[i] & ~b[i]);
+    return r != 0;
+}
+static inline bool bitmap_intersects(const unsigned long* a, const unsigned long* b, unsigned int n) {
+    for (unsigned int i = 0; i < n; ++i) if (test_bit(i, a) && test_bit(i, b)) return true;
+    return false;
+}
+static inline bool bitmap_subset(const unsigned long* a, const unsigned long* b, unsigned int n) {
+    for (unsigned int i = 0; i < n; ++i) if (test_bit(i, a) && !test_bit(i, b)) return false;
+    return true;
 }
 static inline bool bitmap_equal(const unsigned long* a, const unsigned long* b, unsigned int n) {
     for (unsigned int i = 0; i < n; ++i) if (test_bit(i, a) != test_bit(i, b)) return false;
@@ -563,6 +630,12 @@ static inline void hlist_add_head(struct hlist_node* n, struct hlist_head* h) {
     struct hlist_node* first = h->first; n->next = first; if (first) first->pprev = &n->next;
     h->first = n; n->pprev = &h->first;
 }
+static inline void hlist_add_behind(struct hlist_node* n, struct hlist_node* prev) {
+    n->next = prev->next; prev->next = n; n->pprev = &prev->next;
+    if (n->next) n->next->pprev = &n->next;
+}
+#define DECLARE_HASHTABLE(name, bits) struct hlist_head name[1 << (bits)]
+#define DEFINE_HASHTABLE(name, bits) struct hlist_head name[1 << (bits)] = { }
 #define hlist_entry(ptr, type, member) container_of(ptr, type, member)
 #define hlist_entry_safe(ptr, type, member) ({ __typeof__(ptr) ____ptr = (ptr); ____ptr ? hlist_entry(____ptr, type, member) : NULL; })
 #define hlist_for_each_entry(pos, head, member) \

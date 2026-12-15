@@ -83,6 +83,17 @@ static const u32 kFake = IP4(10,0,2,77);   // host_server.py --link
 
 static int g_gaps=0;
 static void gap(const char* what,i64 got){ g_gaps++; sw("  GAP: "); sw(what); sw(" got="); sdec(got); sw("\n"); }
+// The NIC's driver as NetGetConfig names it, and what QEMU's model of it
+// cannot do whatever the driver does (so those checks are gaps there):
+static char g_dev[16];
+static int dev_is(const char* name){ u64 n=slen(name); return slen(g_dev)==n&&smemcmp(g_dev,name,n)==0; }
+// tulip (a fixed MII table), eepro100 (fixed PHY status) and the NE2000 (no
+// link status) never show set_link's outage to the guest.
+static int nic_hides_cable(void){ return dev_is("linux-tulip")||dev_is("linux-e100")||dev_is("linux-ne2k-pci"); }
+// The NE2000 drops a frame once its 13 KiB on-card ring is full, and slirp's
+// bursts arrive within one QEMU loop: more than ~8 frames back to back
+// cannot all land.
+static int nic_drops_bursts(void){ return dev_is("linux-ne2k-pci"); }
 
 static i64 now_ms(void){ return SC0(N_GETTIME); }
 static u8 pat(u64 i){ return (u8)((i*7+(i>>8))&0xff); }
@@ -215,8 +226,78 @@ static void test_nic(void){
     c.device[sizeof c.device-1]=0;
     check(c.device[0]!=0,"NetGetConfig names the NIC driver");
     sw("  (driver: "); sw(c.device); sw(")\n");
+    memcpy(g_dev,c.device,sizeof g_dev);
     checkv(c.linkUp==1,"NetGetConfig reports the link up",c.linkUp);
     g_have_nic = r==0;
+}
+
+// SIOCETHTOOL (Linux's ethtool ioctl) on eth0, as programs ask it, and the
+// NetLinkInfo syscall built on it: every NIC names its driver, link and MAC;
+// the Linux drivers that keep link settings give the speed and duplex.
+static i64 ethtool_req(i64 fd,void* cmd){
+    u8 ifr[40]; memset(ifr,0,sizeof ifr); memcpy(ifr,"eth0",5);
+    u64 p=(u64)cmd; memcpy(ifr+16,&p,8);
+    return SC3(N_IOCTL,fd,0x8946,ifr);
+}
+static void test_ethtool(void){
+    section("ethtool (SIOCETHTOOL)");
+    i64 fd=SC3(N_SOCKET,AF_INET,SOCK_DGRAM,0); checkv(fd>0,"socket for the ioctl",fd); if(fd<=0) return;
+    static u8 b[8192];
+    memset(b,0,196); b[0]=0x03;   // ETHTOOL_GDRVINFO
+    i64 r=ethtool_req(fd,b); checkv(r==0,"GDRVINFO",r);
+    char drv[33]; memcpy(drv,b+4,32); drv[32]=0;
+    check(r==0&&drv[0],"the driver has a name");
+    sw("  (driver: "); sw(drv); if(b[100]){ sw(", bus "); sw((char*)b+100); } sw(")\n");
+    memset(b,0,8); b[0]=0x0a;   // ETHTOOL_GLINK
+    r=ethtool_req(fd,b); u32 up=0; memcpy(&up,b+4,4);
+    check(r==0&&up==1,"GLINK: the link is up");
+    u8 mac[6]; memset(mac,0,6); SC1(N_NETGETMAC,mac);
+    memset(b,0,16); b[0]=0x20; b[4]=6;   // ETHTOOL_GPERMADDR, room for 6 bytes
+    r=ethtool_req(fd,b);
+    check(r==0&&b[4]==6&&smemcmp(b+8,mac,6)==0,"GPERMADDR is the MAC");
+    memset(b,0,48); b[0]=0x4c;   // ETHTOOL_GLINKSETTINGS: the handshake first
+    r=ethtool_req(fd,b);
+    int linux_ks = dev_is("linux-e1000")||dev_is("linux-e100");
+    signed char nw=(signed char)b[15];
+    if(r==0&&nw<0){
+        nw=(signed char)-nw;
+        memset(b,0,48+12*nw); b[0]=0x4c; b[15]=(u8)nw;
+        r=ethtool_req(fd,b);
+        u32 speed=0; memcpy(&speed,b+4,4);
+        check(r==0&&(signed char)b[15]==nw,"GLINKSETTINGS after the handshake");
+        sw("  (speed "); sdec(speed); sw(" Mb/s, duplex "); sdec(b[8]); sw(", autoneg "); sdec(b[11]); sw(")\n");
+        // usbnet knows the speed only from the device's CDC SPEED_CHANGE
+        // notice, which QEMU's usb-net never sends: unknown is Linux's answer.
+        if(dev_is("linux-cdc-ether")&&(speed==0||speed==0xffffffffu))
+            gap("QEMU's usb-net never reports its speed (CDC SPEED_CHANGE)",speed);
+        else
+            check(speed>0&&speed!=0xffffffffu&&b[8]<=1,"a speed and a duplex while the link is up");
+    } else {
+        check(!linux_ks,"GLINKSETTINGS answered (the driver keeps link settings)");
+        sw("  (no link settings from this driver: "); sdec(r); sw(")\n");
+    }
+    if(dev_is("linux-e1000")){
+        memset(b,0,24); b[0]=0x37; b[8]=1<<1;   // ETHTOOL_GSSET_INFO for ETH_SS_STATS
+        r=ethtool_req(fd,b); u32 n=0; memcpy(&n,b+16,4);
+        check(r==0&&b[8]==2&&n>0,"GSSET_INFO counts the statistics");
+        if(n>0&&n<200){
+            memset(b,0,12); b[0]=0x1b; b[4]=1;   // ETHTOOL_GSTRINGS, ETH_SS_STATS
+            r=ethtool_req(fd,b); u32 len=0; memcpy(&len,b+8,4);
+            check(r==0&&len==n&&b[12],"GSTRINGS names them");
+            char first[33]; memcpy(first,b+12,32); first[32]=0;
+            memset(b,0,8); b[0]=0x1d;   // ETHTOOL_GSTATS
+            r=ethtool_req(fd,b); u32 got=0; memcpy(&got,b+4,4);
+            u64 v0=0; memcpy(&v0,b+8,8);
+            check(r==0&&got==n,"GSTATS gives every one");
+            sw("  ("); sdec(n); sw(" statistics, "); sw(first); sw(" = "); sdec((i64)v0); sw(")\n");
+        }
+    }
+    struct { char ifname[16],driver[32],version[32],firmware[32],bus[32]; u32 linkUp,speed; u8 duplex,autoneg,port,res,mac[6],res2[2]; } li;
+    memset(&li,0,sizeof li);
+    r=SC2(197,0,&li);   // NetLinkInfo for the interface in use
+    check(r==0&&smemcmp(li.driver,drv,slen(drv)+1)==0&&li.linkUp==1,"NetLinkInfo: the same driver, link up");
+    if(linux_ks) checkv(li.speed>0&&li.duplex<=1,"NetLinkInfo: the speed and duplex (Mb/s)",li.speed);
+    t_close(fd);
 }
 
 // The interface comes up by DHCP from slirp, and network-manager writes the
@@ -679,7 +760,8 @@ static void test_tcp_options(void){
     static const u64 big[]={1473,3000,8000,30000,65507};
     for(int k=0;k<5;k++){
         char name[48]="large UDP echo: "; iname(name,"large UDP echo: ",(int)big[k]);
-        check(udp_echo_size(big[k]),name);
+        int okk=udp_echo_size(big[k]);
+        if(!okk&&nic_drops_bursts()&&big[k]>8000) gap(name,0); else check(okk,name);
     }
 
     // close() right after a large send: the queue still drains, then the FIN.
@@ -774,6 +856,7 @@ static void test_tcp_impaired(void){
 // connection to Cloudflare did, failing all its streams at once).
 static void test_zero_window(void){
     section("TCP: a closed window and lost window updates");
+    if(nic_drops_bursts()){ gap("the fake host's 600 KB burst overflows this NIC's on-card ring",0); return; }
     static char st[200];
     static u8 buf[16384];
     const u64 total=600000;
@@ -854,7 +937,7 @@ static void curl_pattern(const char* cmd,const char* what,const char* rate_what)
 
 static void test_tools(void){
     section("network tools");
-    tool("netcfg",0,NEED("inet     10.0.2.15/24 (dhcp)","gateway  10.0.2.2","dns      10.0.2.3","lease    "),
+    tool("netcfg",0,NEED("inet     10.0.2.15/24 (dhcp)","gateway  10.0.2.2","dns      10.0.2.3","lease    ","driver   ","speed    "),
          "netcfg shows the DHCP lease");
     tool("netcfg renew",0,NEED("(dhcp)"),"netcfg renew");
     tool("ping -c 3 -i 0.2 10.0.2.2",0,NEED("icmp_seq=1 time=","icmp_seq=3","3 packets transmitted, 3 received, 0% packet loss","rtt min/avg/max/mdev"),
@@ -1128,6 +1211,13 @@ static void test_link(void){
     section("link down / up (QMP set_link)");
     static char b[64];
     struct NetConfig c; get_config(&c,0,0);
+    // QEMU's tulip reports the link up whatever set_link does (a fixed MII
+    // table, no CSR12/CSR5 link bits) and the NE2000 has no link status: no
+    // driver can see the cable go there, so the outage is a known gap.
+    if(nic_hides_cable()){
+        gap("QEMU's model of this NIC never reports a pulled cable",0);
+        return;
+    }
     u64 gen=c.generation, gen0=c.generation;
     i64 r=http_text("/linkflap/3000",b,sizeof b);
     checkv(r>0,"the host takes the link down for 3 s",r);
@@ -1159,6 +1249,7 @@ void _start(void){
     SC2(N_SIGNAL,SIG_PIPE,1);
     sw("\n[netsuite] BEGIN InstantOS network suite\n");
     test_nic();
+    if(g_have_nic) test_ethtool();
     if(g_have_nic){
         test_config();
         test_ping();

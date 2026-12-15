@@ -50,6 +50,25 @@ void kfree_skb(struct sk_buff* skb) {
 
 void consume_skb(struct sk_buff* skb) { kfree_skb(skb); }
 
+void* netdev_alloc_frag(unsigned int fragsz) { return kmalloc(fragsz, GFP_ATOMIC); }
+void skb_free_frag(void* data) { kfree(data); }
+
+/* An skb on a buffer the driver allocated (a fragment): it owns the buffer
+ * from now on and frees it with kfree, as it would its own head. */
+struct sk_buff* build_skb(void* data, unsigned int frag_size) {
+    struct sk_buff* skb = (struct sk_buff*)kzalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb) return NULL;
+    skb->head = skb->data = skb->tail = (u8*)data;
+    skb->end = (u8*)data + frag_size;
+    skb->truesize = SKB_TRUESIZE(frag_size);
+    skb->head_frag = 1;
+    skb->mac_header = (u16)~0U;
+    skb->network_header = (u16)~0U;
+    skb->transport_header = (u16)~0U;
+    refcount_set(&skb->users, 1);
+    return skb;
+}
+
 struct sk_buff* skb_get(struct sk_buff* skb) { refcount_inc(&skb->users); return skb; }
 
 void* skb_put(struct sk_buff* skb, unsigned int len) {
@@ -188,6 +207,8 @@ struct net_device* alloc_netdev_mqs(int sizeof_priv, const char* name, unsigned 
     INIT_LIST_HEAD(&dev->napi_list);
     INIT_LIST_HEAD(&dev->dev_list);
     skb_queue_head_init(&dev->lkpi_rxq);
+    skb_queue_head_init(&dev->lkpi_txq);
+    dev->ethtool = (struct ethtool_netdev_state*)kzalloc(sizeof(*dev->ethtool), GFP_KERNEL);
     dev->gso_max_size = GSO_MAX_SIZE;
     dev->gso_max_segs = 65535;
     dev->tx_queue_len = 1000;
@@ -332,6 +353,7 @@ void dev_close(struct net_device* dev) {
     clear_bit(__LINK_STATE_START, &dev->state);
     if (dev->netdev_ops && dev->netdev_ops->ndo_stop) dev->netdev_ops->ndo_stop(dev);
     dev->flags &= ~IFF_UP;
+    skb_queue_purge(&dev->lkpi_txq);
     call_netdevice_notifiers(NETDEV_DOWN, dev);
 }
 
@@ -366,11 +388,62 @@ static void glue_mac(void* context, uint8_t mac[6]) {
     memcpy(mac, g->dev->dev_addr, 6);
 }
 
+void lkpi_poll_irqs(void);   /* pci.c */
+
+/* Hands a frame to the driver: false (the frame kept) when it is busy. */
+static bool xmit_one(struct net_device* dev, struct sk_buff* skb) {
+    if (dev->netdev_ops->ndo_select_queue) {
+        u16 q = dev->netdev_ops->ndo_select_queue(dev, skb, NULL);
+        skb_set_queue_mapping(skb, q < dev->real_num_tx_queues ? q : 0);
+    }
+    return dev->netdev_ops->ndo_start_xmit(skb, dev) != NETDEV_TX_BUSY;
+}
+
+/* Frames that waited for a stopped queue go once the driver wakes it, from
+ * the pump (Linux's net_tx_action), never from inside the driver's wake. */
+bool lkpi_run_tx_backlog(void) {
+    bool ran = false;
+    for (int i = 0; i < LKPI_MAX_NETDEVS; ++i) {
+        struct net_device* dev = lkpi_netdevs[i];
+        if (!dev) continue;
+        while (!skb_queue_empty(&dev->lkpi_txq) && !netif_queue_stopped(dev)) {
+            struct sk_buff* skb = skb_dequeue(&dev->lkpi_txq);
+            if (!netif_running(dev)) {
+                kfree_skb(skb);
+                continue;
+            }
+            if (!xmit_one(dev, skb)) {
+                skb_queue_head(&dev->lkpi_txq, skb);
+                break;
+            }
+            ran = true;
+        }
+    }
+    return ran;
+}
+
 static int glue_send(void* context, const void* frame, size_t length) {
     lkpi_jiffies();
     struct lkpi_netglue* g = (struct lkpi_netglue*)context;
     struct net_device* dev = g->dev;
-    if (!netif_running(dev) || netif_queue_stopped(dev) || length < ETH_HLEN) return 0;
+    if (!netif_running(dev) || length < ETH_HLEN) return 0;
+    /* A full ring (tulip's 16 descriptors, ne2k's one or two buffers) frees
+     * up from the completion interrupt, which cannot come while the kernel
+     * sends: reap completions here (and run the pump: usbnet's queue wakes
+     * from its work), for up to 2 ms. A frame that still finds the queue
+     * stopped waits in the backlog (a 64 KiB UDP datagram is 45 back-to-back
+     * fragments; a full-speed USB adapter sends one a millisecond). */
+    for (int tries = 0; netif_queue_stopped(dev) && tries < 200; tries++) {
+        lkpi_poll_irqs();
+        if (!lkpi_in_irq) lkpi_pump();
+        if (netif_queue_stopped(dev)) udelay(10);
+    }
+    if (!netif_queue_stopped(dev)) lkpi_run_tx_backlog();
+    if ((netif_queue_stopped(dev) || !skb_queue_empty(&dev->lkpi_txq)) &&
+        skb_queue_len(&dev->lkpi_txq) >= (dev->tx_queue_len ? dev->tx_queue_len : 1000)) {
+        g->tx_busy++;
+        return 0;
+    }
     struct sk_buff* skb = __netdev_alloc_skb(dev, (unsigned int)length + dev->needed_tailroom + dev->needed_headroom +
                                                        32, GFP_ATOMIC);
     if (!skb) return 0;
@@ -381,21 +454,24 @@ static int glue_send(void* context, const void* frame, size_t length) {
     skb->protocol = ((const struct ethhdr*)frame)->h_proto;
     skb->dev = dev;
     skb->ip_summed = CHECKSUM_NONE;
-    if (dev->netdev_ops->ndo_select_queue) {
-        u16 q = dev->netdev_ops->ndo_select_queue(dev, skb, NULL);
-        skb_set_queue_mapping(skb, q < dev->real_num_tx_queues ? q : 0);
-    }
-    netdev_tx_t r = dev->netdev_ops->ndo_start_xmit(skb, dev);
-    if (r == NETDEV_TX_BUSY) {
-        g->tx_busy++;
-        kfree_skb(skb);
-        return 0;
-    }
     g->tx_frames++;
+    if (netif_queue_stopped(dev) || !skb_queue_empty(&dev->lkpi_txq) || !xmit_one(dev, skb))
+        skb_queue_tail(&dev->lkpi_txq, skb);
     return 1;
 }
 
 bool lkpi_run_napi(void);
+
+void dev_get_tstats64(struct net_device* dev, struct rtnl_link_stats64* s) {
+    netdev_stats_to_stats64(s, &dev->stats);
+}
+
+int dev_set_mac_address(struct net_device* dev, struct sockaddr* sa, struct netlink_ext_ack* extack) {
+    (void)extack;
+    if (!dev->netdev_ops->ndo_set_mac_address) return -EOPNOTSUPP;
+    if (sa->sa_family != dev->type) return -EINVAL;
+    return dev->netdev_ops->ndo_set_mac_address(dev, sa);
+}
 
 static int glue_receive(void* context, void* buffer, size_t maxLength) {
     lkpi_jiffies();
@@ -404,8 +480,16 @@ static int glue_receive(void* context, void* buffer, size_t maxLength) {
     if (skb_queue_empty(&dev->lkpi_rxq) && !lkpi_in_irq) lkpi_run_napi();
     struct sk_buff* skb = skb_dequeue(&dev->lkpi_rxq);
     if (!skb) return -1;
-    int len = (int)min_t(size_t, skb->len, maxLength);
+    /* The head, then any page fragments (a driver that builds frames from
+     * pages); the stack gets one linear frame. */
+    size_t len = min_t(size_t, skb_headlen(skb), maxLength);
     memcpy(buffer, skb->data, len);
+    for (int i = 0; i < skb_shinfo(skb)->nr_frags && len < maxLength; i++) {
+        const skb_frag_t* f = &skb_shinfo(skb)->frags[i];
+        size_t n = min_t(size_t, skb_frag_size(f), maxLength - len);
+        memcpy((u8*)buffer + len, skb_frag_address(f), n);
+        len += n;
+    }
     kfree_skb(skb);
     g->rx_frames++;
     return len;
@@ -414,6 +498,12 @@ static int glue_receive(void* context, void* buffer, size_t maxLength) {
 static int glue_link_up(void* context) {
     struct lkpi_netglue* g = (struct lkpi_netglue*)context;
     return netif_running(g->dev) && netif_carrier_ok(g->dev);
+}
+
+int lkpi_ethtool(struct net_device* dev, void* buf, size_t cap);   /* ethtool.c */
+static int glue_ethtool(void* context, void* buffer, size_t capacity) {
+    struct lkpi_netglue* g = (struct lkpi_netglue*)context;
+    return lkpi_ethtool(g->dev, buffer, capacity);
 }
 
 static int glue_interrupt_driven(void* context) {
@@ -485,16 +575,32 @@ int register_netdevice(struct net_device* dev) {
     g->ops.receive = glue_receive;
     g->ops.linkUp = glue_link_up;
     g->ops.interruptDriven = glue_interrupt_driven;
+    g->ops.ethtool = glue_ethtool;
+    g->ops.size = sizeof(g->ops);
 
     printk(KERN_INFO "%s: registered, MAC %pM\n", dev->name, dev->dev_addr);
     call_netdevice_notifiers(NETDEV_REGISTER, dev);
     /* A Wi-Fi interface waits for user space (hostapd, wpa_supplicant) to set
      * its type and bring it up; dev_open hands it to the kernel's stack then. */
     if (dev->ieee80211_ptr) return 0;
-    /* Zandex has no "ip link set up": an Ethernet device is opened at once. */
+    /* Zandex has no "ip link set up": an Ethernet device is opened at once,
+     * or when the probe that registers it has returned. */
+    if (lkpi_probe_depth > 0) { dev->lkpi_open_deferred = true; return 0; }
     int r = dev_open(dev, NULL);
     if (r) return r;
     return lkpi_kernel_register(dev);
+}
+
+int lkpi_probe_depth;
+
+void lkpi_open_deferred_netdevs(void) {
+    for (int i = 0; i < LKPI_MAX_NETDEVS; ++i) {
+        struct net_device* dev = lkpi_netdevs[i];
+        if (!dev || !dev->lkpi_open_deferred) continue;
+        dev->lkpi_open_deferred = false;
+        if (dev->reg_state != NETREG_REGISTERED) continue;
+        if (dev_open(dev, NULL) == 0) lkpi_kernel_register(dev);
+    }
 }
 
 struct net_device* __dev_get_by_index(struct net* net, int ifindex) {
@@ -545,12 +651,39 @@ static void deliver(struct sk_buff* skb) {
         kfree_skb(skb);
         return;
     }
+    /* Page fragments are the driver's receive buffers (r8152's aggregation
+     * pages), which it reuses as soon as it thinks no skb holds them: copy
+     * the frame out now rather than when the stack reads it. */
+    if (skb_shinfo(skb)->nr_frags) {
+        struct sk_buff* flat = __netdev_alloc_skb(dev, skb->len, GFP_ATOMIC);
+        if (!flat) {
+            dev->stats.rx_dropped++;
+            kfree_skb(skb);
+            return;
+        }
+        u8* to = skb_put(flat, skb->len);
+        unsigned int at = skb_headlen(skb);
+        memcpy(to, skb->data, at);
+        for (int i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+            const skb_frag_t* f = &skb_shinfo(skb)->frags[i];
+            memcpy(to + at, skb_frag_address(f), skb_frag_size(f));
+            at += skb_frag_size(f);
+        }
+        flat->dev = dev;
+        flat->protocol = skb->protocol;
+        kfree_skb(skb);
+        skb = flat;
+    }
     skb_queue_tail(&dev->lkpi_rxq, skb);
 }
 
 int netif_rx(struct sk_buff* skb) { deliver(skb); return 0; }
 int netif_receive_skb(struct sk_buff* skb) { deliver(skb); return 0; }
 gro_result_t napi_gro_receive(struct napi_struct* napi, struct sk_buff* skb) { (void)napi; deliver(skb); return GRO_NORMAL; }
+
+const struct ethtool_phy_ops* lkpi_ethtool_phy_ops;
+/* netlink's extack tracepoint (NL_SET_ERR_MSG): no tracing */
+void do_trace_netlink_extack(const char* msg) { (void)msg; }
 
 void lkpi_netdev_stats_to_stats64(struct rtnl_link_stats64* s64, const struct net_device_stats* s) {
     const unsigned long* src = (const unsigned long*)s;
@@ -666,7 +799,13 @@ struct header_ops { int (*create)(struct sk_buff*, struct net_device*, unsigned 
 const struct header_ops eth_header_ops = { eth_header };
 
 u32 lkpi_ethtool_op_get_link(struct net_device* dev) { return netif_carrier_ok(dev) ? 1 : 0; }
-int ethtool_op_get_ts_info(struct net_device* dev, void* info) { (void)dev; (void)info; return 0; }
+/* As Linux's: software time stamps only, no PTP clock. */
+int ethtool_op_get_ts_info(struct net_device* dev, struct kernel_ethtool_ts_info* info) {
+    (void)dev;
+    info->so_timestamping = (1 << 1) | (1 << 3) | (1 << 4);   /* TX_SOFTWARE, RX_SOFTWARE, SOFTWARE */
+    info->phc_index = -1;
+    return 0;
+}
 
 bool ethtool_convert_link_mode_to_legacy_u32(u32* legacy_u32, const unsigned long* src) {
     *legacy_u32 = (u32)src[0];

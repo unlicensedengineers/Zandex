@@ -19,6 +19,17 @@ PATHS=(
     drivers/net/ethernet/realtek/8139too.c
     drivers/net/ethernet/realtek/8139cp.c
     drivers/net/ethernet/intel/e100.c
+    drivers/net/ethernet/intel/e1000
+    drivers/net/ethernet/dec/tulip
+    drivers/net/ethernet/8390/ne2k-pci.c
+    drivers/net/ethernet/8390/8390.c
+    drivers/net/ethernet/8390/lib8390.c
+    drivers/net/ethernet/8390/8390.h
+    drivers/net/ethernet/broadcom/tg3.c
+    drivers/net/ethernet/broadcom/tg3.h
+    drivers/net/ethernet/atheros/alx
+    drivers/net/mdio.c
+    drivers/net/ethernet/atheros/atl1c
     drivers/net/wireless/virtual/mac80211_hwsim.c
     drivers/net/wireless/virtual/mac80211_hwsim.h
     net/wireless
@@ -63,12 +74,48 @@ PATHS=(
     include/net/netlink.h
     include/net/genetlink.h
     lib/nlattr.c
+    drivers/net/phy
+    include/linux/linkmode.h
+    include/linux/brcmphy.h
+    include/linux/phy_led_triggers.h
+    include/linux/phylib_stubs.h
+    include/linux/micrel_phy.h
+    include/linux/marvell_phy.h
+    include/linux/of_mdio.h
+    include/linux/sfp.h
+    include/linux/mdio
+    include/linux/mii_timestamper.h
+    include/net/eee.h
+    include/linux/phy_fixed.h
+    include/net/selftests.h
+    include/linux/usb.h
+    include/linux/usb
+    drivers/net/usb
+    drivers/net/ethernet/intel/ixgbe
+    drivers/net/ethernet/aquantia/atlantic
+    drivers/net/ethernet/marvell/sky2.c
+    drivers/net/ethernet/marvell/sky2.h
+    drivers/net/ethernet/broadcom/bnx2.c
+    drivers/net/ethernet/broadcom/bnx2.h
+    drivers/net/ethernet/broadcom/bnx2_fw.h
+    include/linux/timecounter.h
+    kernel/time/timecounter.c
+    include/scsi/fc
+    drivers/net/phy/mdio_devres.c
 )
 # Linux's own kernel headers the layer includes from its wrappers of the same
 # name, kept apart under include/real so they never shadow the layer's.
 REAL=(
     include/linux/netlink.h
+    include/linux/pci_ids.h
+    include/linux/phy.h
+    include/linux/mii.h
+    include/linux/mdio.h
+    include/linux/ethtool_netlink.h
     include/linux/rfkill.h
+    include/linux/usb/ch9.h
+    include/linux/usb/cdc.h
+    include/linux/phylink.h
 )
 
 mkdir -p "$CACHE"

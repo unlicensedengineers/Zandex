@@ -41,6 +41,28 @@ struct vlan_ethhdr {
     __be16 h_vlan_TCI;
     __be16 h_vlan_encapsulated_proto;
 };
+struct vlan_hdr { __be16 h_vlan_TCI; __be16 h_vlan_encapsulated_proto; };
+#define skb_vlan_eth_hdr(skb) ((struct vlan_ethhdr*)(skb)->data)
+/* the transport protocol after an IPv6 header's extension headers; *offset
+ * is where it starts (only the fixed header is walked: hop-by-hop, routing,
+ * destination options) */
+static inline int ipv6_find_hdr(const struct sk_buff* skb, unsigned int* offset, int target,
+                                unsigned short* fragoff, int* flags) {
+    (void)target; (void)flags;
+    if (fragoff) *fragoff = 0;
+    unsigned int off = skb_network_offset(skb);
+    if (skb->len < off + 40) return -ENOENT;
+    const u8* p = skb->data + off;
+    u8 next = p[6];
+    off += 40;
+    while ((next == 0 || next == 43 || next == 60) && skb->len >= off + 8) {
+        const u8* h = skb->data + off;
+        next = h[0];
+        off += (h[1] + 1) * 8;
+    }
+    *offset = off;
+    return next;
+}
 #define __roundup_pow_of_two(n) roundup_pow_of_two(n)
 static inline u16 ror16(u16 word, unsigned int shift) { return (u16)((word >> (shift & 15)) | (word << ((-shift) & 15))); }
 
@@ -63,7 +85,7 @@ __printf(5, 6) struct device* device_create(const struct class* cls, struct devi
                                             const char* fmt, ...);
 void device_destroy(const struct class* cls, dev_t devt);
 static inline int device_bind_driver(struct device* dev) { (void)dev; return 0; }
-static inline void device_release_driver(struct device* dev) { (void)dev; }
+void device_release_driver(struct device* dev);
 
 /* ---- static keys: plain flags ---------------------------------------------- */
 struct static_key { int enabled; };

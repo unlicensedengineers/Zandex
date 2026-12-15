@@ -70,7 +70,7 @@ struct lkpi_cipher_ctx;
 /* One transform type for all three kinds; kind says which. */
 struct lkpi_crypto {
     struct crypto_tfm base;
-    int kind;          /* LKPI_CCM, LKPI_GCM, LKPI_CMAC, LKPI_CTR */
+    int kind;          /* LKPI_CCM, LKPI_GCM, LKPI_CMAC, LKPI_CTR, LKPI_SHA256 */
     unsigned int authsize;
     unsigned int keylen;
     u8 key[32];
@@ -103,7 +103,8 @@ struct skcipher_request {
     struct scatterlist* dst;
     void* __ctx[] CRYPTO_MINALIGN_ATTR;
 };
-#define LKPI_SHASH_STATE 48
+#define LKPI_SHA256 4      /* the one plain hash (r8152 checks its firmware with it) */
+#define LKPI_SHASH_STATE 112
 struct shash_desc {
     struct crypto_shash* tfm;
     void* __ctx[] CRYPTO_MINALIGN_ATTR;
@@ -140,7 +141,7 @@ int crypto_aead_decrypt(struct aead_request* req);
 struct crypto_shash* crypto_alloc_shash(const char* name, u32 type, u32 mask);
 void crypto_free_shash(struct crypto_shash* tfm);
 int crypto_shash_setkey(struct crypto_shash* tfm, const u8* key, unsigned int keylen);
-static inline unsigned int crypto_shash_digestsize(struct crypto_shash* tfm) { (void)tfm; return 16; }
+static inline unsigned int crypto_shash_digestsize(struct crypto_shash* tfm) { return tfm->c.kind == LKPI_SHA256 ? 32 : 16; }
 static inline unsigned int crypto_shash_descsize(struct crypto_shash* tfm) { (void)tfm; return LKPI_SHASH_STATE; }
 int crypto_shash_init(struct shash_desc* desc);
 int crypto_shash_update(struct shash_desc* desc, const u8* data, unsigned int len);

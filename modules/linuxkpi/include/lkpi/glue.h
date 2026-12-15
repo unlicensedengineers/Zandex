@@ -75,6 +75,28 @@ int lkpi_module_init_fn(void);
     MATCHES, sizeof(MATCHES) / sizeof((MATCHES)[0]), 0, \
     lkpi_glue_init, lkpi_idrv_probe, NULL, &idrv_runtime_api, \
     }
+/* A module of USB drivers (add_linux_module(... USB ...)): no PCI devices;
+ * the kernel offers it USB devices once its initcalls have registered its
+ * usb_drivers (lkpi_usb_start, run last). */
+int lkpi_usb_start(void);
+static const IdrvPciMatch lkpi_no_pci[1] = {{0, 0, 0, 0}};
+#define LKPI_IDRV_USB_MODULE(NAME, DESCRIPTION, ...) \
+    static int lkpi_glue_initcalls(void) { \
+    int (*const calls[])(void) = { __VA_ARGS__, lkpi_usb_start }; \
+    for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) { \
+    int r = calls[i](); \
+    if (r) return r; \
+    } \
+    return 0; \
+    } \
+    static int lkpi_glue_init(const struct IdrvKernelApi* api) { \
+    return lkpi_idrv_init(api, NAME, lkpi_glue_initcalls); \
+    } \
+    __declspec(dllexport) const IdrvModule idrv_module = { \
+    IDRV_MODULE_MAGIC, IDRV_API_VERSION, NAME, "6.12", DESCRIPTION, "GPL-2.0", \
+    lkpi_no_pci, 0, IDRV_MODULE_USB, \
+    lkpi_glue_init, NULL, NULL, &idrv_runtime_api, \
+    }
 int lkpi_initcall_subsys(void);
 int lkpi_initcall_fs(void);
 int lkpi_initcall_late(void);

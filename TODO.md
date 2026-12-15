@@ -592,6 +592,94 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [x] Linux NIC modules (8139too, 8139cp) in the system image; they load after
       the native ones, which keep the devices they take.
 
+## Linux Ethernet drivers (started 2026-12-14, plans/linux-ethernet.md)
+- [x] Step 1: Linux's e1000, e100, tulip and ne2k-pci as TEST modules
+      (`QEMU_NIC=e1000|i82559er|tulip|ne2k_pci IDRV_ON_DISK=1`): feature suite
+      861/861 with each, network suite fail=0 with each (e1000 164/164, e100
+      158 + 1 gap, tulip 158 + 1 gap, ne2k 151 + 4 gaps). The gaps are QEMU's
+      models: tulip, eepro100 and the NE2000 never report a pulled cable, and the
+      NE2000 drops what overflows its 13 KiB on-card ring (slirp's bursts).
+      Layer fixes on the way: Ethernet devices registered during a probe are
+      opened after it returns (e100 makes its DMA pool after register_netdev);
+      a full TX ring is reaped in the send path instead of dropping the frame;
+      DECLARE_DELAYED_WORK's timer gets its callback when queued (cfg80211's
+      60 s reg_check_chans jumped through NULL); page-fragment receive skbs
+      (netdev_alloc_frag, build_skb) are copied out whole.
+- [x] Step 2: phylib. Linux's PHY core and MDIO bus (`PHYLIB` modules) on a
+      driver core in the layer (`src/driver.c`); `linux-phytest` (a BCM5461
+      model driven by Linux's `broadcom.c`) passes 20/20: autonegotiation to
+      1000/full, a pulled cable, the cable back, stop and disconnect. Jiffies
+      is refreshed before a module's init (it read 0 there).
+- [x] Step 3: ethtool. `SIOCETHTOOL` (the read commands, Linux's layouts and
+      mask handshake) goes to a new `IdrvNetOps.ethtool` op (`size` replaces
+      the reserved word, so old modules keep working); the layer answers from
+      the driver's `ethtool_ops` (`src/ethtool.c`), the kernel answers driver,
+      link and MAC for every other NIC. `NetLinkInfo` (197) carries driver,
+      speed and duplex to Settings › Ethernet (and its Advanced page); netcfg
+      prints them. The network suite asks every NIC: e1000 176/176 (1000 Mb/s
+      full, 46 statistics), e100 167 (100 Mb/s), tulip 165, ne2k-pci 158 (no
+      link settings in those drivers), native virtio-net 171. Not yet seen
+      on screen: netcfg's new lines (the suite checks them only on a build with
+      bash) and the Settings rows.
+- [x] Step 4 (QEMU half): tg3 (with broadcom.c as a LIBRARY, whose
+      `module_init` is now `lkpi_libinit_<file>` for the glue to run), alx
+      (with Linux's `drivers/net/mdio.c`) and atl1c are image modules in
+      `/System/Drivers`; tg3's four `tigon/` files and their licence come from
+      linux-firmware 20261124 (`tools/linux-port/fetch-firmware.sh`, pinned by
+      SHA-256, a build-world step) as `/System/Firmware`. The layer gained VPD
+      reads (the capability's address/flag protocol and Linux's parsers),
+      PTP as with `CONFIG_PTP_1588_CLOCK` off, MSI-X that refuses (MSI then),
+      DMI matching nothing, `mul_u64_u64_div_u64` by mul/div, Linux's
+      `ETHTOOL_COALESCE_*` values (they were wrong). In QEMU they load, find no
+      device and drop; feature suite 861/861 with phytest 20/20, network 171.
+      Open: the PC test on a machine with one of the chips (log `tg3`/`alx`,
+      DHCP, `netcfg`); `pci_get_device` finds nothing, so tg3's bridge quirks
+      for 5701/5704 on old chipsets are not applied.
+- [x] Step 5: the USB core. xHCI hands a driver module whole devices
+      (`usbRegister` and eight more at the API's end, `docs/idrv.md`: control
+      transfers, configurations, alternate settings, queued bulk/interrupt
+      transfers split at page boundaries, cancel, clear-halt, reaping, an
+      `event` op from the interrupt); a device the built-in CDC-ECM driver
+      would take waits for the boot modules (`usbmod::settle`) and goes to it
+      only if none took it. `modules/linuxkpi/src/usb/core.c` is Linux's USB
+      API on it (matching, configuration choice, interfaces, URBs, anchors,
+      the synchronous calls, strings, CDC header parsing); the layer queues
+      frames while a driver's queue is stopped (Linux's qdisc, sent from the
+      pump). `linux-cdc-ether` (usbnet.c + cdc_ether.c, TEST) drives QEMU's
+      usb-net: network suite 171/171 (one GAP: QEMU reports no speed), the
+      built-in ECM still 171/171 without the module, feature suite 861/861,
+      virtio-net 171. Open: `usb_reset_device` is EOPNOTSUPP,
+      USB modules stay loaded with no device, an unplugged device's structures
+      are not freed, no isochronous transfers, hubs below the root port untried.
+- [x] Step 6 (QEMU half): `linux-r8152` (RTL8152/8153/8156; its device
+      driver's choice of configuration runs, so RTL8153s leave CDC-ECM for
+      vendor mode; rtl_nic firmware + LICENSE.r8169 in `fetch-firmware.sh`,
+      checked with the layer's new SHA-256 shash, `CRYPTO` option),
+      `linux-ax88179`, `linux-cdc-ncm` (cdc_ether.c as a LIBRARY for its
+      helpers, ECM stays the kernel's) and `linux-asix` (Linux's phylink,
+      swphy and the ASIX PHY) are image modules. Layer: minimal ACPICA types,
+      PM notifiers, `dev_get_tstats64`, `dev_set_mac_address`, frames with page
+      fragments copied out when passed up (r8152 reuses its buffers). In QEMU
+      they load, take nothing, and usb-net still goes to the built-in ECM
+      (171/171), cdc_ether test 171 (1 GAP), feature 861/861, virtio 171.
+      Open: no dongle tested (no usb-host passthrough at hand; PC test by the
+      user: plug one in, `dmesg | grep -i 'r8152\|ax88179\|asix\|cdc_ncm'`,
+      DHCP, `netcfg`); r8152's receive pages leak at each interface close
+      (`put_page` does nothing).
+- [x] Step 7 (built, no hardware): `linux-ixgbe` (Intel 82598/82599/X540/
+      X550, 47 ids; with NETLINK for its bridge ops and PHYLIB for the X550's
+      MDIO bus), `linux-atlantic` (Aquantia AQtion), `linux-sky2` (Marvell
+      Yukon-2) and `linux-bnx2` (Broadcom NetXtreme II; its MIPS/RV2P firmware
+      and LICENCE.bnx2 in `fetch-firmware.sh`) are image modules. Layer: XDP,
+      BPF and AF_XDP as stubs (`lkpi/xdp.h`: programs never attach), a
+      one-CPU `cpumask_t`, tc/mqprio/u32 offload types (never asked), UDP
+      tunnel tables (empty), VPD reads, SR-IOV ndo ops and `sriov_configure`
+      (never called), `eth_get_headlen`, multi-page blocks remembering their
+      order. QEMU emulates none of them: they build, pass the loader's checks
+      and stay out of the way (feature 861/861, virtio-net 171, usb-net ECM 171,
+      cdc_ether 171 with 1 GAP). Open: none ran on a device; Hyper-V's netvsc
+      not done (the plan's "only if Hyper-V matters").
+
 ## Desktop polish (paused 2026-10-28)
 
 The taskbar (tiles per app, tray, clock) and frames were redone since (Aster). Left:

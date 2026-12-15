@@ -15,7 +15,9 @@
 #include <drivers/audio/audio.hpp>
 #include <graphics/console.hpp>
 #include <interrupts/keyboard.hpp>
+#include <memory/heap.hpp>
 #include <memory/pmm.hpp>
+#include <idrv/idrv.h>
 #include <memory/vmm.hpp>
 #include <time/tsc_timer.hpp>
 #include <cpu/tlb.hpp>
@@ -337,6 +339,8 @@ struct XHCISlotState {
     uint64_t mouseRingPhys;
     uint64_t mouseReportPhys;
     uint64_t pendingTransferPhys;
+    uint64_t pendingDataPhys;          // a control transfer's data TRB (ISP: a short IN answer)
+    uint32_t lastDataResidual;
     uint64_t pendingKeyboardTransferPhys;
     uint64_t pendingMouseTransferPhys;
     uint32_t inputContextPages;
@@ -424,6 +428,8 @@ volatile bool g_inputActivity = false;
 void handle_controller_interrupt(XHCIControllerState& state);
 void io_wait();
 
+void umod_notify_from_interrupt();
+
 class XHCIInterruptHandler : public Interrupt {
 public:
     void initialize() override {
@@ -447,6 +453,7 @@ public:
         if (frame && ownsVector(static_cast<uint8_t>(frame->interrupt))) {
             LAPIC::get().sendEOI();
         }
+        umod_notify_from_interrupt();   // a driver module's transfers finished
     }
 
     // Marks a vector registered to this handler directly.
@@ -1156,7 +1163,7 @@ void complete_keyboard_transfer(XHCIControllerState& state, XHCISlotState& slot)
 void submit_mouse_transfer(XHCIControllerState& state, XHCISlotState& slot);
 void complete_mouse_transfer(XHCIControllerState& state, XHCISlotState& slot);
 bool xhci_control_transfer(XHCIControllerState& state, XHCISlotState& slot, const UsbSetupPacket& setup, void* data, uint16_t length,
-                           uint64_t timeoutMs = XHCI_TRANSFER_TIMEOUT_MS);
+                           uint64_t timeoutMs = XHCI_TRANSFER_TIMEOUT_MS, uint32_t* actual = nullptr);
 bool bring_up_connected_port(XHCIControllerState& state, uint8_t portIndex);
 bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& target);
 bool enumerate_hub(XHCIControllerState& state, XHCISlotState& hubSlot);
@@ -1173,6 +1180,9 @@ void usb_consumer_shared_report(XHCIControllerState& state, uint8_t slotId, uint
                                 const uint8_t* report, uint32_t length);
 void usb_consumer_slot_reset(XHCIControllerState& state, uint8_t slotId);
 void usb_consumer_port_gone(XHCIControllerState& state, uint8_t rootPortId);
+bool umod_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                         const XHCITransferRequestBlock& event, uint32_t code);
+void umod_port_gone(XHCIControllerState& state, uint8_t rootPortId);
 
 void portsc_write(XHCIControllerState& state, uint8_t portIndex, uint32_t status, uint32_t setBits, uint32_t clearChangeBits) {
     const uint32_t value = (status & XHCI_PORTSC_PRESERVE_MASK) |
@@ -1336,6 +1346,8 @@ void drain_events(XHCIControllerState& state) {
                 const uint32_t endpointId = (event.control >> XHCI_TRB_ENDPOINT_ID_SHIFT) & 0x1F;
                 if (endpointId != 1 && usb_audio_transfer_event(state, slotId, endpointId, event, code)) {
                     // an audio stream's isochronous TD (nothing else of this slot's)
+                } else if (endpointId != 1 && umod_transfer_event(state, slotId, endpointId, event, code)) {
+                    // a transfer of a device a driver module took
                 } else if (endpointId != 1 && usbnet_owns_slot(state, slotId)) {
                     usbnet_transfer_event(state, event, endpointId, code);
                 } else if (endpointId != 1 && usb_consumer_transfer_event(state, slotId, endpointId, event, code)) {
@@ -1345,6 +1357,10 @@ void drain_events(XHCIControllerState& state) {
                 // error on any of its TRBs (a STALL in the data stage points
                 // at the data TRB, and nothing more comes: ep0 is halted).
                 const bool ep0Error = endpointId == 1 && code != XHCI_COMPLETION_SUCCESS && code != 13;
+                if (slot.transferPending && endpointId == 1 && slot.pendingDataPhys &&
+                    event_trb_pointer(event) == slot.pendingDataPhys) {
+                    slot.lastDataResidual = event.status & 0xFFFFFF;   // a short IN data stage
+                }
                 if (slot.transferPending && (event_trb_pointer(event) == slot.pendingTransferPhys || ep0Error)) {
                     slot.transferPending = false;
                     slot.transferCompleted = true;
@@ -2191,7 +2207,8 @@ bool xhci_control_transfer(
     const UsbSetupPacket& setup,
     void* data,
     uint16_t length,
-    uint64_t timeoutMs
+    uint64_t timeoutMs,
+    uint32_t* actual
 ) {
     if (!slot.ep0Ring || length > XHCI_MAX_CONTROL_TRANSFER_BYTES) {
         return false;
@@ -2230,9 +2247,15 @@ bool xhci_control_transfer(
         dataTrb.parameter = dataPhys;
         dataTrb.status = length;
         dataTrb.control = (XHCI_TRB_TYPE_DATA_STAGE << XHCI_TRB_TYPE_SHIFT) |
-            (in ? XHCI_TRB_DATA_DIR_IN : 0);
-        enqueue_ep0_trb(slot, dataTrb);
+            (in ? XHCI_TRB_DATA_DIR_IN : 0) | (actual && in ? XHCI_TRB_ISP : 0);
+        slot.pendingDataPhys = enqueue_ep0_trb(slot, dataTrb);
+    } else {
+        slot.pendingDataPhys = 0;
     }
+    if (!actual) {
+        slot.pendingDataPhys = 0;
+    }
+    slot.lastDataResidual = 0;
 
     XHCITransferRequestBlock statusTrb = {};
     statusTrb.status = 0;
@@ -2249,6 +2272,10 @@ bool xhci_control_transfer(
     mmio_write32(state.doorbellBase, slot.slotId * 4, 1);
 
     const bool ok = wait_transfer(state, slot, timeoutMs);
+    slot.pendingDataPhys = 0;
+    if (actual) {
+        *actual = ok ? (slot.lastDataResidual <= length ? length - slot.lastDataResidual : 0) : 0;
+    }
     if (ok && in && data && length > 0) {
         memcpy(data, dma, length);
     }
@@ -5112,6 +5139,823 @@ void usb_audio_service() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// USB devices for driver modules (IdrvKernelApi usb*, plans/linux-ethernet.md
+// step 5: Linux's USB drivers through the layer's USB core). Enumeration
+// keeps a record of each device no built-in driver took (no keyboard, mouse,
+// hub or audio function) with all its configuration descriptors; a device
+// only the built-in CDC-ECM driver would take waits for the boot modules
+// (usbmod::settle, after ModuleLoader's scan), so a module (Linux's
+// cdc_ether, r8152 ...) is asked first. Records are offered to the modules'
+// probe() from the tick (umod_service), never from inside the event ring:
+// a module may be in the middle of a call of its own then.
+//
+// A module's transfers are bulk and interrupt TDs on rings of the device's
+// endpoints, split at page boundaries (the buffer is kernel memory, not
+// necessarily contiguous); their events are matched here, turned into
+// completions with Linux's status codes and kept until the module reaps
+// them (usbReap, which reads the controller's events first, as the module
+// runs with interrupts off). A halted endpoint stays so until usbClearHalt;
+// a cancelled TD's TRBs become No-Ops behind a Stop Endpoint.
+// Everything runs under the big kernel lock.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t UMOD_MAX_DEVICES = 8;
+constexpr uint32_t UMOD_MAX_DRIVERS = 8;
+constexpr uint32_t UMOD_TDS = 64;            // queued transfers per endpoint
+constexpr uint32_t UMOD_DONE = 256;          // completions waiting per device
+constexpr uint32_t UMOD_MAX_CONFIG_BYTES = 4096;
+constexpr uint32_t XHCI_TRB_TYPE_NOOP_TRANSFER = 8;
+constexpr uint32_t XHCI_COMPLETION_DATA_BUFFER = 2;
+constexpr uint32_t XHCI_COMPLETION_BABBLE = 3;
+constexpr uint32_t XHCI_COMPLETION_USB_TRANSACTION = 4;
+constexpr uint32_t XHCI_COMPLETION_STALL = 6;
+constexpr uint8_t XHCI_ENDPOINT_TYPE_INTERRUPT_OUT = 3;
+constexpr int UMOD_ENOENT = -2;
+constexpr int UMOD_ENOMEM = -12;
+constexpr int UMOD_EBUSY = -16;
+constexpr int UMOD_EINVAL = -22;
+constexpr int UMOD_EPIPE = -32;
+constexpr int UMOD_ENOTSUP = -95;
+constexpr int UMOD_EPROTO = -71;
+constexpr int UMOD_EOVERFLOW = -75;
+constexpr int UMOD_ECONNRESET = -104;
+constexpr int UMOD_ESHUTDOWN = -108;
+constexpr int UMOD_ETIMEDOUT = -110;
+
+struct UmodTd {
+    void* cookie;
+    uint32_t firstIndex;
+    uint32_t trbs;
+    uint32_t length;
+    bool queued;
+};
+
+struct UmodEndpoint {
+    bool configured;
+    bool halted;
+    uint8_t address;
+    uint8_t attributes;
+    uint16_t maxPacket;
+    XHCIRing ring;
+    uint32_t trbsUsed;
+    UmodTd tds[UMOD_TDS];
+    uint8_t trbTd[XHCI_TRANSFER_RING_TRBS];       // TD slot + 1 of each TRB, 0 for none
+    uint32_t trbOffset[XHCI_TRANSFER_RING_TRBS];  // where the TRB's bytes start in its TD
+    uint32_t trbLength[XHCI_TRANSFER_RING_TRBS];
+    uint32_t order[UMOD_TDS];                     // TD slots in submission order
+    uint32_t orderHead;
+    uint32_t orderCount;
+};
+
+struct UmodDevice {
+    bool present;
+    bool gone;
+    bool builtin;          // a built-in driver (audio, CDC-ECM) has it
+    bool deferredEcm;      // the built-in CDC-ECM driver takes it unless a module does
+    bool offerPending;     // modules have not all been asked yet
+    bool eventPending;     // its owner has completions it has not heard of
+    int owner;             // driver index, or -1
+    XHCIControllerState* controller;
+    uint8_t slotId;
+    uint8_t rootPortId;
+    uint8_t configValue;
+    uint8_t altOf[32];
+    IdrvUsbDeviceInfo info;
+    uint8_t* configs[IDRV_USB_MAX_CONFIGS];
+    UmodEndpoint* endpoints[32];                  // by DCI
+    IdrvUsbCompletion done[UMOD_DONE];
+    uint32_t doneHead;
+    uint32_t doneCount;
+    uint32_t doneLost;
+};
+
+struct UmodDriver {
+    const IdrvUsbDriverOps* ops;
+    void* context;
+};
+
+UmodDevice g_umod[UMOD_MAX_DEVICES] = {};
+UmodDriver g_umodDrivers[UMOD_MAX_DRIVERS] = {};
+uint32_t g_umodDriverCount = 0;
+bool g_umodSettled = false;    // the boot modules are loaded
+
+UmodDevice* umod_of(void* handle) {
+    UmodDevice* d = static_cast<UmodDevice*>(handle);
+    if (d < &g_umod[0] || d >= &g_umod[UMOD_MAX_DEVICES] || !d->present) {
+        return nullptr;
+    }
+    return d;
+}
+
+UmodDevice* umod_by_slot(XHCIControllerState& state, uint8_t slotId) {
+    for (UmodDevice& d : g_umod) {
+        if (d.present && d.controller == &state && d.slotId == slotId) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+uint8_t umod_linux_speed(uint8_t speedId) {
+    switch (speedId) {
+    case 1: return 2;   // full
+    case 2: return 1;   // low
+    case 3: return 3;   // high
+    case 4: return 5;   // super
+    case 5: return 6;   // super+
+    default: return 0;
+    }
+}
+
+void umod_complete(UmodDevice& d, void* cookie, int32_t status, uint32_t actual) {
+    if (d.doneCount >= UMOD_DONE) {
+        ++d.doneLost;   // the module stopped reaping: its transfer is lost
+        return;
+    }
+    IdrvUsbCompletion& c = d.done[(d.doneHead + d.doneCount) % UMOD_DONE];
+    c.cookie = cookie;
+    c.status = status;
+    c.actual = actual;
+    ++d.doneCount;
+}
+
+void umod_ring_reset(UmodEndpoint& ep) {
+    memset(ep.ring.trbs, 0, XHCI_TRANSFER_RING_TRBS * sizeof(XHCITransferRequestBlock));
+    auto& link = ep.ring.trbs[XHCI_TRANSFER_RING_TRBS - 1];
+    link.parameter = ep.ring.phys;
+    link.control = (XHCI_TRB_TYPE_LINK << XHCI_TRB_TYPE_SHIFT) | XHCI_LINK_TOGGLE_CYCLE;
+    ep.ring.enqueue = 0;
+    ep.ring.cycle = true;
+    ep.trbsUsed = 0;
+    memset(ep.trbTd, 0, sizeof(ep.trbTd));
+}
+
+// Ends a TD: its completion queued, its TRBs given back.
+void umod_finish_td(UmodDevice& d, UmodEndpoint& ep, uint32_t slot, int32_t status, uint32_t actual) {
+    UmodTd& td = ep.tds[slot];
+    if (!td.queued) {
+        return;
+    }
+    td.queued = false;
+    uint32_t index = td.firstIndex;
+    for (uint32_t i = 0; i < td.trbs; ++i) {
+        if (ep.trbTd[index] == slot + 1) {
+            ep.trbTd[index] = 0;
+        }
+        index = index + 1 >= XHCI_TRANSFER_RING_TRBS - 1 ? 0 : index + 1;
+    }
+    ep.trbsUsed = ep.trbsUsed >= td.trbs ? ep.trbsUsed - td.trbs : 0;
+    // out of the submission order (usually its head)
+    for (uint32_t i = 0; i < ep.orderCount; ++i) {
+        const uint32_t at = (ep.orderHead + i) % UMOD_TDS;
+        if (ep.order[at] != slot) {
+            continue;
+        }
+        for (uint32_t j = i; j + 1 < ep.orderCount; ++j) {
+            ep.order[(ep.orderHead + j) % UMOD_TDS] = ep.order[(ep.orderHead + j + 1) % UMOD_TDS];
+        }
+        --ep.orderCount;
+        break;
+    }
+    umod_complete(d, td.cookie, status, actual);
+}
+
+void umod_finish_all(UmodDevice& d, UmodEndpoint& ep, int32_t status) {
+    while (ep.orderCount > 0) {
+        umod_finish_td(d, ep, ep.order[ep.orderHead], status, 0);
+    }
+}
+
+int32_t umod_status_of(uint32_t code) {
+    switch (code) {
+    case XHCI_COMPLETION_SUCCESS:
+    case XHCI_COMPLETION_SHORT_PACKET:
+        return 0;
+    case XHCI_COMPLETION_STALL:
+        return UMOD_EPIPE;
+    case XHCI_COMPLETION_BABBLE:
+        return UMOD_EOVERFLOW;
+    default:
+        return UMOD_EPROTO;   // transaction and data buffer errors and the rest
+    }
+}
+
+bool umod_transfer_event(XHCIControllerState& state, uint8_t slotId, uint32_t endpointId,
+                         const XHCITransferRequestBlock& event, uint32_t code) {
+    UmodDevice* d = umod_by_slot(state, slotId);
+    if (!d || endpointId >= 32 || !d->endpoints[endpointId]) {
+        return false;
+    }
+    UmodEndpoint& ep = *d->endpoints[endpointId];
+    if (code == XHCI_COMPLETION_STOPPED || code == XHCI_COMPLETION_STOPPED_LENGTH_INVALID) {
+        return true;   // a Stop Endpoint's: the TD resumes, or usbCancel ended it
+    }
+    const uint32_t index = ring_index_of(ep.ring, event_trb_pointer(event));
+    if (index == UINT32_MAX || ep.trbTd[index] == 0) {
+        return true;
+    }
+    const uint32_t slot = ep.trbTd[index] - 1u;
+    const uint32_t residual = event.status & XHCI_TRANSFER_EVENT_LENGTH_MASK;
+    const uint32_t trbDone = residual < ep.trbLength[index] ? ep.trbLength[index] - residual : 0;
+    const int32_t status = umod_status_of(code);
+    const uint32_t actual = status == 0 ? ep.trbOffset[index] + trbDone : ep.trbOffset[index];
+    if (status != 0) {
+        ep.halted = true;   // every error but a short packet halts the endpoint
+    }
+    umod_finish_td(*d, ep, slot, status, actual);
+    d->eventPending = true;
+    return true;
+}
+
+// The device on that root port went: its transfers end, and the module hears
+// of it from usbReap (-ESHUTDOWN); a record nobody took is dropped now.
+void umod_release_resources(UmodDevice& d);
+void umod_port_gone(XHCIControllerState& state, uint8_t rootPortId) {
+    for (UmodDevice& d : g_umod) {
+        if (!d.present || d.gone || d.controller != &state || d.rootPortId != rootPortId) {
+            continue;
+        }
+        d.gone = true;
+        d.eventPending = true;
+        for (UmodEndpoint* ep : d.endpoints) {
+            if (ep) umod_finish_all(d, *ep, UMOD_ESHUTDOWN);
+        }
+        log_str("[usb] module device slot=");
+        log_dec(d.slotId);
+        log_str(" gone\n");
+        if (d.owner < 0) {
+            umod_release_resources(d);
+        }
+    }
+}
+
+void umod_release_resources(UmodDevice& d) {
+    for (UmodEndpoint*& ep : d.endpoints) {
+        if (!ep) continue;
+        if (ep->ring.trbs) {
+            PMM::FreeFrames(ep->ring.phys, pages_for_bytes(XHCI_TRANSFER_RING_TRBS * sizeof(XHCITransferRequestBlock)));
+        }
+        kfree(ep);
+        ep = nullptr;
+    }
+    for (uint8_t*& c : d.configs) {
+        if (c) kfree(c);
+        c = nullptr;
+    }
+    d = {};
+    d.owner = -1;
+}
+
+// Reads every configuration (at most IDRV_USB_MAX_CONFIGS) of a device into a
+// new record. Null when the table is full or the reads fail.
+UmodDevice* umod_add(XHCIControllerState& state, XHCISlotState& slot, uint8_t rootPortId,
+                     const uint8_t deviceDescriptor[18]) {
+    UmodDevice* d = umod_by_slot(state, slot.slotId);
+    if (d) {
+        umod_release_resources(*d);   // a stale record of an earlier device in this slot
+    }
+    d = nullptr;
+    for (UmodDevice& candidate : g_umod) {
+        if (!candidate.present) {
+            d = &candidate;
+            break;
+        }
+    }
+    if (!d) {
+        return nullptr;
+    }
+    *d = {};
+    d->owner = -1;
+    d->controller = &state;
+    d->slotId = slot.slotId;
+    d->rootPortId = rootPortId;
+    d->info.size = sizeof(IdrvUsbDeviceInfo);
+    d->info.speed = umod_linux_speed(slot.speedId);
+    d->info.bus = 1;
+    for (uint8_t i = 0; i < XHCI_MAX_TRACKED_CONTROLLERS; ++i) {
+        if (&g_controllers[i] == &state) d->info.bus = static_cast<uint8_t>(i + 1);
+    }
+    d->info.address = slot.slotId;
+    d->info.port = rootPortId;
+    d->info.route = slot.routeString;
+    memcpy(d->info.descriptor, deviceDescriptor, 18);
+    const uint8_t count = deviceDescriptor[17] < IDRV_USB_MAX_CONFIGS ? deviceDescriptor[17] : IDRV_USB_MAX_CONFIGS;
+    for (uint8_t index = 0; index < count; ++index) {
+        uint8_t header[9] = {};
+        if (!get_descriptor_at(state, slot, USB_DESCRIPTOR_CONFIGURATION, index, 0, sizeof(header), header)) {
+            break;
+        }
+        uint32_t total = static_cast<uint32_t>(header[2] | (header[3] << 8));
+        if (total < sizeof(header)) {
+            break;
+        }
+        if (total > UMOD_MAX_CONFIG_BYTES) {
+            total = UMOD_MAX_CONFIG_BYTES;
+        }
+        uint8_t* config = static_cast<uint8_t*>(kmalloc(total));
+        if (!config) {
+            break;
+        }
+        memset(config, 0, total);
+        if (!get_descriptor_at(state, slot, USB_DESCRIPTOR_CONFIGURATION, index, 0, static_cast<uint16_t>(total), config)) {
+            kfree(config);
+            break;
+        }
+        d->configs[index] = config;
+        d->info.configs[index] = config;
+        d->info.configLengths[index] = static_cast<uint16_t>(total);
+        d->info.configCount = static_cast<uint8_t>(index + 1);
+    }
+    d->present = true;
+    d->offerPending = true;
+    return d;
+}
+
+// Whether a configuration of the device has a CDC Ethernet (ECM) control
+// interface: the built-in driver's (class 2, subclass 6).
+bool umod_has_ecm(const UmodDevice& d) {
+    for (uint8_t c = 0; c < d.info.configCount; ++c) {
+        const uint8_t* p = d.configs[c];
+        const uint32_t total = d.info.configLengths[c];
+        for (uint32_t off = 0; off + 2 <= total && p[off] >= 2; off += p[off]) {
+            if (p[off + 1] == USB_DESCRIPTOR_INTERFACE && p[off] >= 9 && p[off + 5] == 0x02 && p[off + 6] == 0x06) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const uint8_t* umod_current_config(const UmodDevice& d, uint32_t* total) {
+    for (uint8_t c = 0; c < d.info.configCount; ++c) {
+        if (d.configs[c] && d.configs[c][5] == d.configValue) {
+            *total = d.info.configLengths[c];
+            return d.configs[c];
+        }
+    }
+    return nullptr;
+}
+
+// Calls fn(endpoint descriptor, its SuperSpeed companion or null) for each
+// endpoint of interface `number`'s alternate setting `alt`. False when the
+// configuration has no such alternate setting.
+template <typename Fn>
+bool umod_for_endpoints(const uint8_t* config, uint32_t total, uint8_t number, uint8_t alt, Fn fn) {
+    bool inside = false, found = false;
+    for (uint32_t off = 0; off + 2 <= total && config[off] >= 2; off += config[off]) {
+        const uint8_t len = config[off], type = config[off + 1];
+        if (type == USB_DESCRIPTOR_INTERFACE && len >= 9) {
+            inside = config[off + 2] == number && config[off + 3] == alt;
+            found = found || inside;
+        } else if (type == USB_DESCRIPTOR_ENDPOINT && len >= 7 && inside) {
+            const uint32_t next = off + len;
+            const uint8_t* companion = (next + 6 <= total && config[next + 1] == 0x30) ? config + next : nullptr;
+            fn(config + off, companion);
+        }
+    }
+    return found;
+}
+
+// The endpoint's input context, and a ring for it (kept across configurations).
+bool umod_add_endpoint(UmodDevice& d, XHCISlotState& slot, const uint8_t* desc, const uint8_t* companion,
+                       uint32_t& addFlags, uint8_t& maxDci) {
+    XHCIControllerState& state = *d.controller;
+    const uint8_t address = desc[2];
+    const uint8_t attributes = desc[3] & 0x3;
+    if (attributes == 1 || attributes == 0) {
+        return true;   // isochronous (and control) endpoints are not offered
+    }
+    const uint8_t dci = endpoint_dci(address);
+    UmodEndpoint*& ep = d.endpoints[dci];
+    if (!ep) {
+        ep = static_cast<UmodEndpoint*>(kmalloc(sizeof(UmodEndpoint)));
+        if (!ep) return false;
+        memset(ep, 0, sizeof(UmodEndpoint));
+        if (!ring_allocate(ep->ring)) {
+            kfree(ep);
+            ep = nullptr;
+            return false;
+        }
+    }
+    umod_finish_all(d, *ep, UMOD_ESHUTDOWN);
+    umod_ring_reset(*ep);
+    const uint16_t raw = static_cast<uint16_t>(desc[4] | (desc[5] << 8));
+    ep->address = address;
+    ep->attributes = attributes;
+    ep->maxPacket = static_cast<uint16_t>(raw & 0x7FF);
+    ep->halted = false;
+    ep->configured = true;
+    const bool in = (address & 0x80) != 0;
+    uint8_t xhciType;
+    if (attributes == 2) {
+        xhciType = in ? XHCI_ENDPOINT_TYPE_BULK_IN : XHCI_ENDPOINT_TYPE_BULK_OUT;
+    } else {
+        xhciType = in ? XHCI_ENDPOINT_TYPE_INTERRUPT_IN : XHCI_ENDPOINT_TYPE_INTERRUPT_OUT;
+    }
+    uint32_t maxBurst = 0;
+    if (companion) {
+        maxBurst = companion[2];
+    } else if (slot.speedId == 3 && attributes == 3) {
+        maxBurst = (raw >> 11) & 0x3;   // high-speed interrupt: extra transactions per microframe
+    }
+    auto* ctx = input_endpoint_context(state, slot, dci);
+    memset(ctx, 0, state.contextSize);
+    if (attributes == 3) {
+        ctx[0] = static_cast<uint32_t>(xhci_interrupt_interval(slot.speedId, desc[6] ? desc[6] : 1)) << 16;
+    }
+    ctx[1] = (3U << 1) | (static_cast<uint32_t>(xhciType) << 3) | (maxBurst << 8) |
+        (static_cast<uint32_t>(ep->maxPacket) << 16);
+    ctx[2] = static_cast<uint32_t>(ep->ring.phys | 1U);
+    ctx[3] = static_cast<uint32_t>(ep->ring.phys >> 32);
+    if (attributes == 3) {
+        const uint32_t esit = static_cast<uint32_t>(ep->maxPacket) * (maxBurst + 1);
+        ctx[4] = ep->maxPacket | (esit << 16);
+    } else {
+        ctx[4] = 3072;   // average TRB length of bulk transfers
+    }
+    addFlags |= 1U << dci;
+    if (dci > maxDci) maxDci = dci;
+    return true;
+}
+
+uint8_t umod_max_configured_dci(const UmodDevice& d) {
+    uint8_t maxDci = 1;
+    for (uint8_t dci = 2; dci < 32; ++dci) {
+        if (d.endpoints[dci] && d.endpoints[dci]->configured) maxDci = dci;
+    }
+    return maxDci;
+}
+
+int umod_control(UmodDevice& d, uint8_t requestType, uint8_t request, uint16_t value, uint16_t index,
+                 void* data, uint16_t length, uint32_t timeoutMs) {
+    if (d.gone) return UMOD_ESHUTDOWN;
+    if (length > XHCI_MAX_CONTROL_TRANSFER_BYTES) return UMOD_EINVAL;
+    XHCISlotState& slot = d.controller->slots[d.slotId];
+    UsbSetupPacket setup = {};
+    setup.requestType = requestType;
+    setup.request = request;
+    setup.value = value;
+    setup.index = index;
+    setup.length = length;
+    uint32_t actual = 0;
+    if (xhci_control_transfer(*d.controller, slot, setup, data, length, timeoutMs ? timeoutMs : XHCI_TRANSFER_TIMEOUT_MS,
+                              &actual)) {
+        return static_cast<int>(actual);
+    }
+    if (d.gone) return UMOD_ESHUTDOWN;
+    const uint32_t code = slot.lastTransferCompletionCode;
+    if (code == XHCI_COMPLETION_STALL) return UMOD_EPIPE;
+    if (code == 0) return UMOD_ETIMEDOUT;
+    return umod_status_of(code) ? umod_status_of(code) : UMOD_EPROTO;
+}
+
+// Each endpoint of the configuration's alternate settings 0 (or the
+// endpoints of every interface dropped first when deconfiguring).
+int umod_set_configuration(UmodDevice& d, uint8_t value) {
+    if (d.gone) return UMOD_ESHUTDOWN;
+    XHCIControllerState& state = *d.controller;
+    XHCISlotState& slot = state.slots[d.slotId];
+    // Drop whatever the module (or a built-in driver) had configured.
+    bool any = false;
+    for (UmodEndpoint* ep : d.endpoints) {
+        if (ep && ep->configured) {
+            umod_finish_all(d, *ep, UMOD_ESHUTDOWN);
+            ep->configured = false;
+            any = true;
+        }
+    }
+    if (any || slot.configured) {
+        command_configure_endpoint(state, d.slotId, slot.inputContextPhys, true);
+    }
+    const int sent = umod_control(d, 0x00, USB_REQUEST_SET_CONFIGURATION, value, 0, nullptr, 0, 0);
+    if (sent < 0) return sent;
+    d.configValue = value;
+    memset(d.altOf, 0, sizeof(d.altOf));
+    slot.configured = value != 0;
+    if (value == 0) return 0;
+    uint32_t total = 0;
+    const uint8_t* config = umod_current_config(d, &total);
+    if (!config) return UMOD_EINVAL;
+    memset(slot.inputContext, 0, slot.inputContextPages * PMM::PAGE_SIZE);
+    uint32_t addFlags = 1U;
+    uint8_t maxDci = 1;
+    bool ok = true;
+    for (uint32_t off = 0; off + 2 <= total && config[off] >= 2; off += config[off]) {
+        if (config[off + 1] == USB_DESCRIPTOR_INTERFACE && config[off] >= 9 && config[off + 3] == 0) {
+            umod_for_endpoints(config, total, config[off + 2], 0, [&](const uint8_t* e, const uint8_t* c) {
+                ok = ok && umod_add_endpoint(d, slot, e, c, addFlags, maxDci);
+            });
+        }
+    }
+    if (!ok) return UMOD_ENOMEM;
+    if (addFlags == 1U) return 0;   // no endpoints but ep0
+    input_control_context(state, slot)[1] = addFlags;
+    populate_slot_context(state, slot, maxDci);
+    if (!command_configure_endpoint(state, d.slotId, slot.inputContextPhys, false)) {
+        log_str("[usb] module device: configure endpoint failed\n");
+        return UMOD_EPROTO;
+    }
+    return 0;
+}
+
+int umod_set_interface(UmodDevice& d, uint8_t number, uint8_t alt) {
+    if (d.gone) return UMOD_ESHUTDOWN;
+    if (number >= 32) return UMOD_EINVAL;
+    XHCIControllerState& state = *d.controller;
+    XHCISlotState& slot = state.slots[d.slotId];
+    uint32_t total = 0;
+    const uint8_t* config = umod_current_config(d, &total);
+    if (!config) return UMOD_EINVAL;
+    memset(slot.inputContext, 0, slot.inputContextPages * PMM::PAGE_SIZE);
+    uint32_t dropFlags = 0, addFlags = 1U;
+    uint8_t maxDci = 1;
+    umod_for_endpoints(config, total, number, d.altOf[number], [&](const uint8_t* e, const uint8_t*) {
+        const uint8_t dci = endpoint_dci(e[2]);
+        UmodEndpoint* ep = d.endpoints[dci];
+        if (ep && ep->configured) {
+            umod_finish_all(d, *ep, UMOD_ESHUTDOWN);
+            ep->configured = false;
+            dropFlags |= 1U << dci;
+        }
+    });
+    bool ok = true;
+    const bool exists = umod_for_endpoints(config, total, number, alt, [&](const uint8_t* e, const uint8_t* c) {
+        ok = ok && umod_add_endpoint(d, slot, e, c, addFlags, maxDci);
+    });
+    if (!exists) return UMOD_EINVAL;
+    if (!ok) return UMOD_ENOMEM;
+    const uint8_t others = umod_max_configured_dci(d);
+    if (others > maxDci) maxDci = others;
+    if (dropFlags || addFlags != 1U) {
+        input_control_context(state, slot)[0] = dropFlags;
+        input_control_context(state, slot)[1] = addFlags;
+        populate_slot_context(state, slot, maxDci);
+        if (!command_configure_endpoint(state, d.slotId, slot.inputContextPhys, false)) {
+            log_str("[usb] module device: configure endpoint (interface) failed\n");
+            return UMOD_EPROTO;
+        }
+    }
+    const int sent = umod_control(d, 0x01, USB_REQUEST_SET_INTERFACE, alt, number, nullptr, 0, 0);
+    d.altOf[number] = alt;
+    // A device with one alternate setting may stall SET_INTERFACE (Linux lets that pass).
+    return sent == UMOD_EPIPE ? 0 : (sent < 0 ? sent : 0);
+}
+
+int umod_submit(UmodDevice& d, uint8_t address, void* buffer, uint32_t length, uint32_t flags, void* cookie) {
+    if (d.gone) return UMOD_ESHUTDOWN;
+    const uint8_t dci = endpoint_dci(address);
+    UmodEndpoint* ep = dci < 32 ? d.endpoints[dci] : nullptr;
+    if (!ep || !ep->configured || ep->address != address) return UMOD_EINVAL;
+    if (length && !buffer) return UMOD_EINVAL;
+    const bool in = (address & 0x80) != 0;
+    // pieces: up to each page end (the buffer need not be contiguous)
+    const uint8_t* bytes = static_cast<const uint8_t*>(buffer);
+    uint32_t pieces = 0;
+    for (uint32_t off = 0; off < length;) {
+        const uint64_t va = reinterpret_cast<uint64_t>(bytes + off);
+        const uint32_t room = static_cast<uint32_t>(PMM::PAGE_SIZE - (va & (PMM::PAGE_SIZE - 1)));
+        off += room < length - off ? room : length - off;
+        ++pieces;
+    }
+    const bool zlp = !in && (flags & IDRV_USB_ZERO_PACKET) && length && ep->maxPacket && length % ep->maxPacket == 0;
+    const uint32_t trbs = (pieces ? pieces : 1) + (zlp ? 1 : 0);
+    if (ep->orderCount >= UMOD_TDS || ep->trbsUsed + trbs > XHCI_TRANSFER_RING_TRBS - 2) return UMOD_EBUSY;
+    uint32_t slotIndex = 0;
+    while (ep->tds[slotIndex].queued) ++slotIndex;   // orderCount < UMOD_TDS: one is free
+    PageTable* kernel = VMM::GetKernelAddressSpace();
+
+    UmodTd& td = ep->tds[slotIndex];
+    td = {};
+    td.cookie = cookie;
+    td.trbs = trbs;
+    td.length = length;
+    td.queued = true;
+    uint32_t firstIndex = UINT32_MAX;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < trbs; ++i) {
+        uint32_t chunk = 0;
+        uint64_t phys = 0;
+        if (off < length) {
+            const uint64_t va = reinterpret_cast<uint64_t>(bytes + off);
+            const uint32_t room = static_cast<uint32_t>(PMM::PAGE_SIZE - (va & (PMM::PAGE_SIZE - 1)));
+            chunk = room < length - off ? room : length - off;
+            phys = kernel ? VMM::VirtualToPhysicalIn(kernel, va) : VMM::VirtualToPhysical(va);
+        }
+        const bool last = i + 1 == trbs;
+        // TD Size: packets still to come after this TRB (xHCI 1.0+), 0 on the last
+        uint32_t tdSize = 0;
+        if (!last && ep->maxPacket) {
+            const uint32_t after = length - off - chunk;
+            tdSize = (after + ep->maxPacket - 1) / ep->maxPacket;
+            if (tdSize > 31) tdSize = 31;
+        }
+        XHCITransferRequestBlock trb = {};
+        trb.parameter = phys;
+        trb.status = chunk | (tdSize << 17);
+        trb.control = (XHCI_TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) | (in ? XHCI_TRB_ISP : 0) |
+            (last ? XHCI_TRB_IOC : XHCI_TRB_CHAIN);
+        const uint32_t index = ring_enqueue(ep->ring, trb);
+        if (ep->ring.enqueue == 0 && !last) {
+            // the TD goes on past the link TRB: it must chain (xHCI 4.11.5.1)
+            ep->ring.trbs[XHCI_TRANSFER_RING_TRBS - 1].control |= XHCI_TRB_CHAIN;
+        }
+        if (i == 0) {
+            firstIndex = index;
+            ep->ring.trbs[index].control ^= XHCI_TRB_CYCLE;   // not the controller's until the TD is whole
+        }
+        ep->trbTd[index] = static_cast<uint8_t>(slotIndex + 1);
+        ep->trbOffset[index] = off;
+        ep->trbLength[index] = chunk;
+        off += chunk;
+    }
+    td.firstIndex = firstIndex;
+    ep->trbsUsed += trbs;
+    ep->order[(ep->orderHead + ep->orderCount) % UMOD_TDS] = slotIndex;
+    ++ep->orderCount;
+    asm volatile("" ::: "memory");
+    ep->ring.trbs[firstIndex].control ^= XHCI_TRB_CYCLE;
+    asm volatile("" ::: "memory");
+    if (!ep->halted) {
+        mmio_write32(d.controller->doorbellBase, d.slotId * 4, dci);
+    }
+    return 0;
+}
+
+int umod_cancel(UmodDevice& d, uint8_t address, void* cookie) {
+    const uint8_t dci = endpoint_dci(address);
+    UmodEndpoint* ep = dci < 32 ? d.endpoints[dci] : nullptr;
+    if (!ep) return UMOD_EINVAL;
+    bool any = false;
+    for (uint32_t i = 0; i < ep->orderCount; ++i) {
+        const UmodTd& td = ep->tds[ep->order[(ep->orderHead + i) % UMOD_TDS]];
+        if (!cookie || td.cookie == cookie) any = true;
+    }
+    if (!any) return UMOD_ENOENT;
+    const bool headCancelled = !cookie || ep->tds[ep->order[ep->orderHead]].cookie == cookie;
+    const bool stopped = !d.gone && !ep->halted && command_stop_endpoint(*d.controller, d.slotId, dci, false);
+    // Their TRBs become No-Ops (cycle and chain kept), so the endpoint passes
+    // over them when it runs again; the stop's own event is ignored. The TD
+    // it stopped in may be cached by the controller: when that one goes, the
+    // endpoint restarts at the next one left (Set TR Dequeue), as Linux does.
+    for (uint32_t i = 0; i < ep->orderCount;) {
+        const uint32_t slot = ep->order[(ep->orderHead + i) % UMOD_TDS];
+        UmodTd& td = ep->tds[slot];
+        if (cookie && td.cookie != cookie) {
+            ++i;
+            continue;
+        }
+        uint32_t index = td.firstIndex;
+        for (uint32_t k = 0; k < td.trbs; ++k) {
+            XHCITransferRequestBlock& trb = ep->ring.trbs[index];
+            trb.parameter = 0;
+            trb.status = 0;
+            trb.control = (trb.control & (XHCI_TRB_CYCLE | XHCI_TRB_CHAIN)) |
+                (XHCI_TRB_TYPE_NOOP_TRANSFER << XHCI_TRB_TYPE_SHIFT);
+            index = index + 1 >= XHCI_TRANSFER_RING_TRBS - 1 ? 0 : index + 1;
+        }
+        umod_finish_td(d, *ep, slot, UMOD_ECONNRESET, 0);   // takes it out of the order
+    }
+    asm volatile("" ::: "memory");
+    if (stopped && headCancelled) {
+        uint64_t dequeue = ring_trb_phys(ep->ring, ep->ring.enqueue);
+        bool cycle = ep->ring.cycle;
+        if (ep->orderCount > 0) {
+            const UmodTd& next = ep->tds[ep->order[ep->orderHead]];
+            dequeue = ring_trb_phys(ep->ring, next.firstIndex);
+            cycle = (ep->ring.trbs[next.firstIndex].control & XHCI_TRB_CYCLE) != 0;
+        }
+        command_set_tr_dequeue(*d.controller, d.slotId, dci, dequeue, cycle);
+    }
+    if (!d.gone && !ep->halted && ep->orderCount > 0) {
+        mmio_write32(d.controller->doorbellBase, d.slotId * 4, dci);
+    }
+    return 0;
+}
+
+int umod_clear_halt(UmodDevice& d, uint8_t address) {
+    if (d.gone) return UMOD_ESHUTDOWN;
+    const uint8_t dci = endpoint_dci(address);
+    UmodEndpoint* ep = dci < 32 ? d.endpoints[dci] : nullptr;
+    if (!ep || !ep->configured) return UMOD_EINVAL;
+    const int sent = umod_control(d, 0x02, 0x01 /* CLEAR_FEATURE */, 0 /* ENDPOINT_HALT */, address, nullptr, 0, 0);
+    XHCIControllerState& state = *d.controller;
+    if (!command_reset_endpoint(state, d.slotId, dci, false)) {
+        command_stop_endpoint(state, d.slotId, dci, false);
+    }
+    // Restart at the next queued TD, or at the enqueue pointer.
+    uint64_t dequeue = ring_trb_phys(ep->ring, ep->ring.enqueue);
+    bool cycle = ep->ring.cycle;
+    if (ep->orderCount > 0) {
+        const UmodTd& next = ep->tds[ep->order[ep->orderHead]];
+        dequeue = ring_trb_phys(ep->ring, next.firstIndex);
+        cycle = (ep->ring.trbs[next.firstIndex].control & XHCI_TRB_CYCLE) != 0;
+    }
+    command_set_tr_dequeue(state, d.slotId, dci, dequeue, cycle);
+    ep->halted = false;
+    asm volatile("" ::: "memory");
+    if (ep->orderCount > 0) {
+        mmio_write32(state.doorbellBase, d.slotId * 4, dci);
+    }
+    return sent < 0 ? sent : 0;
+}
+
+// Asks the modules about each record waiting for them, then lets the
+// built-in CDC-ECM driver have what none took once the boot modules are in.
+// From the tick (XHCIController::poll) and usbmod::settle only.
+void umod_service() {
+    for (UmodDevice& d : g_umod) {
+        if (!d.present || d.gone || d.owner >= 0 || d.builtin) {
+            continue;
+        }
+        if (d.offerPending) {
+            d.offerPending = false;
+            for (uint32_t i = 0; i < g_umodDriverCount && d.owner < 0; ++i) {
+                if (g_umodDrivers[i].ops->probe(g_umodDrivers[i].context, &d, &d.info) == 0) {
+                    d.owner = static_cast<int>(i);
+                }
+            }
+            if (d.owner >= 0) {
+                log_str("[usb] slot=");
+                log_dec(d.slotId);
+                log_str(" vid=");
+                log_hex(static_cast<uint16_t>(d.info.descriptor[8] | (d.info.descriptor[9] << 8)));
+                log_str(" pid=");
+                log_hex(static_cast<uint16_t>(d.info.descriptor[10] | (d.info.descriptor[11] << 8)));
+                log_str(": taken by a driver module\n");
+                continue;
+            }
+        }
+        if (d.deferredEcm && g_umodSettled) {
+            d.deferredEcm = false;
+            XHCIControllerState& state = *d.controller;
+            XHCISlotState& slot = state.slots[d.slotId];
+            const uint16_t vendor = static_cast<uint16_t>(d.info.descriptor[8] | (d.info.descriptor[9] << 8));
+            const uint16_t product = static_cast<uint16_t>(d.info.descriptor[10] | (d.info.descriptor[11] << 8));
+            if (setup_usb_ethernet(state, slot, d.info.descriptor[17], vendor, product) > 0) {
+                d.builtin = true;
+            }
+        }
+    }
+}
+
+bool g_umodServiceBusy = false;
+
+void umod_service_guarded() {
+    if (g_umodServiceBusy) {
+        return;
+    }
+    g_umodServiceBusy = true;
+    umod_service();
+    g_umodServiceBusy = false;
+}
+
+// Tells each owner of devices with new completions, at top level only: from
+// the xHCI interrupt (interrupts are off while any module code runs, so it
+// never lands inside one) and from the tick's poll.
+bool g_umodNotifying = false;
+
+void umod_notify() {
+    if (g_umodNotifying || g_umodServiceBusy) {
+        return;
+    }
+    g_umodNotifying = true;
+    bool told[UMOD_MAX_DRIVERS] = {};
+    for (UmodDevice& d : g_umod) {
+        if (!d.present || !d.eventPending || d.owner < 0) {
+            continue;
+        }
+        d.eventPending = false;
+        const uint32_t owner = static_cast<uint32_t>(d.owner);
+        if (told[owner]) {
+            continue;
+        }
+        told[owner] = true;
+        const IdrvUsbDriverOps* ops = g_umodDrivers[owner].ops;
+        if (ops->size >= offsetof(IdrvUsbDriverOps, event) + sizeof(ops->event) && ops->event) {
+            ops->event(g_umodDrivers[owner].context);
+        }
+    }
+    g_umodNotifying = false;
+}
+
+void umod_notify_from_interrupt() {
+    umod_notify();
+}
+
+bool umod_service_wanted() {
+    for (const UmodDevice& d : g_umod) {
+        if (d.present && d.eventPending && d.owner >= 0) {
+            return true;
+        }
+        if (d.present && !d.gone && d.owner < 0 && !d.builtin &&
+            ((d.offerPending && g_umodDriverCount > 0) || (d.deferredEcm && g_umodSettled))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& target) {
     const uint8_t portId = target.rootPortId ? target.rootPortId : target.portId;
     const uint8_t speedId = target.speedId;
@@ -5175,6 +6019,8 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     const uint8_t configCount = descriptor[17];
     const uint8_t productString = descriptor[15];
     const uint8_t serialString = descriptor[16];
+    uint8_t deviceDescriptor[18];
+    memcpy(deviceDescriptor, descriptor, sizeof(deviceDescriptor));
 
     log_str("[usb:xhci] device slot=");
     log_dec(slotId);
@@ -5332,8 +6178,21 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     // A device with no keyboard, mouse or hub may be a USB Ethernet adapter,
     // in any of its configurations (QEMU's usb-net and RTL8153s keep CDC-ECM
     // in the second).
+    // Such a device is also one a driver module may take (umod_*): its record
+    // is offered from the tick. One with CDC-ECM waits for the modules
+    // (before the boot modules are in, or while any is registered), and the
+    // built-in driver gets it only if none takes it.
     if (!foundKeyboardEndpoint && !foundMouseEndpoint && !deviceIsHub && reportKeyboardCandidateCount == 0) {
+        UmodDevice* record = umod_add(state, slot, portId, deviceDescriptor);
+        if (record && umod_has_ecm(*record) && (!g_umodSettled || g_umodDriverCount > 0)) {
+            record->deferredEcm = true;
+            log_enumeration_stage(state, portId, slotId, "usb-ethernet-waits-for-modules");
+            return true;
+        }
         const int ethernet = setup_usb_ethernet(state, slot, configCount, vendorId, productId);
+        if (ethernet > 0 && record) {
+            record->builtin = true;
+        }
         if (ethernet != 0) {
             if (ethernet < 0) {
                 log_enumeration_failure(state, portId, slotId, "usb-ethernet");
@@ -5356,6 +6215,9 @@ bool enumerate_device(XHCIControllerState& state, const XHCIEnumerationTarget& t
     // handled below as usual.
     if (setup_usb_audio(state, slot, descriptor, totalLength, vendorId, productId, productString, serialString)) {
         log_enumeration_stage(state, portId, slotId, "usb-audio");
+        if (UmodDevice* record = umod_by_slot(state, slotId)) {
+            record->builtin = true;   // not a module's to take
+        }
     }
 
     HIDKeyboardReportLayout keyboardLayout = boot_keyboard_layout();
@@ -5614,6 +6476,7 @@ bool bring_up_connected_port(XHCIControllerState& state, uint8_t portIndex) {
     // audio registry comes back).
     usb_audio_port_gone(state, portId);
     usb_consumer_port_gone(state, portId);   // and its volume keys let go
+    umod_port_gone(state, portId);           // a module's device: its transfers end
 
     uint32_t status = mmio_read32(port_base(state, portIndex), XHCI_PORTSC);
     if ((status & XHCI_PORTSC_CCS) == 0) {
@@ -6184,6 +7047,8 @@ bool XHCIController::initialize() {
 void XHCIController::poll() {
     handleInterrupt();
     usb_audio_service();
+    umod_service_guarded();   // devices for driver modules (and deferred CDC-ECM)
+    umod_notify();
     for (uint8_t i = 0; i < initializedControllers; ++i) {
         for (uint16_t slot = 0; slot < XHCI_MAX_SLOTS; ++slot) {
             sync_keyboard_leds(g_controllers[i], g_controllers[i].slots[slot]);
@@ -6202,6 +7067,7 @@ bool XHCIController::needsPoll() const {
         const XHCIControllerState& state = g_controllers[i];
         if (!state.mmioBase || !state.eventRing) continue;
         if (usbnet_events_waiting(state)) return true;
+        if (umod_service_wanted()) return true;
         for (uint16_t slot = 0; slot < XHCI_MAX_SLOTS; ++slot) {
             const XHCISlotState& s = state.slots[slot];
             if (s.keyboardReady && s.keyboardLedFailures < 3 &&
@@ -6344,3 +7210,89 @@ int receive(void* buffer, size_t maxLength) {
 }
 
 }  // namespace usbnet
+
+// USB devices for driver modules (IdrvKernelApi usb*; umod_* above).
+namespace usbmod {
+
+int registerDriver(const IdrvUsbDriverOps* ops, void* context) {
+    if (!ops || ops->size < sizeof(IdrvUsbDriverOps) || !ops->probe) return IDRV_EINVAL;
+    if (g_umodDriverCount >= UMOD_MAX_DRIVERS) return IDRV_ENOMEM;
+    g_umodDrivers[g_umodDriverCount++] = {ops, context};
+    for (UmodDevice& d : g_umod) {
+        if (d.present && !d.gone && d.owner < 0 && !d.builtin) d.offerPending = true;
+    }
+    umod_service_guarded();   // the devices already there, now
+    return IDRV_OK;
+}
+
+int control(void* device, uint8_t requestType, uint8_t request, uint16_t value, uint16_t index, void* data,
+            uint16_t length, uint32_t timeoutMs) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_control(*d, requestType, request, value, index, data, length, timeoutMs) : UMOD_EINVAL;
+}
+
+int setConfiguration(void* device, uint8_t value) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_set_configuration(*d, value) : UMOD_EINVAL;
+}
+
+int setInterface(void* device, uint8_t interface, uint8_t alternate) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_set_interface(*d, interface, alternate) : UMOD_EINVAL;
+}
+
+int submit(void* device, uint8_t endpoint, void* buffer, uint32_t length, uint32_t flags, void* cookie) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_submit(*d, endpoint, buffer, length, flags, cookie) : UMOD_EINVAL;
+}
+
+int cancel(void* device, uint8_t endpoint, void* cookie) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_cancel(*d, endpoint, cookie) : UMOD_EINVAL;
+}
+
+int clearHalt(void* device, uint8_t endpoint) {
+    UmodDevice* d = umod_of(device);
+    return d ? umod_clear_halt(*d, endpoint) : UMOD_EINVAL;
+}
+
+int reap(void* device, IdrvUsbCompletion* out, uint32_t max) {
+    UmodDevice* d = umod_of(device);
+    if (!d || (!out && max)) return UMOD_EINVAL;
+    if (!d->gone) {
+        handle_controller_interrupt(*d->controller);   // interrupts are off: read the events here
+    }
+    uint32_t n = 0;
+    while (n < max && d->doneCount > 0) {
+        out[n++] = d->done[d->doneHead];
+        d->doneHead = (d->doneHead + 1) % UMOD_DONE;
+        --d->doneCount;
+    }
+    if (d->doneLost) {
+        log_str("[usb] a module lost ");
+        log_dec(d->doneLost);
+        log_str(" completions (it did not reap)\n");
+        d->doneLost = 0;
+    }
+    return n == 0 && d->gone ? UMOD_ESHUTDOWN : static_cast<int>(n);
+}
+
+void release(void* device) {
+    UmodDevice* d = umod_of(device);
+    if (!d) return;
+    if (!d->gone) {
+        umod_set_configuration(*d, 0);   // given back: unconfigured, for whoever comes next
+        d->owner = -1;
+        return;
+    }
+    command_disable_slot(*d->controller, d->slotId);
+    umod_release_resources(*d);
+}
+
+void settle() {
+    g_umodSettled = true;
+    umod_service_guarded();
+}
+
+}  // namespace usbmod
+

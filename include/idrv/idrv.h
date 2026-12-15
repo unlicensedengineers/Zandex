@@ -90,6 +90,10 @@ typedef struct IdrvPciMatch {
 } IdrvPciMatch;
 
 struct IdrvKernelApi;
+struct IdrvGenlFamily;
+struct IdrvNetifOps;
+struct IdrvUsbDriverOps;
+struct IdrvUsbCompletion;
 
 /* Status codes: 0 is success, negative is an errno-style failure. */
 #define IDRV_OK 0
@@ -109,7 +113,7 @@ typedef struct IdrvModule {
     const char* license;     /* an SPDX id, or the project's name */
     const IdrvPciMatch* pciMatches;
     uint32_t pciMatchCount;
-    uint32_t reserved;
+    uint32_t flags;          /* IDRV_MODULE_* */
     /* Once, after loading; nonzero unloads it again. May be null. */
     int (*init)(const struct IdrvKernelApi* api);
     /* For each matching device, in bus order; 0 means it took the device. */
@@ -121,6 +125,10 @@ typedef struct IdrvModule {
      * picks per CPU at boot). IDRV_RUNTIME_API fills it in. May be null. */
     const struct IdrvKernelApi** runtimeApi;
 } IdrvModule;
+
+/* IdrvModule::flags. USB: a driver of USB devices (usbRegister): loaded
+ * whether or not a PCI device matches, since its devices come and go. */
+#define IDRV_MODULE_USB (1u << 0)
 
 /* The one symbol a module exports. */
 #if defined(_WIN32) || defined(__MINGW32__) || defined(_MSC_VER) || defined(__CYGWIN__) || \
@@ -165,13 +173,25 @@ typedef struct IdrvIrqOps {
 typedef struct IdrvNetOps {
     const char* name;        /* as netcfg shows it */
     int32_t probePriority;   /* lower first; the kernel's NICs use 10-90 */
-    uint32_t reserved;
+    /* sizeof(IdrvNetOps) as the module knows it; 0 (the field was reserved)
+     * for a table that ends at interruptDriven. IDRV_NET_HAS tells. */
+    uint32_t size;
     void (*macAddress)(void* context, uint8_t mac[6]);
     int (*send)(void* context, const void* frame, size_t length);   /* nonzero if queued */
     int (*receive)(void* context, void* buffer, size_t maxLength);  /* bytes, or -1 */
     int (*linkUp)(void* context);
     int (*interruptDriven)(void* context);   /* nonzero: it raises IDRV_IRQ_NET_RECEIVE */
+    /* Linux's SIOCETHTOOL, a read: buffer holds the command (struct
+     * ethtool_cmd, ethtool_drvinfo, ethtool_link_settings ... as in Linux's
+     * uapi <linux/ethtool.h>), capacity bytes long, the caller's input copied
+     * in; the answer is written over it. Returns the bytes of the answer, or
+     * a negative errno (-95 EOPNOTSUPP for commands it does not know). May be
+     * null; the kernel then answers ETHTOOL_GDRVINFO, GLINK and GPERMADDR. */
+    int (*ethtool)(void* context, void* buffer, size_t capacity);
 } IdrvNetOps;
+
+#define IDRV_NET_HAS(ops, member) \
+    ((ops)->size >= offsetof(IdrvNetOps, member) + sizeof((ops)->member))
 
 /*
  * An audio output device (audio plan step 2: one playback stream). The kernel
@@ -337,6 +357,38 @@ typedef struct IdrvKernelApi {
     /* netRegister for a NIC with an interface name of its own ("wlan0"; at
      * most 15 bytes), which the stack then uses instead of ethN. */
     int (*netRegisterInterface)(const IdrvNetOps* ops, void* context, const char* ifname);
+    /* USB devices for modules (xHCI; plans/linux-ethernet.md step 5): see
+     * IdrvUsbDriverOps. `device` is the kernel's handle of one device a
+     * module took in probe; none of these may run from an interrupt. */
+    int (*usbRegister)(const struct IdrvUsbDriverOps* ops, void* context);
+    /* A control transfer on ep0, waiting up to timeoutMs: the bytes moved (an
+     * IN request may get fewer than length), or a negative errno (-32 EPIPE:
+     * the device stalled it, -110 ETIMEDOUT, -108 ESHUTDOWN: it is gone). */
+    int (*usbControl)(void* device, uint8_t requestType, uint8_t request, uint16_t value, uint16_t index,
+                      void* data, uint16_t length, uint32_t timeoutMs);
+    /* SET_CONFIGURATION, and the endpoints of every interface's alternate
+     * setting 0 (0 deconfigures). Queued transfers end with -108. */
+    int (*usbSetConfiguration)(void* device, uint8_t value);
+    /* SET_INTERFACE: the interface's endpoints become those of `alternate`. */
+    int (*usbSetInterface)(void* device, uint8_t interface, uint8_t alternate);
+    /* Queues a bulk or interrupt transfer on an endpoint (its address, 0x80 for
+     * IN) of the current configuration: `buffer` is kernel memory (any
+     * alignment, contiguous or not), `cookie` comes back in its completion.
+     * 0, or -22 (no such endpoint), -16 EBUSY (its queue is full), -108. */
+    int (*usbSubmit)(void* device, uint8_t endpoint, void* buffer, uint32_t length, uint32_t flags, void* cookie);
+    /* Ends the endpoint's queued transfers with that cookie (null: all of
+     * them) with -104 (ECONNRESET): their completions come from usbReap.
+     * 0, or -2 (ENOENT) when none was queued. */
+    int (*usbCancel)(void* device, uint8_t endpoint, void* cookie);
+    /* After a stall: CLEAR_FEATURE(ENDPOINT_HALT) and the endpoint restarted at
+     * its next queued transfer. */
+    int (*usbClearHalt)(void* device, uint8_t endpoint);
+    /* Finished transfers, oldest first (the controller's events are read
+     * first): how many were written to out, or -108 (ESHUTDOWN) once the
+     * device is gone and every completion was handed out. */
+    int (*usbReap)(void* device, struct IdrvUsbCompletion* out, uint32_t max);
+    /* The module is done with the device (after -108, or to give it back). */
+    void (*usbRelease)(void* device);
 } IdrvKernelApi;
 
 /* Whether a kernel's table reaches `member` (a module built against a newer
@@ -367,6 +419,48 @@ typedef struct IdrvGenlFamily {
     void (*release)(void* context, uint32_t portid);
     void* context;
 } IdrvGenlFamily;
+
+/* USB devices (IdrvKernelApi::usbRegister). Devices no built-in driver took
+ * (none of a keyboard, mouse, hub or audio function), and those only the
+ * built-in CDC-ECM driver would take (it waits for the boot modules), are
+ * offered to each module's probe(), with the device's descriptors, from the
+ * boot CPU's tick or inside usbRegister: 0 takes the device (it is then
+ * unconfigured or in configuration 1; the module sets it up), anything else
+ * leaves it. Completions are never called back: the module reaps them. */
+#define IDRV_USB_MAX_CONFIGS 4
+typedef struct IdrvUsbDeviceInfo {
+    uint32_t size;          /* sizeof(IdrvUsbDeviceInfo) */
+    uint8_t speed;          /* Linux's enum usb_device_speed: 1 low, 2 full, 3 high, 5 super, 6 super+ */
+    uint8_t bus;            /* the controller, from 1 */
+    uint8_t address;        /* the device's slot on it */
+    uint8_t port;           /* the root port, from 1 */
+    uint32_t route;         /* hub ports below the root port, 4 bits a tier */
+    uint8_t descriptor[18]; /* the device descriptor */
+    uint8_t configCount;    /* configurations read (at most IDRV_USB_MAX_CONFIGS) */
+    uint8_t reserved;
+    const uint8_t* configs[IDRV_USB_MAX_CONFIGS];   /* each whole (wTotalLength bytes) */
+    uint16_t configLengths[IDRV_USB_MAX_CONFIGS];
+} IdrvUsbDeviceInfo;
+
+#define IDRV_USB_ZERO_PACKET (1u << 0)   /* OUT: end a transfer of whole packets with a zero-length one */
+
+typedef struct IdrvUsbCompletion {
+    void* cookie;
+    int32_t status;     /* 0 (a short IN transfer too), or a negative errno as Linux's
+                         * xhci gives URBs: -32 EPIPE (stall), -71 EPROTO, -75
+                         * EOVERFLOW (babble), -104 ECONNRESET (cancelled), -108 ESHUTDOWN */
+    uint32_t actual;    /* bytes moved */
+} IdrvUsbCompletion;
+
+typedef struct IdrvUsbDriverOps {
+    uint32_t size;      /* sizeof(IdrvUsbDriverOps) */
+    int (*probe)(void* context, void* device, const IdrvUsbDeviceInfo* info);
+    /* Optional: transfers of the module's devices finished (or a device
+     * went). Called from the xHCI interrupt or the tick, never from inside
+     * one of the module's own calls, so it may reap and run its drivers'
+     * completions at once (usbnet resubmits its receive buffers there). */
+    int (*event)(void* context);
+} IdrvUsbDriverOps;
 
 /* A module's network interfaces (IdrvKernelApi::netifRegister).
  * ioctl() gets a socket's SIOC* interface request (0x89xx) with the caller's

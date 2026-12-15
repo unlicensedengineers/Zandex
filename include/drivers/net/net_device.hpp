@@ -61,6 +61,15 @@ public:
     // static-initialization order across translation units.  Paravirtualized
     // devices (virtio) should rank ahead of emulated physical NICs.
     virtual int probePriority() const { return 100; }
+
+    // Linux's SIOCETHTOOL read commands (IdrvNetOps::ethtool): the command in
+    // buffer, the answer written over it; returns its length or -errno
+    // (-95 for a command the driver does not answer).
+    virtual int ethtool(void* buffer, size_t capacity) {
+        (void)buffer;
+        (void)capacity;
+        return -95;
+    }
 };
 
 // Global registry of NIC drivers.

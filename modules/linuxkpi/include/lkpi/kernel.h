@@ -203,6 +203,7 @@ __noreturn void lkpi_bug(const char* file, int line);
 #define might_sleep_if(c) do { } while (0)
 #define might_lock(l) do { } while (0)
 #define lockdep_assert_held(l) do { (void)(l); } while (0)
+#define lockdep_assert_held_once(l) do { (void)(l); } while (0)
 #define lockdep_assert_not_held(l) do { (void)(l); } while (0)
 #define lockdep_assert_wiphy(w) do { (void)(w); } while (0)
 #define lockdep_assert_irqs_disabled() do { } while (0)
@@ -237,6 +238,7 @@ char* strncpy(char* dst, const char* src, size_t n);
 char* strcat(char* dst, const char* src);
 size_t strlcpy(char* dst, const char* src, size_t size);
 size_t strlcat(char* dst, const char* src, size_t size);
+char* strncat(char* dst, const char* src, size_t n);
 ssize_t lkpi_strscpy(char* dst, const char* src, size_t size);
 #define __strscpy2(d, s) lkpi_strscpy(d, s, sizeof(d))
 #define __strscpy3(d, s, n) lkpi_strscpy(d, s, n)
@@ -345,6 +347,13 @@ static inline bool mem_is_zero(const void* s, size_t n) { return memchr_inv(s, 0
 #define offset_in_page(p) ((unsigned long)(p) & ~PAGE_MASK)
 #define SMP_CACHE_BYTES 64
 #define L1_CACHE_BYTES 64
+#define L1_CACHE_ALIGN(x) ALIGN(x, L1_CACHE_BYTES)
+/* kmalloc gives exactly what is asked: a power of two from 16 is generous */
+static inline size_t kmalloc_size_roundup(size_t size) {
+    size_t s = 16;
+    while (s < size) s <<= 1;
+    return s;
+}
 #define L1_CACHE_SHIFT 6
 #define ARCH_KMALLOC_MINALIGN 16
 #define ARCH_DMA_MINALIGN 64
@@ -368,6 +377,9 @@ size_t ksize(const void* p);
 #define kvcalloc(n, size, flags) kcalloc(n, size, flags)
 #define kvmalloc_array(n, size, flags) kmalloc_array(n, size, flags)
 #define vmalloc(size) kmalloc(size, GFP_KERNEL)
+#define vmalloc_node(size, node) vmalloc(size)
+#define vzalloc_node(size, node) kzalloc(size, GFP_KERNEL)
+#define set_dev_node(dev, node) do { (void)(dev); (void)(node); } while (0)
 #define vzalloc(size) kzalloc(size, GFP_KERNEL)
 #define vmalloc_array(n, size) kmalloc_array(n, size, GFP_KERNEL)
 #define vcalloc(n, size) kcalloc(n, size, GFP_KERNEL)
@@ -493,6 +505,7 @@ static inline void refcount_inc(refcount_t* r) { atomic_inc(&r->refs); }
 static inline bool refcount_inc_not_zero(refcount_t* r) { return atomic_inc_not_zero(&r->refs); }
 static inline void refcount_add(int i, refcount_t* r) { atomic_add(i, &r->refs); }
 static inline bool refcount_dec_and_test(refcount_t* r) { return atomic_dec_and_test(&r->refs); }
+#define refcount_dec_and_mutex_lock(r, m) (refcount_dec_and_test(r) ? (mutex_lock(m), true) : false)
 static inline bool refcount_sub_and_test(int i, refcount_t* r) { return atomic_sub_and_test(i, &r->refs); }
 static inline void refcount_dec(refcount_t* r) { atomic_dec(&r->refs); }
 struct kref { refcount_t refcount; };
@@ -581,6 +594,27 @@ typedef struct rwlock { int held; } rwlock_t;
 #define cpu_online(c) ((c) == 0)
 #define NUMA_NO_NODE (-1)
 #define dev_to_node(d) NUMA_NO_NODE
+#define cpu_to_node(c) 0
+/* "User" buffers reach the layer as kernel copies (the ioctl paths copy them
+ * in and out), so these are plain copies that never fault. */
+static inline unsigned long copy_from_user(void* to, const void __user* from, unsigned long n) {
+    memcpy(to, (const void*)from, n); return 0;
+}
+static inline unsigned long copy_to_user(void __user* to, const void* from, unsigned long n) {
+    memcpy((void*)to, from, n); return 0;
+}
+/* CPU masks: one CPU (the layer runs on whichever CPU the kernel calls it on) */
+typedef struct cpumask { unsigned long bits[1]; } cpumask_t;
+#define cpumask_bits(m) ((m)->bits)
+static inline void cpumask_set_cpu(unsigned int c, struct cpumask* m) { m->bits[0] |= 1UL << (c & 63); }
+static inline void cpumask_clear_cpu(unsigned int c, struct cpumask* m) { m->bits[0] &= ~(1UL << (c & 63)); }
+static inline bool cpumask_test_cpu(int c, const struct cpumask* m) { return (m->bits[0] >> (c & 63)) & 1; }
+static inline void cpumask_clear(struct cpumask* m) { m->bits[0] = 0; }
+static inline void cpumask_copy(struct cpumask* d, const struct cpumask* s) { *d = *s; }
+static inline bool cpumask_empty(const struct cpumask* m) { return m->bits[0] == 0; }
+static inline unsigned int cpumask_weight(const struct cpumask* m) { return (unsigned int)__builtin_popcountl(m->bits[0]); }
+static inline unsigned int cpumask_first(const struct cpumask* m) { return m->bits[0] ? (unsigned int)__builtin_ctzl(m->bits[0]) : 1; }
+#define cpumask_local_spread(i, node) 0U
 extern int lkpi_in_irq;
 struct mutex { int held; };
 #define DEFINE_MUTEX(name) struct mutex name = { 0 }
@@ -604,8 +638,9 @@ struct rw_semaphore { int held; };
 #define up_write(s) ((void)(s))
 struct semaphore { int count; };
 #define sema_init(s, n) ((s)->count = (n))
-#define down(s) ((void)((s)->count--))
-#define up(s) ((void)((s)->count++))
+/* functions, not macros: r8152 has an ops member named up */
+static inline void down(struct semaphore* s) { s->count--; }
+static inline void up(struct semaphore* s) { s->count++; }
 #define down_interruptible(s) (down(s), 0)
 #define down_trylock(s) (down(s), 0)
 typedef struct seqcount { unsigned sequence; } seqcount_t;
@@ -683,6 +718,13 @@ void lkpi_kfree_rcu(struct callback_head* head, unsigned long offset);
  * NetDevice ops), every delay and cpu_relax(), so polling loops still see it
  * move. One jiffy is a millisecond (HZ 1000). */
 extern volatile unsigned long jiffies;
+
+/* Linux's system state: always running here (drivers test it in shutdown). */
+enum system_states {
+    SYSTEM_BOOTING, SYSTEM_SCHEDULING, SYSTEM_FREEING_INITMEM, SYSTEM_RUNNING,
+    SYSTEM_HALT, SYSTEM_POWER_OFF, SYSTEM_RESTART, SYSTEM_SUSPEND,
+};
+#define system_state SYSTEM_RUNNING
 unsigned long lkpi_jiffies(void);
 #define jiffies_64 ((u64)jiffies)
 #define get_jiffies_64() ((u64)lkpi_jiffies())
@@ -747,6 +789,8 @@ static inline struct timespec64 ns_to_timespec64(s64 n) { struct timespec64 t = 
 #define ktime_to_timespec64(k) ns_to_timespec64(k)
 #define ktime_get_ts64(ts) (*(ts) = ns_to_timespec64(ktime_get_ns()))
 #define ktime_get_real_ts64(ts) ktime_get_ts64(ts)
+static inline s64 timespec64_to_ns(const struct timespec64* ts) { return (s64)ts->tv_sec * NSEC_PER_SEC + ts->tv_nsec; }
+typedef int clockid_t;
 
 void udelay(unsigned long usecs);
 void ndelay(unsigned long nsecs);
@@ -764,6 +808,7 @@ long schedule_timeout(long timeout);
 #define schedule_timeout_idle schedule_timeout
 #define schedule() schedule_timeout(1)
 #define cond_resched() do { } while (0)
+#define need_resched() false
 #define yield() do { } while (0)
 #define signal_pending(t) 0
 #define fatal_signal_pending(t) 0
@@ -927,7 +972,9 @@ bool flush_delayed_work(struct delayed_work* dwork);
 #define flush_scheduled_work() flush_workqueue(system_wq)
 static inline bool work_pending(const struct work_struct* w) { return w->pending; }
 static inline bool delayed_work_pending(const struct delayed_work* w) { return w->work.pending || w->timer.pending; }
-#define work_busy(w) ((w)->pending || (w)->running)
+#define WORK_BUSY_PENDING (1U << 0)
+#define WORK_BUSY_RUNNING (1U << 1)
+#define work_busy(w) (((w)->pending ? WORK_BUSY_PENDING : 0U) | ((w)->running ? WORK_BUSY_RUNNING : 0U))
 static inline struct delayed_work* to_delayed_work(struct work_struct* work) {
     return container_of(work, struct delayed_work, work);
 }
@@ -999,6 +1046,12 @@ void lkpi_pump(void);
 #define wait_event_idle(wq, condition) wait_event(wq, condition)
 #define wait_var_event(var, condition) wait_event(0, condition)
 #define wake_up_var(var) do { } while (0)
+/* Waiters spin (above), so a wait-queue entry is only a name. */
+struct wait_queue_entry { int unused; };
+typedef struct wait_queue_entry wait_queue_entry_t;
+#define DECLARE_WAITQUEUE(name, tsk) struct wait_queue_entry name = { 0 }
+#define add_wait_queue(wq, entry) do { (void)(wq); (void)(entry); } while (0)
+#define remove_wait_queue(wq, entry) do { (void)(wq); (void)(entry); } while (0)
 #define wait_on_bit(word, bit, mode) ({ while (test_bit(bit, word)) { lkpi_pump(); udelay(50); } 0; })
 #define wake_up_bit(word, bit) do { } while (0)
 

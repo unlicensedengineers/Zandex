@@ -94,6 +94,11 @@ int64_t interfaceIoctl(uint64_t request, uint64_t userIfreq);
 // links of its own NICs); the 40-byte ifreq in kernel memory. -19: no such
 // interface, -95: not a request it answers.
 int64_t netInterfaceIoctl(uint64_t request, uint8_t* ifr, bool privileged);
+// SIOCETHTOOL on the interface named name: the command in buffer (capacity
+// bytes, its input copied in), answered by the NIC's driver, or by the stack
+// for what every NIC can say (driver name, link, MAC). The answer's length,
+// or -errno.
+int64_t netEthtool(const char* name, uint8_t* buffer, size_t capacity);
 // SIOCGIFCONF's list: the loopback, then every interface with an address
 // (names, IPv4 addresses in host order); returns how many, at most max.
 int netInterfaceAddresses(char (*names)[16], uint32_t* addresses, int max);

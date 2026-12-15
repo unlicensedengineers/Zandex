@@ -58,6 +58,24 @@ struct NetConfig {
     char device[16];          // driver of the NIC in use ("e1000", "rtl8168h", ...), "" if none
 };
 
+// A NIC's driver and link, read with NetLinkInfo (from the driver's answers to
+// Linux's SIOCETHTOOL where it gives them, else what every NIC can say).
+struct NetLinkInfo {
+    char ifname[16];       // "eth0", "wlan0"
+    char driver[32];       // "e1000", "virtio-net" ...
+    char version[32];      // the driver's version, "" if it gives none
+    char firmware[32];     // the NIC's firmware, "" if none
+    char bus[32];          // "0000:00:03.0", "" if unknown
+    uint32_t linkUp;       // 1 with a link
+    uint32_t speedMbps;    // 0 when unknown (no link, or the driver does not say)
+    uint8_t duplex;        // 0 half, 1 full, 0xff unknown
+    uint8_t autoneg;       // 1 when the speed was negotiated
+    uint8_t port;          // Linux's PORT_*: 0 twisted pair, 3 fibre ..., 0xff unknown
+    uint8_t reserved;
+    uint8_t mac[6];
+    uint8_t reserved2[2];
+};
+
 struct ProcInfoEntry {
     uint32_t pid;
     uint32_t parentPID;
@@ -697,6 +715,7 @@ enum class SyscallNumber : uint64_t {
     Handle,                // 194: (op, a, b, c) handles themselves (HandleOp): duplicate with fewer rights, replace, send, info
     PRead,                 // 195: (handle, buffer, count, offset) read at offset; the handle's own offset stays (pread)
     PWrite,                // 196: (handle, buffer, count, offset) write at offset; the handle's own offset stays (pwrite)
+    NetLinkInfo,           // 197: (name, NetLinkInfo*) a NIC's driver, speed and duplex; name null or "" for the one in use
 };
 
 // Vmo (193): memory as an object held by handle (<instantos/vmo.h>). A new
@@ -1039,8 +1058,23 @@ struct SocketMessage {
     uint64_t length;
     uint64_t handles;       // uint64_t[]: send: the handles to pass; recv: room for them
     uint32_t handleCount;   // send: how many; recv: capacity in, received out
-    uint32_t flags;         // recv, out: kSocketMsgTrunc, kSocketMsgCtrunc
+    uint32_t flags;         // recv, out: kSocketMsgTrunc, kSocketMsgCtrunc; in: kSocketMsgHasName
+    // Only read and written with kSocketMsgHasName in flags (programs built
+    // before these fields pass the 32-byte struct): a sockaddr_un, send: where
+    // to (AF_UNIX datagrams), recv: who sent it (nameLength: room in, full out).
+    uint64_t name;
+    uint32_t nameLength;
+    uint32_t reserved;
+    // recv, out: the sender's credentials (SCM_CREDENTIALS) when the socket
+    // has SO_PASSCRED; credValid says whether they are there.
+    int32_t credPid;
+    uint32_t credUid;
+    uint32_t credGid;
+    uint32_t credValid;
 };
+
+constexpr uint64_t kSocketMessageBaseSize = 32;
+constexpr uint32_t kSocketMsgHasName = 0x80000000u;
 
 constexpr uint32_t kSocketMsgTrunc = 0x20;    // MSG_TRUNC: a record was longer than the buffer
 constexpr uint32_t kSocketMsgCtrunc = 0x08;   // MSG_CTRUNC: handles were dropped
@@ -1211,6 +1245,7 @@ enum MemoryProtection : uint64_t {
 
 enum SyscallErrno : int {
     SysErrPermission = 1,
+    SysErrArgListTooLong = 7,
     SysErrNoEntry = 2,
     SysErrNoProcess = 3,
     SysErrInterrupted = 4,
@@ -1244,7 +1279,9 @@ enum SyscallErrno : int {
     SysErrProtocolNotSupported = 93,
     SysErrOperationNotSupported = 95,
     SysErrAddressFamilyNotSupported = 97,
+    SysErrWrongProtocolType = 91,
     SysErrAddressInUse = 98,
+    SysErrAddressNotAvailable = 99,
     SysErrNetUnreachable = 101,
     SysErrConnectionReset = 104,
     SysErrIsConnected = 106,
@@ -1318,6 +1355,7 @@ public:
     // rax 0, on `newStack` with the FS base `fsBase` (abi/linux.cpp).
     uint64_t linuxCloneThread(uint64_t newStack, uint64_t fsBase);
     friend struct LinuxCalls;
+    friend struct NativeLibcCalls;
     
 private:
     uint64_t sys_exit(uint64_t code);
@@ -1473,6 +1511,7 @@ private:
     uint64_t sys_net_process_packets();
     uint64_t sys_net_get_ping_reply(uint64_t reply_ptr);
     uint64_t sys_net_get_config(uint64_t config_ptr, uint64_t known_generation, uint64_t timeout_ms);
+    uint64_t sys_net_link_info(uint64_t name_ptr, uint64_t info_ptr);
     uint64_t sys_net_set_config(uint64_t config_ptr, uint64_t mode);
     uint64_t sys_sendto(uint64_t socket, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address);
     uint64_t sys_recvfrom(uint64_t socket, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address_out);

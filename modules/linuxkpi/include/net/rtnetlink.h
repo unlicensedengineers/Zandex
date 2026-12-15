@@ -3,4 +3,5 @@
 #define _LKPI_NET_RTNETLINK_H
 #include <lkpi/lkpi.h>
 #include <linux/rtnetlink.h>
+#include <net/netlink.h>
 #endif

@@ -429,6 +429,8 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_net_get_config(arg1, arg2, arg3);
         case NetSetConfig:
             return sys_net_set_config(arg1, arg2);
+        case NetLinkInfo:
+            return sys_net_link_info(arg1, arg2);
         case SendTo:
             return sys_sendto(arg1, arg2, arg3, arg4, arg5);
         case RecvFrom:

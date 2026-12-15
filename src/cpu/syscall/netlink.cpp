@@ -12,6 +12,7 @@
 #include <cpu/cereal/cereal.hpp>
 #include <common/string.hpp>
 #include <time/tsc_timer.hpp>
+#include <memory/heap.hpp>
 
 namespace netlink {
 namespace {
@@ -934,11 +935,62 @@ static int64_t interfaceList(uint64_t userIfconf) {
     return 0;
 }
 
+// SIOCETHTOOL (Linux's ethtool ioctl): ifr_data points at the command. Only
+// commands that read are taken; each is copied in by its size in Linux's uapi
+// <linux/ethtool.h> and answered in a kernel buffer the driver may fill past
+// it (strings, statistics, EEPROM bytes), whose answer goes back whole.
+static int64_t ethtoolIoctl(const uint8_t* ifr) {
+    constexpr size_t kCapacity = 64 * 1024;
+    uint64_t user = 0;
+    memcpy(&user, ifr + 16, 8);
+    uint32_t cmd = 0;
+    if (!Syscall::copyFromUser(&cmd, user, 4)) return -static_cast<int64_t>(SysErrFault);
+    size_t in = 0;
+    switch (cmd) {
+    case 0x01: in = 44; break;    // GSET: ethtool_cmd
+    case 0x03: in = 196; break;   // GDRVINFO: ethtool_drvinfo
+    case 0x05: in = 20; break;    // GWOL: ethtool_wolinfo
+    case 0x07: in = 8; break;     // GMSGLVL
+    case 0x0a: in = 8; break;     // GLINK
+    case 0x0b: in = 16; break;    // GEEPROM: ethtool_eeprom, then the bytes
+    case 0x0e: in = 92; break;    // GCOALESCE: ethtool_coalesce
+    case 0x10: in = 36; break;    // GRINGPARAM: ethtool_ringparam
+    case 0x12: in = 16; break;    // GPAUSEPARAM: ethtool_pauseparam
+    case 0x1b: in = 12; break;    // GSTRINGS: ethtool_gstrings, then len x 32
+    case 0x1d: in = 8; break;     // GSTATS: ethtool_stats, then n_stats x 8
+    case 0x20: in = 8; break;     // GPERMADDR: ethtool_perm_addr, then the address
+    case 0x37: in = 16; break;    // GSSET_INFO: ethtool_sset_info, then the counts
+    case 0x3c: in = 36; break;    // GCHANNELS: ethtool_channels
+    case 0x4c: {                  // GLINKSETTINGS: ethtool_link_settings + 3 masks
+        int8_t nwords = 0;
+        if (!Syscall::copyFromUser(&nwords, user + 15, 1)) return -static_cast<int64_t>(SysErrFault);
+        in = 48 + (nwords > 0 ? 12 * static_cast<size_t>(nwords) : 0);
+        break;
+    }
+    default:
+        return -95;   // EOPNOTSUPP: not a read this kernel passes on
+    }
+    auto* buffer = static_cast<uint8_t*>(kmalloc(kCapacity));
+    if (!buffer) return -static_cast<int64_t>(SysErrNoMemory);
+    memset(buffer, 0, kCapacity);
+    int64_t r = Syscall::copyFromUser(buffer, user, in) ? 0 : -static_cast<int64_t>(SysErrFault);
+    if (r == 0) {
+        char name[16] {};
+        memcpy(name, ifr, 15);
+        r = netEthtool(name, buffer, kCapacity);
+        if (r > static_cast<int64_t>(kCapacity)) r = -static_cast<int64_t>(SysErrInvalid);
+        if (r > 0 && !Syscall::copyToUser(user, buffer, static_cast<size_t>(r))) r = -static_cast<int64_t>(SysErrFault);
+    }
+    kfree(buffer);
+    return r < 0 ? r : 0;
+}
+
 int64_t interfaceIoctl(uint64_t request, uint64_t userIfreq) {
     if (request == 0x8912) return interfaceList(userIfreq);   // SIOCGIFCONF
     uint8_t ifr[40];
     if (!Syscall::copyFromUser(ifr, userIfreq, sizeof(ifr))) return -static_cast<int64_t>(SysErrFault);
     ifr[15] = 0;   // the name
+    if (request == 0x8946) return ethtoolIoctl(ifr);   // SIOCETHTOOL
     Process* current = Scheduler::get().getCurrentProcess();
     const bool privileged = current && current->isPrivileged();
     // Addresses are the IPv4 stack's; links are their drivers' (a module's

@@ -500,6 +500,10 @@ constexpr uint16_t kIpFragmentOffsetMask = 0x1FFF;
 // An IPv4 datagram carrying `l4` (the transport header and data), as one
 // frame or, when too big for one, as fragments: every fragment but the last
 // carries a multiple of 8 bytes.
+// The TTL of what sockets send (IP_TTL): the socket layer sets it around each
+// send (netSetOutgoingTtl) and puts 64 back; everything else uses 64.
+uint8_t gOutgoingTtl = 64;
+
 bool sendIpv4Payload(NetDevice& net, uint32_t srcIp, uint32_t destIp, uint8_t protocol,
                      const uint8_t* l4, size_t l4Length) {
     const size_t udpLength = l4Length;
@@ -521,7 +525,7 @@ bool sendIpv4Payload(NetDevice& net, uint32_t srcIp, uint32_t destIp, uint8_t pr
         ip->totalLength = toNetwork16(static_cast<uint16_t>(sizeof(Ipv4Header) + chunk));
         ip->identification = toNetwork16(id);
         ip->flagsFragment = toNetwork16(static_cast<uint16_t>((more ? kIpMoreFragments : 0) | (offset / 8)));
-        ip->ttl = 64;
+        ip->ttl = gOutgoingTtl;
         ip->protocol = protocol;
         ip->srcIp = toNetwork32(srcIp);
         ip->dstIp = toNetwork32(destIp);
@@ -683,7 +687,7 @@ bool sendTcpFrame(
     // router they do not fit through says so and the MSS comes down (path MTU
     // discovery, socketProcessIcmpError).
     ip->flagsFragment = toNetwork16(kIpDontFragment);
-    ip->ttl = 64;
+    ip->ttl = gOutgoingTtl;
     ip->protocol = kIpProtocolTcp;
     ip->srcIp = toNetwork32(gIface.address);
     ip->dstIp = toNetwork32(destIp);
@@ -1896,6 +1900,12 @@ uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_
 }
 
 // An ICMP message from a ping socket (checksum already filled in).
+uint8_t netSetOutgoingTtl(uint8_t ttl) {
+    const uint8_t old = gOutgoingTtl;
+    gOutgoingTtl = ttl ? ttl : 64;
+    return old;
+}
+
 bool netSendIcmpMessage(uint32_t dstIpNetworkOrder, const uint8_t* message, uint64_t length) {
     const uint32_t dstIp = fromNetwork32(dstIpNetworkOrder);
     NetIface* route = routeFor(dstIp, 0);
@@ -2256,6 +2266,61 @@ uint64_t Syscall::sys_net_get_config(uint64_t configPtr, uint64_t knownGeneratio
     return copyToUser(configPtr, &config, sizeof(config)) ? 0 : syscall_error(SysErrInvalid);
 }
 
+int64_t netEthtool(const char* name, uint8_t* buffer, size_t capacity);   // below
+
+// NetLinkInfo: what SIOCETHTOOL's GDRVINFO and GLINKSETTINGS say of a NIC,
+// for programs that cannot ioctl (native ones: Settings).
+uint64_t Syscall::sys_net_link_info(uint64_t namePtr, uint64_t infoPtr) {
+    char name[16] {};
+    if (namePtr && !copyStringFromUser(namePtr, name, sizeof(name))) {
+        return syscall_error(SysErrFault);
+    }
+    NetIface* i = name[0] ? ifaceNamed(name) : primaryIface();
+    if (!i || !i->dev) {
+        return syscall_error(SysErrNoDevice);
+    }
+    ::NetLinkInfo info {};
+    strncpy(info.ifname, i->name, sizeof(info.ifname) - 1);
+    info.linkUp = i->dev->isLinkUp() ? 1 : 0;
+    info.duplex = 0xff;
+    info.port = 0xff;
+    i->dev->getMacAddress(info.mac);
+    uint8_t buffer[512] {};
+    uint32_t cmd = 0x03;   // ETHTOOL_GDRVINFO
+    memcpy(buffer, &cmd, 4);
+    if (netEthtool(info.ifname, buffer, sizeof(buffer)) >= 196) {
+        memcpy(info.driver, buffer + 4, 31);
+        memcpy(info.version, buffer + 36, 31);
+        memcpy(info.firmware, buffer + 68, 31);
+        memcpy(info.bus, buffer + 100, 31);
+    } else {
+        strncpy(info.driver, i->dev->name(), sizeof(info.driver) - 1);
+    }
+    // ETHTOOL_GLINKSETTINGS: first asked with no masks, which answers with
+    // how many words they take (negated), then asked properly.
+    memset(buffer, 0, sizeof(buffer));
+    cmd = 0x4c;
+    memcpy(buffer, &cmd, 4);
+    if (netEthtool(info.ifname, buffer, sizeof(buffer)) >= 48 && static_cast<int8_t>(buffer[15]) < 0) {
+        const int8_t nwords = static_cast<int8_t>(-static_cast<int8_t>(buffer[15]));
+        memset(buffer, 0, sizeof(buffer));
+        memcpy(buffer, &cmd, 4);
+        buffer[15] = static_cast<uint8_t>(nwords);
+        if (netEthtool(info.ifname, buffer, sizeof(buffer)) >= 48 && static_cast<int8_t>(buffer[15]) == nwords) {
+            uint32_t speed = 0;
+            memcpy(&speed, buffer + 4, 4);   // SPEED_UNKNOWN is -1
+            info.speedMbps = info.linkUp && speed != 0xffffffffu ? speed : 0;
+            info.duplex = info.linkUp && buffer[8] <= 1 ? buffer[8] : 0xff;
+            info.port = buffer[9];
+            info.autoneg = buffer[11];
+        }
+    }
+    if (!copyToUser(infoPtr, &info, sizeof(info))) {
+        return syscall_error(SysErrFault);
+    }
+    return 0;
+}
+
 uint64_t Syscall::sys_net_set_config(uint64_t configPtr, uint64_t mode) {
     OnIface on(nullptr);   // the primary interface
     Process* current = Scheduler::get().getCurrentProcess();
@@ -2505,6 +2570,43 @@ int64_t netInterfaceIoctl(uint64_t request, uint8_t* ifr, bool privileged) {
         const int32_t mtu = static_cast<int32_t>(kEthernetMtu);
         memcpy(ifr + 16, &mtu, 4);
         return 0;
+    }
+    default:
+        return kNotSupported;
+    }
+}
+
+int64_t netEthtool(const char* name, uint8_t* buffer, size_t capacity) {
+    constexpr int64_t kNoDevice = -19, kNotSupported = -95;
+    NetIface* i = ifaceNamed(name);
+    if (!i || !i->dev || capacity < 8) return kNoDevice;
+    const int r = i->dev->ethtool(buffer, capacity);
+    if (r != kNotSupported) return r;
+    // What the stack knows of every NIC.
+    uint32_t cmd = 0;
+    memcpy(&cmd, buffer, 4);
+    switch (cmd) {
+    case 0x03: {   // ETHTOOL_GDRVINFO: struct ethtool_drvinfo, 196 bytes
+        if (capacity < 196) return -22;
+        memset(buffer + 4, 0, 192);
+        strncpy(reinterpret_cast<char*>(buffer + 4), i->dev->name(), 31);
+        strcpy(reinterpret_cast<char*>(buffer + 36), "zandex");   // version
+        return 196;
+    }
+    case 0x0a: {   // ETHTOOL_GLINK: struct ethtool_value
+        const uint32_t up = i->dev->isLinkUp() ? 1 : 0;
+        memcpy(buffer + 4, &up, 4);
+        return 8;
+    }
+    case 0x20: {   // ETHTOOL_GPERMADDR: struct ethtool_perm_addr, the size in
+        uint32_t size = 0;
+        memcpy(&size, buffer + 4, 4);
+        if (size < 6) return -7;   // E2BIG, as Linux's ETOOSMALL reaches programs
+        if (capacity < 14) return -22;
+        size = 6;
+        memcpy(buffer + 4, &size, 4);
+        i->dev->getMacAddress(buffer + 8);
+        return 14;
     }
     default:
         return kNotSupported;

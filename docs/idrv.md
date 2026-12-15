@@ -77,7 +77,8 @@ for a NIC). For each `*.idrv` file it:
    floor;
 3. copies the image, applies the relocations and checks the descriptor (magic,
    version, pointers inside the image);
-4. unloads it again if no PCI device matches its table;
+4. unloads it again if no PCI device matches its table, unless its `flags`
+   have `IDRV_MODULE_USB` (a driver of USB devices, which come and go);
 5. calls `init`, then `probe` for every matching device, in bus order.
 
 A module that has run is never freed (it may have left callbacks with the
@@ -166,5 +167,31 @@ built against another version. Version 1 has:
   (`[audio] device N (name: label) registered` / `is gone` / `is back`). The
   USB Audio Class 1 driver is built into the kernel (`src/drivers/usb/xhci.cpp`,
   isochronous OUT) and registers through the same ops.
+
+- USB devices (plans/linux-ethernet.md step 5), at the end: `usbRegister(ops,
+  context)` makes the module a USB driver. Devices the kernel's own drivers do
+  not take (no keyboard, mouse, hub or audio function) are offered to each
+  registered module's `probe(context, device, info)`, from the boot CPU's tick
+  or inside `usbRegister` (never from the event ring); `info` has the device
+  descriptor, every configuration descriptor whole (up to 4), the speed in
+  Linux's numbering, bus, slot, root port and route. 0 takes the device, which
+  is then unconfigured. One the built-in CDC-ECM driver would take waits until
+  the boot modules are loaded (`usbmod::settle` in `main.cpp`) and goes to it
+  only if no module took it. With the handle: `usbControl` (ep0, waits; the
+  bytes moved, `-EPIPE` for a stall, `-ETIMEDOUT`, `-ESHUTDOWN` once gone),
+  `usbSetConfiguration` (also configures every interface's alternate setting
+  0), `usbSetInterface`, `usbSubmit` (a bulk or interrupt transfer queued on an
+  endpoint of the current configuration: any kernel buffer, split at page
+  boundaries; `IDRV_USB_ZERO_PACKET`; up to 64 queued per endpoint, `-EBUSY`
+  beyond), `usbCancel` (one transfer by its cookie, or all: `-ECONNRESET`),
+  `usbClearHalt` (after a stall: CLEAR_FEATURE and the endpoint restarted at its
+  next transfer), `usbReap` (finished transfers, oldest first, with Linux's
+  status codes; it reads the controller's events first; `-ESHUTDOWN` once the
+  device is gone and everything was handed back) and `usbRelease`. Nothing is
+  called back from inside the controller's event handling: the module reaps.
+  An optional `event(context)` op is called once transfers of its devices
+  finished, from the xHCI interrupt or the tick, never inside one of the
+  module's own calls, so it can reap at once. The layer's USB core
+  (`modules/linuxkpi/src/usb/core.c`) builds Linux's USB API on it.
 
 Callbacks run under the big kernel lock, with interrupts off, as kernel drivers do.

@@ -215,6 +215,9 @@ bool queue_work(struct workqueue_struct* wq, struct work_struct* work) {
 
 bool queue_delayed_work(struct workqueue_struct* wq, struct delayed_work* dwork, unsigned long delay) {
     if (dwork->work.pending || dwork->timer.pending) return false;
+    /* DECLARE_DELAYED_WORK fills in only the work: give its timer the
+     * callback here (cfg80211's reg_check_chans fired through a null one). */
+    dwork->timer.function = delayed_work_timer;
     dwork->wq = wq;
     if (delay == 0) return queue_work(wq, &dwork->work);
     mod_timer(&dwork->timer, jiffies + delay);
@@ -223,6 +226,7 @@ bool queue_delayed_work(struct workqueue_struct* wq, struct delayed_work* dwork,
 
 bool mod_delayed_work(struct workqueue_struct* wq, struct delayed_work* dwork, unsigned long delay) {
     bool was = cancel_delayed_work(dwork);
+    dwork->timer.function = delayed_work_timer;
     dwork->wq = wq;
     if (delay == 0) queue_work(wq, &dwork->work);
     else mod_timer(&dwork->timer, jiffies + delay);
@@ -365,7 +369,10 @@ bool lkpi_wait_until(bool (*cond)(void* arg), void* arg, unsigned long timeout_j
 
 /* ---- the pump --------------------------------------------------------------------------- */
 bool lkpi_run_napi(void);   /* net.c */
+bool lkpi_run_tx_backlog(void);
 static int lkpi_pump_depth;
+/* The USB core's completions (src/usb/core.c), in modules that have it. */
+bool (*lkpi_usb_poll_hook)(void);
 
 void lkpi_pump(void) {
     lkpi_jiffies();
@@ -378,6 +385,8 @@ void lkpi_pump(void) {
         ran |= run_timers();
         ran |= run_work();
         ran |= lkpi_run_napi();
+        ran |= lkpi_run_tx_backlog();
+        if (lkpi_usb_poll_hook) ran |= lkpi_usb_poll_hook();
         if (!ran) break;
     }
     lkpi_pump_depth--;

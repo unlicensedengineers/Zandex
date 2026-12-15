@@ -86,10 +86,30 @@ void* krealloc(const void* p, size_t size, gfp_t flags) {
     return n;
 }
 
+/* Blocks of more than one page, with their order, for frees that do not say
+ * it (__page_frag_cache_drain). */
+#define LKPI_BIG_PAGES 256
+static struct { unsigned long addr; unsigned int order; } lkpi_big_pages[LKPI_BIG_PAGES];
+
+unsigned int lkpi_page_order(const void* addr) {
+    for (int i = 0; i < LKPI_BIG_PAGES; ++i)
+        if (lkpi_big_pages[i].addr == (unsigned long)addr) return lkpi_big_pages[i].order;
+    return 0;
+}
+
 unsigned long __get_free_pages(gfp_t flags, unsigned int order) {
     void* virt = NULL;
     u64 phys = lkpi_api->dmaAlloc(1ULL << order, (flags & GFP_DMA32) ? (1ULL << 32) : 0, &virt);
-    return phys ? (unsigned long)virt : 0;
+    if (!phys) return 0;
+    if (order) {
+        for (int i = 0; i < LKPI_BIG_PAGES; ++i)
+            if (!lkpi_big_pages[i].addr) {
+                lkpi_big_pages[i].addr = (unsigned long)virt;
+                lkpi_big_pages[i].order = order;
+                break;
+            }
+    }
+    return (unsigned long)virt;
 }
 
 unsigned long get_zeroed_page(gfp_t flags) {
@@ -98,6 +118,9 @@ unsigned long get_zeroed_page(gfp_t flags) {
 
 void free_pages(unsigned long addr, unsigned int order) {
     if (addr) {
+        if (order)
+            for (int i = 0; i < LKPI_BIG_PAGES; ++i)
+                if (lkpi_big_pages[i].addr == addr) lkpi_big_pages[i].addr = 0;
         lkpi_api->dmaFree(lkpi_api->virtToPhys((void*)addr), 1ULL << order);
     }
 }
@@ -207,6 +230,13 @@ size_t strlcpy(char* dst, const char* src, size_t size) {
         dst[n] = 0;
     }
     return len;
+}
+
+char* strncat(char* dst, const char* src, size_t n) {
+    char* d = dst + strlen(dst);
+    while (n-- && *src) *d++ = *src++;
+    *d = 0;
+    return dst;
 }
 
 size_t strlcat(char* dst, const char* src, size_t size) {

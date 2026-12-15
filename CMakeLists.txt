@@ -619,6 +619,25 @@ else()
     message(STATUS "Fallback fonts not found; text beyond Latin, Greek and Cyrillic shows as boxes (run tools/fetch-fonts.sh)")
 endif()
 
+# Firmware for the Linux drivers in the image (tools/linux-port/fetch-firmware.sh
+# puts the pinned linux-firmware files in build/firmware): /System/Firmware,
+# where the layer's request_firmware looks, licences included.
+set(FIRMWARE_INITRD_ENTRIES "")
+file(GLOB_RECURSE INSTANTOS_FIRMWARE_FILES "${CMAKE_BINARY_DIR}/firmware/*")
+foreach(fw ${INSTANTOS_FIRMWARE_FILES})
+    if(fw MATCHES "\\.part$")
+        continue()
+    endif()
+    file(RELATIVE_PATH fw_rel "${CMAKE_BINARY_DIR}/firmware" "${fw}")
+    list(APPEND FIRMWARE_INITRD_ENTRIES "System/Firmware/${fw_rel}:${fw}")
+endforeach()
+if(FIRMWARE_INITRD_ENTRIES)
+    list(LENGTH FIRMWARE_INITRD_ENTRIES fw_count)
+    message(STATUS "Bundling ${fw_count} firmware files into initrd (/System/Firmware)")
+else()
+    message(STATUS "Driver firmware not found; tg3's older chips will not start (run tools/linux-port/fetch-firmware.sh)")
+endif()
+
 # The line icons base programs share (CLAUDE.md "Base program style"):
 # white 24-unit SVGs that apps tint, in /System/Assets/icons.
 file(GLOB INSTANTOS_ICON_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/assets/icons/*.svg)
@@ -696,6 +715,27 @@ instantos_theme_file(Aster aster ASTER_THEME_FILE)
 # holding only what an installed root does not (ssl/, vulkan/: main.cpp
 # mounts them at /etc). They are in the initrd as /System/Boot.
 set(BOOT_INITRD_IMG ${CMAKE_BINARY_DIR}/boot-initrd.img)
+# The native C library (plans/native-toolchain.md, tools/build-zandex-libc.sh):
+# native programs' libraries live in /System/Libraries, which their namespace
+# shows, with the loader the native toolchain names (ld-zandex.so).
+set(ZANDEX_LIBC_DIR "${CMAKE_BINARY_DIR}/zandex-root/lib")
+if(EXISTS "${ZANDEX_LIBC_DIR}/libc.so" AND EXISTS "${ZANDEX_LIBC_DIR}/ld-zandex.so")
+    foreach(lib ld-zandex.so libc.so libm.so libdl.so libpthread.so librt.so libutil.so libresolv.so)
+        if(EXISTS "${ZANDEX_LIBC_DIR}/${lib}")
+            list(APPEND NETSURF_INITRD_ENTRIES System/Libraries/${lib}:${ZANDEX_LIBC_DIR}/${lib})
+            list(APPEND NETSURF_INITRD_DEPENDS ${ZANDEX_LIBC_DIR}/${lib})
+        endif()
+    endforeach()
+endif()
+# The C++ runtimes of the cross clang (tools/build-zandex-runtimes.sh, copied from hippo).
+set(ZANDEX_CXX_DIR "${CMAKE_BINARY_DIR}/zandex-cxx")
+foreach(lib libc++.so.1 libc++abi.so.1 libunwind.so.1)
+    if(EXISTS "${ZANDEX_CXX_DIR}/${lib}")
+        list(APPEND NETSURF_INITRD_ENTRIES System/Libraries/${lib}:${ZANDEX_CXX_DIR}/${lib})
+        list(APPEND NETSURF_INITRD_DEPENDS ${ZANDEX_CXX_DIR}/${lib})
+    endif()
+endforeach()
+
 set(BOOT_INITRD_ENTRIES ${NET_TOOLS_INITRD_ENTRIES} ${NETSURF_INITRD_ENTRIES})
 list(FILTER BOOT_INITRD_ENTRIES INCLUDE REGEX "^(ssl|vulkan)/")
 set(BOOT_INITRD_DEPENDS)
@@ -807,6 +847,7 @@ set(INSTANTOS_INITRD_ENTRIES
         ${NET_TOOLS_INITRD_ENTRIES}
         ${NETSURF_INITRD_ENTRIES}
         ${FONT_INITRD_ENTRIES}
+        ${FIRMWARE_INITRD_ENTRIES}
         ${ICON_INITRD_ENTRIES}
 )
 string(REPLACE ";" "\n" INSTANTOS_INITRD_ENTRY_LINES "${INSTANTOS_INITRD_ENTRIES}")

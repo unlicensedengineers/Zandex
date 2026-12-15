@@ -27,6 +27,7 @@ int lkpi_idrv_init(const struct IdrvKernelApi* api, const char* name, int (*modu
         return IDRV_ENOMEM;
     }
     lkpi_netif_register();
+    lkpi_jiffies();   /* init code reads jiffies (timeouts, timers it arms) */
     int r = module_init_fn ? module_init_fn() : 0;
     if (r) {
         printk(KERN_ERR "%s: module init failed (%d)\n", name, r);
@@ -135,8 +136,11 @@ int lkpi_idrv_probe(const struct IdrvKernelApi* api, const struct IdrvPciDevice*
     lp->id = *device;
     d->lkpi_dev = &lp->id;
     d->dev.lkpi_is_pci = true;
+    d->error_state = pci_channel_io_normal;
     d->bus = &d->lkpi_bus;
     d->lkpi_bus.number = device->bus;
+    INIT_LIST_HEAD(&d->lkpi_bus.devices);
+    list_add(&d->bus_list, &d->lkpi_bus.devices);
     d->devfn = PCI_DEVFN(device->device, device->function);
     snprintf(d->dev.name, sizeof(d->dev.name), "%04x:%02x:%02x.%u", device->segment, device->bus, device->device,
              device->function);
@@ -168,8 +172,11 @@ int lkpi_idrv_probe(const struct IdrvKernelApi* api, const struct IdrvPciDevice*
         d->dev.driver = &drv->driver;
         lp->driver = drv;
         lkpi_register_pci(lp);
+        lkpi_probe_depth++;
         int r = drv->probe(d, id);
+        lkpi_probe_depth--;
         if (r == 0) {
+            lkpi_open_deferred_netdevs();
             printk(KERN_INFO "%s: %s took %04x:%04x at %s\n", lkpi_module_name, drv->name, d->vendor, d->device,
                    pci_name(d));
             return IDRV_OK;
@@ -401,6 +408,18 @@ static uint32_t lkpi_irq_handle(void* context) {
 
 static const IdrvIrqOps lkpi_irq_ops = { lkpi_irq_claim, lkpi_irq_handle };
 
+/* Runs every device's interrupt handlers as if it had interrupted: the send
+ * path uses it to reclaim a full transmit ring, since kernel code runs with
+ * interrupts off and the completion interrupt cannot arrive meanwhile.
+ * Handlers read their status registers, so a call with nothing to do is
+ * harmless (as a shared line's is on Linux). */
+void lkpi_poll_irqs(void) {
+    for (int i = 0; i < LKPI_MAX_PCI; ++i) {
+        if (lkpi_pcis[i]) run_handlers(lkpi_pcis[i]);
+    }
+    lkpi_run_napi();
+}
+
 int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn, unsigned long flags,
                          const char* name, void* dev) {
     struct lkpi_pci* lp = pci_by_irq(irq);
@@ -611,6 +630,154 @@ void* dma_pool_zalloc(struct dma_pool* pool, gfp_t flags, dma_addr_t* handle) {
 
 void dma_pool_free(struct dma_pool* pool, void* vaddr, dma_addr_t addr) {
     dma_free_coherent(pool->dev, pool->size, vaddr, addr);
+}
+
+/* ---- Vital Product Data (after drivers/pci/vpd.c) ----------------------------------------- */
+#define VPD_CAP_ID 0x03
+#define VPD_MAX_SIZE 0x8000
+#define VPD_LRDT 0x80          /* large resource: tag, 16-bit length */
+#define VPD_LRDT_RO_DATA 0x90  /* VPD-R */
+#define VPD_STIN_END 0x0f      /* small resource tag: end */
+#define VPD_INFO_FLD_HDR 3     /* keyword (2) and length (1) */
+
+/* One dword of VPD at a dword-aligned address: write the address with the
+ * flag clear, then wait (up to 125 ms, as Linux) until the device sets it. */
+static int vpd_read_dword(struct pci_dev* d, u8 cap, unsigned int addr, u32* val) {
+    cfg_write(d, cap + 2, 2, addr & 0x7ffc);
+    for (int i = 0; i < 1250; ++i) {
+        if (cfg_read(d, cap + 2, 2) & 0x8000) {
+            *val = cfg_read(d, cap + 4, 4);
+            return 0;
+        }
+        udelay(100);
+    }
+    return -ETIMEDOUT;
+}
+
+/* Writing a dword: the data, then the address with the flag set; the device
+ * clears it once written. */
+static int vpd_write_dword(struct pci_dev* d, u8 cap, unsigned int addr, u32 val) {
+    cfg_write(d, cap + 4, 4, val);
+    cfg_write(d, cap + 2, 2, (addr & 0x7ffc) | 0x8000);
+    for (int i = 0; i < 1250; ++i) {
+        if (!(cfg_read(d, cap + 2, 2) & 0x8000)) return 0;
+        udelay(100);
+    }
+    return -ETIMEDOUT;
+}
+
+ssize_t pci_read_vpd_any(struct pci_dev* dev, loff_t pos, size_t count, void* buf) {
+    u8 cap = find_cap(dev, VPD_CAP_ID);
+    if (!cap) return -ENODEV;
+    if (pos < 0 || pos >= VPD_MAX_SIZE) return -EINVAL;
+    if (count > VPD_MAX_SIZE - pos) count = VPD_MAX_SIZE - pos;
+    u8* out = (u8*)buf;
+    for (size_t done = 0; done < count;) {
+        unsigned int at = (unsigned int)(pos + done);
+        u32 w;
+        if (vpd_read_dword(dev, cap, at & ~3u, &w)) return done ? (ssize_t)done : -ETIMEDOUT;
+        u8 b[4];
+        memcpy(b, &w, 4);
+        for (unsigned int i = at & 3; i < 4 && done < count; ++i) out[done++] = b[i];
+    }
+    return (ssize_t)count;
+}
+
+ssize_t pci_write_vpd_any(struct pci_dev* dev, loff_t pos, size_t count, const void* buf) {
+    u8 cap = find_cap(dev, VPD_CAP_ID);
+    if (!cap) return -ENODEV;
+    if (pos < 0 || (pos & 3) || (count & 3) || pos + count > VPD_MAX_SIZE) return -EINVAL;   /* as Linux */
+    const u8* in = (const u8*)buf;
+    for (size_t done = 0; done < count; done += 4) {
+        u32 w;
+        memcpy(&w, in + done, 4);
+        if (vpd_write_dword(dev, cap, (unsigned int)(pos + done), w)) return done ? (ssize_t)done : -ETIMEDOUT;
+    }
+    return (ssize_t)count;
+}
+
+void* pci_vpd_alloc(struct pci_dev* dev, unsigned int* size) {
+    u8 cap = find_cap(dev, VPD_CAP_ID);
+    if (!cap) return ERR_PTR(-ENODEV);
+    u8* buf = (u8*)kzalloc(VPD_MAX_SIZE, GFP_KERNEL);
+    if (!buf) return ERR_PTR(-ENOMEM);
+    /* read dword by dword, following the resource tags to the end tag */
+    unsigned int have = 0, off = 0;
+    for (;;) {
+        unsigned int need;
+        if (off >= VPD_MAX_SIZE) break;
+        while (have < off + 3 && have < VPD_MAX_SIZE) {
+            u32 w;
+            if (vpd_read_dword(dev, cap, have, &w)) { kfree(buf); return ERR_PTR(-EIO); }
+            memcpy(buf + have, &w, 4);
+            have += 4;
+        }
+        u8 tag = buf[off];
+        if (tag & VPD_LRDT) {
+            need = off + 3 + (buf[off + 1] | (unsigned)buf[off + 2] << 8);
+        } else {
+            if ((tag >> 3) == VPD_STIN_END) { off += 1; break; }
+            need = off + 1 + (tag & 7);
+        }
+        if (tag == 0 || tag == 0xff || need > VPD_MAX_SIZE) break;   /* no VPD there */
+        while (have < need) {
+            u32 w;
+            if (vpd_read_dword(dev, cap, have, &w)) { kfree(buf); return ERR_PTR(-EIO); }
+            memcpy(buf + have, &w, 4);
+            have += 4;
+        }
+        off = need;
+    }
+    if (off == 0) { kfree(buf); return ERR_PTR(-ENODEV); }
+    *size = off;
+    return buf;
+}
+
+/* The VPD-R section: its offset and size, or -ENOENT */
+static int vpd_find_ro(const u8* buf, unsigned int len, unsigned int* size) {
+    unsigned int off = 0;
+    while (off + 3 <= len) {
+        u8 tag = buf[off];
+        if (!(tag & VPD_LRDT)) {
+            if ((tag >> 3) == VPD_STIN_END) break;
+            off += 1 + (tag & 7);
+            continue;
+        }
+        unsigned int l = buf[off + 1] | (unsigned)buf[off + 2] << 8;
+        if (off + 3 + l > len) break;
+        if (tag == VPD_LRDT_RO_DATA) { *size = l; return (int)(off + 3); }
+        off += 3 + l;
+    }
+    return -ENOENT;
+}
+
+int pci_vpd_find_ro_info_keyword(const void* data, unsigned int len, const char* kw, unsigned int* size) {
+    const u8* buf = (const u8*)data;
+    unsigned int ro_len;
+    int ro = vpd_find_ro(buf, len, &ro_len);
+    if (ro < 0) return ro;
+    for (unsigned int i = (unsigned)ro; i + VPD_INFO_FLD_HDR <= (unsigned)ro + ro_len;) {
+        unsigned int l = buf[i + 2];
+        if (i + VPD_INFO_FLD_HDR + l > (unsigned)ro + ro_len) break;
+        if (buf[i] == (u8)kw[0] && buf[i + 1] == (u8)kw[1]) {
+            *size = l;
+            return (int)(i + VPD_INFO_FLD_HDR);
+        }
+        i += VPD_INFO_FLD_HDR + l;
+    }
+    return -ENOENT;
+}
+
+int pci_vpd_check_csum(const void* data, unsigned int len) {
+    const u8* buf = (const u8*)data;
+    unsigned int size;
+    int rv = pci_vpd_find_ro_info_keyword(data, len, PCI_VPD_RO_KEYWORD_CHKSUM, &size);
+    if (rv == -ENOENT) return 1;   /* no checksum: Linux's "nothing to check" */
+    if (rv < 0) return rv;
+    if (!size) return -EINVAL;
+    u8 sum = 0;
+    for (int i = 0; i <= rv; ++i) sum += buf[i];
+    return sum ? -EILSEQ : 0;
 }
 
 /* ---- firmware ---------------------------------------------------------------------------- */

@@ -8,7 +8,30 @@
 
 /* ---- devices -------------------------------------------------------------- */
 struct dev_pm_ops;
-struct device_driver { const char* name; struct module* owner; const struct dev_pm_ops* pm; };
+struct bus_type;
+struct of_device_id;
+struct acpi_device_id;
+enum probe_type { PROBE_DEFAULT_STRATEGY, PROBE_PREFER_ASYNCHRONOUS, PROBE_FORCE_SYNCHRONOUS };
+/* A driver binds to devices of its bus through the layer's driver core
+ * (src/driver.c): driver_register and device_add match and probe as Linux's
+ * do. PCI functions do not go through it (pci.c probes them itself). */
+struct device_driver {
+    const char* name;
+    const struct bus_type* bus;
+    struct module* owner;
+    const char* mod_name;
+    bool suppress_bind_attrs;
+    enum probe_type probe_type;
+    const struct of_device_id* of_match_table;
+    const struct acpi_device_id* acpi_match_table;
+    int (*probe)(struct device* dev);
+    void (*sync_state)(struct device* dev);
+    int (*remove)(struct device* dev);
+    void (*shutdown)(struct device* dev);
+    const struct attribute_group** groups;
+    const struct attribute_group** dev_groups;
+    const struct dev_pm_ops* pm;
+};
 struct attribute_group;
 struct device_type {
     const char* name;
@@ -28,7 +51,25 @@ struct class {
 };
 static inline int class_register(const struct class* class) { (void)class; return 0; }
 static inline void class_unregister(const struct class* class) { (void)class; }
-struct bus_type { const char* name; };
+struct kobj_uevent_env;
+struct bus_type {
+    const char* name;
+    const char* dev_name;
+    const struct attribute_group** bus_groups;
+    const struct attribute_group** dev_groups;
+    const struct attribute_group** drv_groups;
+    int (*match)(struct device* dev, const struct device_driver* drv);
+    int (*uevent)(const struct device* dev, struct kobj_uevent_env* env);
+    int (*probe)(struct device* dev);
+    void (*sync_state)(struct device* dev);
+    void (*remove)(struct device* dev);
+    void (*shutdown)(struct device* dev);
+    const struct dev_pm_ops* pm;
+};
+static inline int bus_register(const struct bus_type* bus) { (void)bus; return 0; }
+static inline void bus_unregister(const struct bus_type* bus) { (void)bus; }
+int driver_register(struct device_driver* drv);
+void driver_unregister(struct device_driver* drv);
 struct dev_pm_ops {
     int (*suspend)(struct device* dev);
     int (*resume)(struct device* dev);
@@ -58,6 +99,7 @@ struct dev_pm_ops {
 #define pm_runtime_get_noresume(d) do { } while (0)
 #define pm_runtime_active(d) true
 #define pm_runtime_resume(d) 0
+#define pm_runtime_mark_last_busy(d) do { } while (0)
 #define device_set_wakeup_enable(d, e) 0
 #define device_set_wakeup_capable(d, e) do { } while (0)
 #define device_can_wakeup(d) false
@@ -66,13 +108,19 @@ struct dev_pm_ops {
 #define device_wakeup_enable(d) 0
 #define device_wakeup_disable(d) 0
 struct kobject { const char* name; struct kobject* parent; };
+/* Firmware nodes exist as types only: no device has one (of_node, fwnode
+ * stay NULL), so the code that would walk them never runs. */
+struct fwnode_handle { const void* ops; u8 flags; };
+#define FWNODE_FLAG_NEEDS_CHILD_BOUND_ON_ADD (1 << 3)
+#define fwnode_set_flag(fw, f) ((fw)->flags |= (f))
+struct device_node { const char* name; const char* full_name; struct fwnode_handle fwnode; };
 struct device {
     struct device* parent;
     struct kobject kobj;
     const char* init_name;
     char name[32];
     const struct device_type* type;
-    struct bus_type* bus;
+    const struct bus_type* bus;
     struct device_driver* driver;
     void* platform_data;
     void* driver_data;
@@ -87,6 +135,9 @@ struct device {
      * as a PCI function); the last put_device calls the release function. */
     int lkpi_refs;
     const struct attribute_group** groups;
+    struct device_node* of_node;
+    struct fwnode_handle* fwnode;
+    bool lkpi_added;   /* in the driver core's list (device_add) */
 };
 static inline void* dev_get_drvdata(const struct device* dev) { return dev->driver_data; }
 static inline void dev_set_drvdata(struct device* dev, void* data) { dev->driver_data = data; }
@@ -96,12 +147,17 @@ int dev_set_name(struct device* dev, const char* fmt, ...);
 struct device* get_device(struct device* dev);
 void put_device(struct device* dev);
 void device_initialize(struct device* dev);
-static inline int device_add(struct device* dev) { (void)dev; return 0; }
-static inline void device_del(struct device* dev) { (void)dev; }
+int device_add(struct device* dev);
+void device_del(struct device* dev);
 static inline int device_register(struct device* dev) { device_initialize(dev); return device_add(dev); }
 static inline void device_unregister(struct device* dev) { device_del(dev); put_device(dev); }
 static inline int device_rename(struct device* dev, const char* name) { return dev_set_name(dev, "%s", name); }
 static inline bool device_is_registered(struct device* dev) { (void)dev; return true; }
+int device_attach(struct device* dev);
+struct device* bus_find_device_by_name(const struct bus_type* bus, struct device* start, const char* name);
+int bus_for_each_dev(const struct bus_type* bus, struct device* start, void* data, int (*fn)(struct device*, void*));
+int bus_for_each_drv(const struct bus_type* bus, struct device_driver* start, void* data,
+                     int (*fn)(struct device_driver*, void*));
 static inline void device_enable_async_suspend(struct device* dev) { (void)dev; }
 
 static inline void dev_set_uevent_suppress(struct device* dev, int val) { (void)dev; (void)val; }
@@ -149,6 +205,7 @@ struct device_attribute {
     ssize_t (*show)(struct device* dev, struct device_attribute* attr, char* buf);
     ssize_t (*store)(struct device* dev, struct device_attribute* attr, const char* buf, size_t count);
 };
+struct dev_ext_attribute { struct device_attribute attr; void* var; };
 #define __ATTR(_name, _mode, _show, _store)     { .attr = { .name = __stringify(_name), .mode = (_mode) }, .show = (_show), .store = (_store) }
 #define __ATTR_RO(_name) __ATTR(_name, 0444, _name##_show, NULL)
 #define __ATTR_WO(_name) __ATTR(_name, 0200, NULL, _name##_store)
@@ -165,6 +222,44 @@ static inline int sysfs_create_group(struct kobject* k, const struct attribute_g
 static inline void sysfs_remove_group(struct kobject* k, const struct attribute_group* g) { (void)k; (void)g; }
 static inline int sysfs_create_link(struct kobject* k, struct kobject* t, const char* n) { (void)k; (void)t; (void)n; return 0; }
 static inline void sysfs_remove_link(struct kobject* k, const char* n) { (void)k; (void)n; }
+#define sysfs_create_link_nowarn sysfs_create_link
+#define sysfs_create_file(k, a) 0
+#define sysfs_remove_file(k, a) do { } while (0)
+static inline const char* kobject_name(const struct kobject* k) { return k->name; }
+/* firmware nodes (device tree, ACPI): none */
+struct fwnode_handle;
+#define is_acpi_node(fw) false
+#define is_of_node(fw) false
+#define fwnode_handle_put(fw) do { (void)(fw); } while (0)
+#define fwnode_handle_get(fw) (fw)
+#define fwnode_property_read_string(fw, name, s) (-EINVAL)
+#define fwnode_property_read_u32(fw, name, v) (-EINVAL)
+#define fwnode_property_present(fw, name) false
+#define fwnode_property_read_bool(fw, name) false
+#define fwnode_property_read_u32_array(fw, name, v, n) (-EINVAL)
+#define fwnode_get_named_child_node(fw, name) ((struct fwnode_handle*)NULL)
+#define fwnode_find_reference(fw, name, i) ((struct fwnode_handle*)ERR_PTR(-ENOENT))
+#define bus_find_device_by_fwnode(bus, fw) ((struct device*)NULL)
+#define class_find_device_by_name(cls, name) ((struct device*)NULL)
+#define for_each_available_child_of_node_scoped(parent, child) for (struct device_node* child = NULL; child; )
+/* device links (supplier/consumer ordering): not kept */
+#define DL_FLAG_STATELESS (1 << 0)
+#define DL_FLAG_AUTOREMOVE_CONSUMER (1 << 1)
+#define DL_FLAG_PM_RUNTIME (1 << 2)
+struct device_link;
+#define device_link_add(consumer, supplier, flags) ((struct device_link*)NULL)
+#define device_link_del(link) do { (void)(link); } while (0)
+/* managed resources (devres): drivers that use them free them by hand here
+ * only when the layer frees the device; plain allocations meanwhile */
+static inline void* devres_alloc(void (*release)(struct device*, void*), size_t size, gfp_t gfp) {
+    (void)release; return kzalloc(size, gfp);
+}
+#define devres_alloc_node(release, size, gfp, nid) devres_alloc(release, size, gfp)
+static inline void devres_add(struct device* dev, void* res) { (void)dev; (void)res; }
+static inline void devres_free(void* res) { kfree(res); }
+/* no list of a device's resources is kept, so none is ever found */
+#define devres_find(dev, release, match, data) ((void*)NULL)
+#define devres_release(dev, release, match, data) (-ENOENT)
 static inline int device_create_file(struct device* d, const struct device_attribute* a) { (void)d; (void)a; return 0; }
 static inline void device_remove_file(struct device* d, const struct device_attribute* a) { (void)d; (void)a; }
 #define dev_of_node(d) NULL
@@ -194,6 +289,7 @@ static inline void device_remove_file(struct device* d, const struct device_attr
 #define dev_WARN(dev, fmt, ...) WARN(1, fmt, ##__VA_ARGS__)
 #define dev_WARN_ONCE(dev, c, fmt, ...) WARN(c, fmt, ##__VA_ARGS__)
 #define dev_err_probe(dev, err, fmt, ...) ({ dev_err(dev, fmt, ##__VA_ARGS__); (err); })
+#define dev_warn_probe(dev, err, fmt, ...) ({ dev_warn(dev, fmt, ##__VA_ARGS__); (err); })
 
 /* ---- port and memory I/O ---------------------------------------------------- */
 /* An iomap cookie below this is an I/O port (as Linux's lib/iomap.c). */
@@ -204,6 +300,13 @@ static inline u32 inl(unsigned long port) { u32 v; __asm__ volatile("inl %w1, %0
 static inline void outb(u8 v, unsigned long port) { __asm__ volatile("outb %0, %w1" : : "a"(v), "Nd"((u16)port)); }
 static inline void outw(u16 v, unsigned long port) { __asm__ volatile("outw %0, %w1" : : "a"(v), "Nd"((u16)port)); }
 static inline void outl(u32 v, unsigned long port) { __asm__ volatile("outl %0, %w1" : : "a"(v), "Nd"((u16)port)); }
+/* String port I/O (ne2k-pci moves its frames through a data port). */
+static inline void insb(unsigned long port, void* buf, unsigned long n) { __asm__ volatile("rep insb" : "+D"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
+static inline void insw(unsigned long port, void* buf, unsigned long n) { __asm__ volatile("rep insw" : "+D"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
+static inline void insl(unsigned long port, void* buf, unsigned long n) { __asm__ volatile("rep insl" : "+D"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
+static inline void outsb(unsigned long port, const void* buf, unsigned long n) { __asm__ volatile("rep outsb" : "+S"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
+static inline void outsw(unsigned long port, const void* buf, unsigned long n) { __asm__ volatile("rep outsw" : "+S"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
+static inline void outsl(unsigned long port, const void* buf, unsigned long n) { __asm__ volatile("rep outsl" : "+S"(buf), "+c"(n) : "d"((u16)port) : "memory"); }
 #define inb_p inb
 #define inw_p inw
 #define inl_p inl
@@ -214,10 +317,12 @@ static inline u8 readb(const volatile void* a) { return *(const volatile u8*)a; 
 static inline u16 readw(const volatile void* a) { return *(const volatile u16*)a; }
 static inline u32 readl(const volatile void* a) { return *(const volatile u32*)a; }
 static inline u64 readq(const volatile void* a) { return *(const volatile u64*)a; }
+#define readq readq
 static inline void writeb(u8 v, volatile void* a) { *(volatile u8*)a = v; }
 static inline void writew(u16 v, volatile void* a) { *(volatile u16*)a = v; }
 static inline void writel(u32 v, volatile void* a) { *(volatile u32*)a = v; }
 static inline void writeq(u64 v, volatile void* a) { *(volatile u64*)a = v; }
+#define writeq writeq   /* so drivers' "#ifndef writeq" fallbacks stay out */
 #define readb_relaxed readb
 #define readw_relaxed readw
 #define readl_relaxed readl
@@ -274,9 +379,17 @@ void __iomem* ioremap(phys_addr_t addr, size_t size);
 static inline void iounmap(volatile void __iomem* a) { (void)a; }
 void __iomem* ioport_map(unsigned long port, unsigned int nr);
 static inline void ioport_unmap(void __iomem* a) { (void)a; }
+/* Nothing else claims I/O or memory ranges here: a request always succeeds. */
+#define request_region(start, n, name) ((struct resource*)1)
+#define release_region(start, n) do { } while (0)
+#define request_mem_region(start, n, name) ((struct resource*)1)
+#define release_mem_region(start, n) do { } while (0)
 unsigned long lkpi_virt_to_phys(const volatile void* p);
 #define virt_to_phys(p) ((phys_addr_t)lkpi_virt_to_phys(p))
 #define __pa(p) virt_to_phys((void*)(p))
+/* Low physical memory is identity-mapped in every address space. */
+#define phys_to_virt(p) ((void*)(unsigned long)(p))
+#define __va(p) phys_to_virt(p)
 
 /* ---- PCI ------------------------------------------------------------------------ */
 #define PCI_ANY_ID (~0U)
@@ -297,6 +410,13 @@ struct resource {
 };
 static inline resource_size_t resource_size(const struct resource* r) { return r->end - r->start + 1; }
 #define resource_type(r) ((r)->flags & IORESOURCE_TYPE_BITS)
+/* MDIO (phylib) device ids: the PHY id and its significant bits. */
+struct mdio_device_id { __u32 phy_id; __u32 phy_id_mask; };
+#define MDIO_NAME_SIZE 32
+#define MDIO_MODULE_PREFIX "mdio:"
+#define pm_wakeup_event(dev, msec) do { (void)(dev); } while (0)
+#define pm_wakeup_dev_event(dev, msec, hard) do { (void)(dev); } while (0)
+#define pm_system_wakeup() do { } while (0)
 struct pci_device_id {
     u32 vendor, device;
     u32 subvendor, subdevice;
@@ -339,6 +459,7 @@ struct pci_device_id {
 #define PCI_D2 2
 #define PCI_D3hot 3
 #define PCI_D3cold 4
+#define PCI_UNKNOWN 5
 typedef int pci_power_t;
 typedef unsigned int pci_channel_state_t;
 typedef unsigned int pci_ers_result_t;
@@ -347,6 +468,8 @@ typedef unsigned int pci_ers_result_t;
 #define PCI_ERS_RESULT_NEED_RESET 3
 #define PCI_ERS_RESULT_DISCONNECT 4
 #define PCI_ERS_RESULT_RECOVERED 5
+#define pci_channel_io_normal 1
+#define pci_channel_io_frozen 2
 #define pci_channel_io_perm_failure 3
 #define PCI_IRQ_INTX (1 << 0)
 #define PCI_IRQ_LEGACY PCI_IRQ_INTX
@@ -354,11 +477,19 @@ typedef unsigned int pci_ers_result_t;
 #define PCI_IRQ_MSIX (1 << 2)
 #define PCI_IRQ_ALL_TYPES (PCI_IRQ_INTX | PCI_IRQ_MSI | PCI_IRQ_MSIX)
 #define PCI_IRQ_AFFINITY (1 << 3)
-struct pci_bus { unsigned char number; struct pci_dev* self; };
+/* Each device has a bus of its own whose list holds only itself: a driver
+ * that counts its sibling functions sees one. */
+struct pci_bus { unsigned char number; struct pci_dev* self; struct pci_bus* parent; struct list_head devices; struct resource busn_res; };
+#define pcie_print_link_status(dev) do { (void)(dev); } while (0)
 struct pci_dev {
     struct device dev;
+    unsigned int dev_flags;   /* PCI_DEV_FLAGS_*: quirks a driver notes */
+    unsigned int error_state; /* pci_channel_io_*; normal from probe */
     struct pci_bus* bus;
+    struct pci_bus* subordinate;   /* a bridge's bus below; never set (no bridges are seen) */
     struct pci_bus lkpi_bus;
+    struct list_head bus_list;
+    unsigned int is_virtfn : 1;
     unsigned int devfn;
     unsigned short vendor, device;
     unsigned short subsystem_vendor, subsystem_device;
@@ -380,6 +511,7 @@ struct pci_dev {
     unsigned int current_state_d0 : 1;
     pci_power_t current_state;
     int cfg_size;
+    unsigned int d3hot_delay;   /* ms after D3hot -> D0; drivers may shorten it */
     const void* lkpi_dev;   /* the kernel's IdrvPciDevice */
     int lkpi_irq_mode;      /* IDRV_IRQ_* once hooked */
 };
@@ -401,12 +533,19 @@ struct pci_driver {
     int (*suspend)(struct pci_dev* dev, int state);
     int (*resume)(struct pci_dev* dev);
     void (*shutdown)(struct pci_dev* dev);
+    int (*sriov_configure)(struct pci_dev* dev, int num_vfs);   /* never called: no SR-IOV */
     const struct pci_error_handlers* err_handler;
     struct device_driver driver;
 };
 int pci_register_driver(struct pci_driver* drv);
 #define __pci_register_driver(d, o, n) pci_register_driver(d)
 void pci_unregister_driver(struct pci_driver* drv);
+/* Linux's module_driver (linux/device/driver.h). */
+#define module_driver(__driver, __register, __unregister, ...) \
+    static int __init __driver##_init(void) { return __register(&(__driver), ##__VA_ARGS__); } \
+    module_init(__driver##_init); \
+    static void __exit __driver##_exit(void) { __unregister(&(__driver), ##__VA_ARGS__); } \
+    module_exit(__driver##_exit);
 #define module_pci_driver(drv) \
     static int __init drv##_init(void) { return pci_register_driver(&(drv)); } module_init(drv##_init)
 static inline void* pci_get_drvdata(struct pci_dev* p) { return dev_get_drvdata(&p->dev); }
@@ -420,6 +559,7 @@ int pci_write_config_word(const struct pci_dev* dev, int where, u16 val);
 int pci_write_config_dword(const struct pci_dev* dev, int where, u32 val);
 int pci_enable_device(struct pci_dev* dev);
 #define pci_enable_device_mem pci_enable_device
+#define pci_is_enabled(d) true   /* a probed device was enabled */
 #define pcim_enable_device pci_enable_device
 void pci_disable_device(struct pci_dev* dev);
 void pci_set_master(struct pci_dev* dev);
@@ -431,6 +571,9 @@ int pci_request_regions(struct pci_dev* dev, const char* name);
 #define pci_request_selected_regions(d, b, n) 0
 #define pci_release_selected_regions(d, b) do { } while (0)
 #define pci_request_region(d, b, n) 0
+#define pci_request_mem_regions(d, n) 0
+#define pci_release_mem_regions(d) do { } while (0)
+#define PCI_DEV_FLAGS_MSI_INTX_DISABLE_BUG (1 << 0)
 #define pci_release_region(d, b) do { } while (0)
 #define pcim_request_all_regions(d, n) 0
 #define pcim_iomap_regions(d, m, n) 0
@@ -451,6 +594,15 @@ void pci_disable_msi(struct pci_dev* dev);
 int pci_alloc_irq_vectors(struct pci_dev* dev, unsigned int min, unsigned int max, unsigned int flags);
 void pci_free_irq_vectors(struct pci_dev* dev);
 int pci_irq_vector(struct pci_dev* dev, unsigned int nr);
+/* MSI-X by the old interface: the layer gives one vector (MSI), so asking for
+ * a range fails and drivers fall back to MSI or INTx, as on a board without it. */
+struct msix_entry { u32 vector; u16 entry; };
+static inline int pci_enable_msix_range(struct pci_dev* dev, struct msix_entry* entries, int minvec, int maxvec) {
+    (void)dev; (void)entries; (void)minvec; (void)maxvec; return -ENOSPC;
+}
+#define pci_enable_msix_exact(d, e, n) pci_enable_msix_range(d, e, n, n)
+#define pci_disable_msix(d) do { } while (0)
+/* PCI error recovery: the channel is always normal (error_state, pci_channel_io_*) */
 #define pci_dev_msi_enabled(d) ((d)->msi_enabled || (d)->msix_enabled)
 #define pci_intx(d, e) do { } while (0)
 int pci_find_capability(struct pci_dev* dev, int cap);
@@ -489,6 +641,13 @@ int pcie_capability_read_dword(struct pci_dev* dev, int pos, u32* val);
 #define pci_dev_put(d) do { } while (0)
 #define pci_dev_get(d) (d)
 #define pci_get_device(v, d, f) ((struct pci_dev*)NULL)
+/* Other devices are not looked at (tulip asks for old buggy host bridges). */
+#define pci_dev_present(ids) 0
+#define pci_channel_offline(d) false
+/* PCI-X: the maximum memory read byte count is left as the firmware set it. */
+#define pcix_get_mmrbc(d) 512
+#define pcix_set_mmrbc(d, v) 0
+#define page_to_phys(p) virt_to_phys(page_address(p))
 #define pci_get_slot(b, d) ((struct pci_dev*)NULL)
 #define pci_get_domain_bus_and_slot(d, b, s) ((struct pci_dev*)NULL)
 #define pci_upstream_bridge(d) ((struct pci_dev*)NULL)
@@ -496,7 +655,21 @@ int pcie_capability_read_dword(struct pci_dev* dev, int pos, u32* val);
 #define pci_ignore_hotplug(d) do { } while (0)
 #define pci_dev_id(d) ((u16)((d)->bus->number << 8 | (d)->devfn))
 #define pcim_pin_device(d) do { } while (0)
-#define pci_vpd_alloc(d, s) ERR_PTR(-ENODEV)
+/* Vital Product Data (drivers/pci/vpd.c): read through the VPD capability */
+#define PCI_VPD_RO_KEYWORD_PARTNO "PN"
+#define PCI_VPD_RO_KEYWORD_SERIALNO "SN"
+#define PCI_VPD_RO_KEYWORD_MFR_ID "MN"
+#define PCI_VPD_RO_KEYWORD_VENDOR0 "V0"
+#define PCI_VPD_RO_KEYWORD_CHKSUM "RV"
+void* pci_vpd_alloc(struct pci_dev* dev, unsigned int* size);
+ssize_t pci_read_vpd_any(struct pci_dev* dev, loff_t pos, size_t count, void* buf);
+ssize_t pci_write_vpd_any(struct pci_dev* dev, loff_t pos, size_t count, const void* buf);
+#define pci_read_vpd pci_read_vpd_any
+#define PCI_STATUS_ERROR_BITS (PCI_STATUS_DETECTED_PARITY | PCI_STATUS_SIG_SYSTEM_ERROR | PCI_STATUS_REC_MASTER_ABORT | \
+                               PCI_STATUS_REC_TARGET_ABORT | PCI_STATUS_SIG_TARGET_ABORT | PCI_STATUS_PARITY)
+#define pci_write_vpd pci_write_vpd_any
+int pci_vpd_find_ro_info_keyword(const void* buf, unsigned int len, const char* kw, unsigned int* size);
+int pci_vpd_check_csum(const void* buf, unsigned int len);
 #define pci_enable_pcie_error_reporting(d) 0
 #define pci_disable_pcie_error_reporting(d) 0
 #define pci_aer_clear_nonfatal_status(d) 0
@@ -557,6 +730,11 @@ typedef irqreturn_t (*irq_handler_t)(int irq, void* dev_id);
 #define IRQF_NO_SUSPEND 0x00004000
 #define IRQF_NO_AUTOEN 0x00080000
 #define IRQF_TRIGGER_NONE 0
+#define IRQF_TRIGGER_RISING 0x00000001
+#define IRQF_TRIGGER_FALLING 0x00000002
+#define IRQF_TRIGGER_HIGH 0x00000004
+#define IRQF_TRIGGER_LOW 0x00000008
+#define irq_wake_thread(irq, dev_id) do { (void)(irq); } while (0)
 #define IRQF_PROBE_SHARED 0x00000100
 int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char* name, void* dev);
 int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn, unsigned long flags,
@@ -570,6 +748,12 @@ const void* free_irq(unsigned int irq, void* dev);
 void disable_irq(unsigned int irq);
 void disable_irq_nosync(unsigned int irq);
 void enable_irq(unsigned int irq);
+/* Without lockdep, Linux's _lockdep variants are the plain ones. */
+#define disable_irq_nosync_lockdep(irq) disable_irq_nosync(irq)
+#define disable_irq_nosync_lockdep_irqsave(irq, flags) do { local_irq_save(*(flags)); disable_irq_nosync(irq); } while (0)
+#define disable_irq_lockdep(irq) disable_irq(irq)
+#define enable_irq_lockdep(irq) enable_irq(irq)
+#define enable_irq_lockdep_irqrestore(irq, flags) do { enable_irq(irq); local_irq_restore(*(flags)); } while (0)
 #define irq_set_affinity_hint(i, m) 0
 #define irq_update_affinity_hint(i, m) 0
 #define irq_set_irq_wake(i, o) 0

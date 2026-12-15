@@ -87,7 +87,17 @@ struct skb_shared_info {
     struct sk_buff* frag_list;
     struct skb_shared_hwtstamps hwtstamps;
     u32 tskey;
+    unsigned int xdp_frags_size;
     skb_frag_t frags[MAX_SKB_FRAGS];
+};
+/* GSO types (the stack never hands a driver a GSO frame: features say no) */
+enum {
+    SKB_GSO_TCPV4 = 1 << 0, SKB_GSO_DODGY = 1 << 1, SKB_GSO_TCP_ECN = 1 << 2, SKB_GSO_TCP_FIXEDID = 1 << 3,
+    SKB_GSO_TCPV6 = 1 << 4, SKB_GSO_FCOE = 1 << 5, SKB_GSO_GRE = 1 << 6, SKB_GSO_GRE_CSUM = 1 << 7,
+    SKB_GSO_IPXIP4 = 1 << 8, SKB_GSO_IPXIP6 = 1 << 9, SKB_GSO_UDP_TUNNEL = 1 << 10,
+    SKB_GSO_UDP_TUNNEL_CSUM = 1 << 11, SKB_GSO_PARTIAL = 1 << 12, SKB_GSO_TUNNEL_REMCSUM = 1 << 13,
+    SKB_GSO_SCTP = 1 << 14, SKB_GSO_ESP = 1 << 15, SKB_GSO_UDP = 1 << 16, SKB_GSO_UDP_L4 = 1 << 17,
+    SKB_GSO_FRAGLIST = 1 << 18,
 };
 #define SKBTX_HW_TSTAMP (1 << 0)
 #define SKBTX_IN_PROGRESS (1 << 2)
@@ -203,6 +213,11 @@ static inline void* pskb_pull(struct sk_buff* skb, unsigned int len) { return le
 static inline bool pskb_may_pull(struct sk_buff* skb, unsigned int len) { return len <= skb->len; }
 #define skb_header_cloned(skb) 0
 static inline void skb_reserve(struct sk_buff* skb, int len) { skb->data += len; skb->tail += len; }
+static inline struct sk_buff* __netdev_alloc_skb_ip_align(struct net_device* dev, unsigned int length, gfp_t gfp) {
+    struct sk_buff* skb = __netdev_alloc_skb(dev, length + NET_IP_ALIGN, gfp);
+    if (skb) skb_reserve(skb, NET_IP_ALIGN);
+    return skb;
+}
 static inline struct sk_buff* netdev_alloc_skb_ip_align(struct net_device* dev, unsigned int length) {
     struct sk_buff* skb = __netdev_alloc_skb(dev, length + NET_IP_ALIGN, GFP_ATOMIC);
     if (skb) skb_reserve(skb, NET_IP_ALIGN);
@@ -264,6 +279,7 @@ static inline struct tcphdr* tcp_hdr(const struct sk_buff* skb) { return (struct
 static inline struct udphdr* udp_hdr(const struct sk_buff* skb) { return (struct udphdr*)(skb->head + skb->transport_header); }
 static inline unsigned int ip_hdrlen(const struct sk_buff* skb) { return ip_hdr(skb)->ihl * 4; }
 static inline unsigned int tcp_hdrlen(const struct sk_buff* skb) { return tcp_hdr(skb)->doff * 4; }
+static inline unsigned int tcp_optlen(const struct sk_buff* skb) { return (tcp_hdr(skb)->doff - 5) * 4; }
 static inline bool skb_mac_header_was_set(const struct sk_buff* skb) { return skb->mac_header != (u16)~0U; }
 static inline void skb_reset_mac_len(struct sk_buff* skb) { skb->mac_len = skb->network_header - skb->mac_header; }
 #define skb_probe_transport_header(skb) do { } while (0)
@@ -271,6 +287,37 @@ static inline void skb_reset_mac_len(struct sk_buff* skb) { skb->mac_len = skb->
 #define skb_checksum_help(skb) 0
 #define skb_csum_hwoffload_help(skb, f) 0
 #define skb_tx_timestamp(skb) do { } while (0)
+#define skb_defer_rx_timestamp(skb) false
+
+/* Fragments for receive buffers (e1000's): kernel heap blocks, whole in
+ * physical memory (dma_map_single bounces any that are not), and skbs built
+ * on them. The layer keeps skb_shared_info in the sk_buff, so a fragment holds
+ * only data and kfree_skb gives it back with kfree. */
+void* netdev_alloc_frag(unsigned int fragsz);
+#define napi_alloc_frag(fragsz) netdev_alloc_frag(fragsz)
+#define napi_alloc_frag_align(fragsz, align) netdev_alloc_frag(fragsz)
+#define netdev_alloc_frag_align(fragsz, align) netdev_alloc_frag(fragsz)
+void skb_free_frag(void* data);
+struct sk_buff* build_skb(void* data, unsigned int frag_size);
+#define napi_build_skb(data, frag_size) build_skb(data, frag_size)
+#define slab_build_skb(data) build_skb(data, (unsigned int)ksize(data))   /* a kmalloc buffer, as Linux sizes it */
+/* transmit timestamps go nowhere: no socket asks for them */
+#define skb_tstamp_tx(skb, hwtstamps) do { (void)(skb); (void)(hwtstamps); } while (0)
+static inline void skb_fill_page_desc(struct sk_buff* skb, int i, struct page* page, int off, int size) {
+    skb_frag_t* f = &skb_shinfo(skb)->frags[i];
+    f->netmem = page; f->offset = off; f->len = size;
+    skb_shinfo(skb)->nr_frags = i + 1;
+}
+#define __skb_fill_page_desc skb_fill_page_desc
+/* Frames from the kernel's stack are linear: nothing to pull. */
+static inline void* __pskb_pull_tail(struct sk_buff* skb, int delta) {
+    (void)delta;
+    return skb->data_len ? NULL : skb->tail;
+}
+#define netdev_xmit_more() false
+#define vlan_get_protocol(skb) ((skb)->protocol)
+static inline int skb_tcp_all_headers(const struct sk_buff* skb) { return skb_transport_offset(skb) + tcp_hdrlen(skb); }
+#define tcp_v6_gso_csum_prep(skb) do { (void)(skb); } while (0)
 #define skb_record_rx_queue(skb, q) do { } while (0)
 #define skb_get_queue_mapping(skb) ((skb)->queue_mapping)
 #define skb_set_queue_mapping(skb, q) ((skb)->queue_mapping = (q))
@@ -289,9 +336,6 @@ static inline void skb_reset_mac_len(struct sk_buff* skb) { skb->mac_len = skb->
 #define skb_vlan_tag_get_id(skb) ((skb)->vlan_tci & VLAN_VID_MASK)
 #define __vlan_hwaccel_put_tag(skb, proto, tci) do { (skb)->vlan_proto = (proto); (skb)->vlan_tci = (tci); } while (0)
 #define __vlan_hwaccel_clear_tag(skb) ((skb)->vlan_all = 0)
-#define skb_frag_size(f) ((f)->len)
-#define skb_frag_off(f) ((f)->offset)
-#define skb_frag_address(f) NULL
 #define skb_frag_dma_map(dev, f, off, size, dir) DMA_MAPPING_ERROR
 #define skb_walk_frags(skb, iter) for (iter = skb_shinfo(skb)->frag_list; iter; iter = iter->next)
 #define skb_queue_walk(queue, skb) for (skb = (queue)->next; skb != (struct sk_buff*)(queue); skb = skb->next)
@@ -349,6 +393,33 @@ static inline u32 skb_get_hash_raw(const struct sk_buff* skb) { return skb->hash
 __wsum csum_partial(const void* buff, int len, __wsum sum);
 __sum16 ip_compute_csum(const void* buff, int len);
 static inline __sum16 csum_fold(__wsum csum) { u32 sum = (u32)csum; sum = (sum & 0xffff) + (sum >> 16); sum = (sum & 0xffff) + (sum >> 16); return (__sum16)~sum; }
+static inline __sum16 csum_tcpudp_magic(__be32 saddr, __be32 daddr, u32 len, u8 proto, __wsum sum) {
+    u64 s = (u64)(u32)sum + (u32)saddr + (u32)daddr + ((u32)__builtin_bswap16((u16)len) << 0) +
+            ((u32)proto << 8);
+    s = (s & 0xffffffffu) + (s >> 32);
+    s = (s & 0xffffffffu) + (s >> 32);
+    return csum_fold((__wsum)(u32)s);
+}
+static inline __wsum csum_tcpudp_nofold(__be32 saddr, __be32 daddr, u32 len, u8 proto, __wsum sum) {
+    u64 s = (u64)(u32)sum + (u32)saddr + (u32)daddr + __builtin_bswap16((u16)len) + ((u32)proto << 8);
+    s = (s & 0xffffffffu) + (s >> 32);
+    s = (s & 0xffffffffu) + (s >> 32);
+    return (__wsum)(u32)s;
+}
+
+static inline __wsum lkpi_csum_add(__wsum a, __wsum b) {
+    u32 r = (u32)a + (u32)b;
+    return (__wsum)(r + (r < (u32)a));
+}
+#define lkpi_csum_unfold(s) ((__wsum)(u32)(u16)(s))
+static inline void csum_replace_by_diff(__sum16* sum, __wsum diff) {
+    *sum = csum_fold(lkpi_csum_add(diff, (__wsum)~(u32)lkpi_csum_unfold(*sum)));
+}
+#define skb_checksum_start(skb) ((skb)->head + (skb)->csum_start)
+#define skb_csum_is_sctp(skb) ((skb)->csum_not_inet)
+/* the stack sends no encapsulated frames: the inner headers are the outer ones */
+#define skb_inner_network_header(skb) skb_network_header(skb)
+#define eth_p_mpls(type) ((type) == htons(0x8847) || (type) == htons(0x8848))
 
 /* ---- net_device ---------------------------------------------------------- */
 typedef u64 netdev_features_t;
@@ -379,12 +450,29 @@ typedef u64 netdev_features_t;
 #define NETIF_F_ALL_TSO (NETIF_F_TSO | NETIF_F_TSO6)
 #define NETIF_F_CSUM_MASK (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM)
 #define NETIF_F_GSO_SOFTWARE NETIF_F_ALL_TSO
+#define NETIF_F_GSO_MASK (NETIF_F_ALL_TSO | NETIF_F_GSO)
 #define NETIF_F_TSO_ECN 0
 #define NETIF_F_TSO_MANGLEID 0
 #define NETIF_F_GSO_UDP_L4 0
 #define NETIF_F_HW_TC 0
 #define NETIF_F_NETNS_LOCAL 0
 #define NETIF_F_GRO_HW 0
+#define NETIF_F_NTUPLE ((netdev_features_t)1 << 40)
+#define NETIF_F_GSO_PARTIAL 0
+#define NETIF_F_HW_L2FW_DOFFLOAD 0
+#define NETIF_F_GSO_UDP_TUNNEL 0
+#define NETIF_F_GSO_UDP_TUNNEL_CSUM 0
+#define NETIF_F_GSO_GRE 0
+#define NETIF_F_GSO_GRE_CSUM 0
+#define NETIF_F_GSO_IPXIP4 0
+#define NETIF_F_GSO_IPXIP6 0
+#define NETIF_F_SCTP_CRC 0
+#define NETIF_F_FSO 0
+#define NETIF_F_FCOE_CRC 0
+#define NETIF_F_FCOE_MTU 0
+#define NETIF_F_HW_ESP 0
+#define NETIF_F_HW_ESP_TX_CSUM 0
+#define NETIF_F_GSO_ESP 0
 #define IFF_TX_SKB_SHARING (1 << 16)
 #define IFF_LIVE_ADDR_CHANGE (1 << 20)
 #define IFF_UNICAST_FLT (1 << 9)
@@ -458,7 +546,32 @@ struct net_device_ops;
 struct wireless_dev;
 struct net_device_path_ctx;
 struct net_device_path;
-struct ifla_vf_info;
+struct ndmsg;
+struct nlattr;
+struct nlmsghdr;
+struct ifla_vf_stats {
+    u64 rx_packets;
+    u64 tx_packets;
+    u64 rx_bytes;
+    u64 tx_bytes;
+    u64 broadcast;
+    u64 multicast;
+    u64 rx_dropped;
+    u64 tx_dropped;
+};
+struct ifla_vf_info {
+    u32 vf;
+    u8 mac[32];
+    u32 vlan;
+    u32 qos;
+    u32 spoofchk;
+    u32 linkstate;
+    u32 min_tx_rate;
+    u32 max_tx_rate;
+    u32 rss_query_en;
+    u32 trusted;
+    __be16 vlan_proto;
+};
 struct netdev_bpf;
 struct xdp_frame;
 struct neigh_parms;
@@ -466,6 +579,10 @@ struct rtnl_link_ops;
 struct device_type;
 struct net_device {
     char name[IFNAMSIZ];
+    struct phy_device* phydev;   /* phylib */
+    struct sfp_bus* sfp_bus;
+    struct phy_link_topology* link_topo;
+    struct ethtool_netdev_state* ethtool;   /* allocated with the device */
     bool netns_immutable;
     struct netdev_hw_addr_list uc;
     struct netdev_hw_addr_list mc;
@@ -525,9 +642,14 @@ struct net_device {
     int group;
     unsigned int pcpu_stat_type;
     /* the glue's */
+    const struct attribute_group* sysfs_groups[4];
+    const struct udp_tunnel_nic_info* udp_tunnel_nic_info;   /* kept; no tunnels are offered */
+    u32 xdp_features;   /* xdp_features_t: what a driver could do with XDP; nothing asks */   /* no sysfs: kept, never shown */
     struct sk_buff_head lkpi_rxq;
+    struct sk_buff_head lkpi_txq;   /* frames waiting while the driver's queue is stopped (Linux's qdisc) */
     unsigned long lkpi_tx_stopped;
     bool lkpi_registered;
+    bool lkpi_open_deferred;   /* registered during a probe: opened once it returns */
     void* lkpi_glue;
     unsigned char lkpi_dev_addr[MAX_ADDR_LEN];
     size_t lkpi_priv_size;
@@ -558,6 +680,11 @@ struct net_device* alloc_etherdev_mqs(int sizeof_priv, unsigned int txqs, unsign
 void ether_setup(struct net_device* dev);
 void free_netdev(struct net_device* dev);
 int register_netdev(struct net_device* dev);
+/* Probes in progress: an Ethernet device registered meanwhile is opened only
+ * when the probe returns (lkpi_open_deferred_netdevs), since drivers finish
+ * setting up after register_netdev (e100 makes its DMA pool then). */
+extern int lkpi_probe_depth;
+void lkpi_open_deferred_netdevs(void);
 int register_netdevice(struct net_device* dev);
 #define devm_register_netdev(d, n) register_netdev(n)
 void unregister_netdev(struct net_device* dev);
@@ -609,11 +736,84 @@ static inline void wireless_nlevent_flush(void) { }
 #define get_page(p) ((void)(p))
 #define put_page(p) ((void)(p))
 #define page_ref_count(p) 1
+/* 1 is the truth here: a frame whose skb holds page fragments is copied out
+ * when the driver passes it up (deliver in net.c), so its pages are free
+ * again before the driver asks (r8152 reuses its receive buffer then) */
+#define page_count(p) 1
+#define page_ref_inc(p) ((void)(p))
+#define dev_page_is_reusable(p) true
+/* a page a driver kept a reference bias on: freed (its order from the layer's record) */
+unsigned int lkpi_page_order(const void* addr);
+#define __page_frag_cache_drain(p, count) free_pages((unsigned long)page_address(p), lkpi_page_order(page_address(p)))
+#define macvlan_count_rx(vlan, len, success, multicast) do { (void)(vlan); } while (0)
+#define macvlan_accel_priv(dev) ((void*)NULL)
+#define macvlan_supports_dest_filter(dev) ((void)(dev), false)
+#define ndo_dflt_fdb_add(ndm, tb, dev, addr, vid, flags) ((void)(dev), -EOPNOTSUPP)
+#define netif_is_multiqueue(dev) ((dev)->num_tx_queues > 1)
+/* upper devices (bonds, bridges, macvlans): none */
+struct netdev_nested_priv { unsigned char flags; void* data; };
+#define netdev_walk_all_upper_dev_rcu(dev, fn, priv) ((void)(dev), 0)
+/* subordinate channels (macvlan offload): never bound */
+#define netdev_bind_sb_channel_queue(dev, sb, tc, count, offset) ((void)(dev), 0)
+#define netdev_unbind_sb_channel(dev, sb) do { (void)(dev); } while (0)
+#define netdev_set_sb_channel(dev, channel) ((void)(dev), 0)
+/* secondary unicast addresses: never any (no macvlan, no bridge) */
+#define __dev_uc_sync(dev, sync, unsync) ((void)(dev), 0)
+#define __dev_uc_unsync(dev, unsync) do { (void)(dev); } while (0)
+#define page_ref_add(p, n) ((void)(p), (void)(n))
+#define page_ref_sub(p, n) ((void)(p), (void)(n))
+#define page_to_virt(p) page_address(p)
+#define page_is_pfmemalloc(p) false
+#define dev_alloc_pages(order) alloc_pages(GFP_ATOMIC, order)
+#define dev_alloc_page() dev_alloc_pages(0)
+static inline void skb_frag_fill_page_desc(skb_frag_t* f, struct page* page, int off, int size) {
+    f->netmem = page; f->offset = off; f->len = size;
+}
+#define net_prefetch(p) do { (void)(p); } while (0)
+#define net_prefetchw(p) do { (void)(p); } while (0)
+#define skb_metadata_set(skb, len) do { (void)(skb); (void)(len); } while (0)
+#define __skb_incr_checksum_unnecessary(skb) ((skb)->ip_summed = CHECKSUM_UNNECESSARY)
+/* the length of the headers to copy into the head of a paged frame: the
+ * Ethernet header and, for IPv4/IPv6, the network and TCP/UDP headers */
+static inline u32 eth_get_headlen(const struct net_device* dev, const void* data, u32 len) {
+    (void)dev;
+    const u8* p = (const u8*)data;
+    if (len < ETH_HLEN) return len;
+    u16 proto = (u16)(p[12] << 8 | p[13]);
+    u32 off = ETH_HLEN;
+    if (proto == 0x8100 && len >= off + 4) { proto = (u16)(p[16] << 8 | p[17]); off += 4; }
+    u8 l4 = 0;
+    if (proto == 0x0800 && len >= off + 20) {
+        l4 = p[off + 9];
+        off += (p[off] & 15) * 4;
+    } else if (proto == 0x86dd && len >= off + 40) {
+        l4 = p[off + 6];
+        off += 40;
+    } else {
+        return min_t(u32, off, len);
+    }
+    if (l4 == 6 && len >= off + 20) off += (p[off + 12] >> 4) * 4;
+    else if (l4 == 17) off += 8;
+    return min_t(u32, off, len);
+}
+/* traffic classes (mqprio): none are configured */
+#define netdev_set_num_tc(dev, n) ((void)(dev), (void)(n), 0)
+#define netdev_set_tc_queue(dev, tc, count, offset) ((void)(dev), 0)
+#define netdev_reset_tc(dev) do { (void)(dev); } while (0)
+#define netdev_get_prio_tc_map(dev, prio) ((void)(dev), (void)(prio), 0)
+#define netdev_get_num_tc(dev) ((void)(dev), 0)
+#define netdev_set_prio_tc_map(dev, prio, tc) ((void)(dev), 0)
 #define skb_frag_page(f) ((f)->netmem)
 #define skb_frag_size(f) ((f)->len)
 #define skb_frag_off(f) ((f)->offset)
 #define skb_frag_address(f) ((void*)((char*)page_address(skb_frag_page(f)) + skb_frag_off(f)))
 #define skb_frag_size_sub(f, d) ((f)->len -= (d))
+#define skb_frag_size_set(f, s) ((f)->len = (s))
+#define __skb_frag_unref(f, recycle) put_page(skb_frag_page(f))
+#define skb_clear_hash(skb) ((skb)->hash = 0)
+#define skb_copy_hash(to, from) ((to)->hash = (from)->hash)
+#define __vlan_hwaccel_copy_tag(to, from) \
+    do { (to)->vlan_proto = (from)->vlan_proto; (to)->vlan_tci = (from)->vlan_tci; } while (0)
 #define skb_frag_off_add(f, d) ((f)->offset += (d))
 #define skb_has_frag_list(skb) (skb_shinfo(skb)->frag_list != NULL)
 static inline void skb_add_rx_frag(struct sk_buff* skb, int i, struct page* page, int off, int size, unsigned int truesize) {
@@ -657,13 +857,18 @@ static inline void sock_release(struct socket* sock) { (void)sock; }
 #define netdev_lockdep_set_classes(d) do { } while (0)
 #define netdev_txq_bql_enqueue_prefetchw(q) do { } while (0)
 #define netdev_tx_sent_queue(q, b) do { } while (0)
+/* whether to ring the doorbell now: always unless more frames follow */
+#define __netdev_tx_sent_queue(q, b, more) ((void)(q), !(more))
+#define dev_set_threaded(dev, on) 0
 #define netdev_tx_completed_queue(q, p, b) do { } while (0)
 #define netdev_tx_reset_queue(q) do { } while (0)
 #define netdev_sent_queue(d, b) do { } while (0)
 #define netdev_completed_queue(d, p, b) do { } while (0)
 #define netdev_reset_queue(d) do { } while (0)
-#define netif_trans_update(d) do { } while (0)
-#define txq_trans_cond_update(q) do { } while (0)
+/* When the last frame went out, per queue (the tx watchdog's and tulip's). */
+#define netif_trans_update(d) (netdev_get_tx_queue((d), 0)->trans_start = jiffies)
+#define txq_trans_cond_update(q) ((q)->trans_start = jiffies)
+#define txq_trans_update(q) ((q)->trans_start = jiffies)
 #define netif_tx_lock(d) do { } while (0)
 #define netif_tx_unlock(d) do { } while (0)
 #define netif_tx_lock_bh(d) do { } while (0)
@@ -693,6 +898,22 @@ void netif_carrier_off(struct net_device* dev);
 #define netif_dormant_on(d) set_bit(__LINK_STATE_DORMANT, &(d)->state)
 #define netif_dormant_off(d) clear_bit(__LINK_STATE_DORMANT, &(d)->state)
 #define netif_dormant(d) test_bit(__LINK_STATE_DORMANT, &(d)->state)
+#define netif_testing_on(d) set_bit(__LINK_STATE_TESTING, &(d)->state)
+#define netif_testing_off(d) clear_bit(__LINK_STATE_TESTING, &(d)->state)
+#define netif_testing(d) test_bit(__LINK_STATE_TESTING, &(d)->state)
+/* hardware time stamping (phylib's SIOCSHWTSTAMP path) */
+enum hwtstamp_source { HWTSTAMP_SOURCE_NETDEV, HWTSTAMP_SOURCE_PHYLIB };
+struct kernel_hwtstamp_config {
+    int flags;
+    int tx_type;
+    int rx_filter;
+    struct ifreq* ifr;
+    bool copied_to_user;
+    enum hwtstamp_source source;
+};
+struct hwtstamp_config;
+#define hwtstamp_config_to_kernel(k, c) do { (k)->flags = (c)->flags; (k)->tx_type = (c)->tx_type; (k)->rx_filter = (c)->rx_filter; } while (0)
+#define hwtstamp_config_from_kernel(c, k) do { (c)->flags = (k)->flags; (c)->tx_type = (k)->tx_type; (c)->rx_filter = (k)->rx_filter; } while (0)
 #define netif_oper_up(d) (netif_running(d) && netif_carrier_ok(d))
 static inline void netif_start_queue(struct net_device* dev) { dev->lkpi_tx_stopped = 0; }
 static inline void netif_stop_queue(struct net_device* dev) { dev->lkpi_tx_stopped = ~0UL; }
@@ -704,6 +925,14 @@ static inline bool netif_queue_stopped(const struct net_device* dev) { return de
 #define netif_tx_schedule_all(d) do { } while (0)
 static inline struct netdev_queue* netdev_get_tx_queue(const struct net_device* dev, unsigned int index) {
     return &dev->_tx[index < dev->num_tx_queues ? index : 0];
+}
+static inline unsigned long dev_trans_start(struct net_device* dev) {
+    unsigned long last = 0;
+    for (unsigned i = 0; i < (dev->num_tx_queues ? dev->num_tx_queues : 1); i++) {
+        unsigned long t = netdev_get_tx_queue(dev, i)->trans_start;
+        if (t && (!last || (long)(t - last) > 0)) last = t;
+    }
+    return last;
 }
 #define skb_get_tx_queue(dev, skb) netdev_get_tx_queue(dev, skb_get_queue_mapping(skb))
 static inline void netif_tx_stop_queue(struct netdev_queue* q) { set_bit(__QUEUE_STATE_DRV_XOFF, &q->state); q->dev->lkpi_tx_stopped |= 1; }
@@ -721,9 +950,16 @@ static inline bool netif_tx_queue_stopped(const struct netdev_queue* q) { return
 #define netif_subqueue_maybe_stop(dev, idx, get_desc, stop_thrs, start_thrs) ((get_desc) >= (stop_thrs) ? -1 : (netif_stop_subqueue(dev, idx), 0))
 #define netif_subqueue_completed_wake(dev, idx, pkts, bytes, get_desc, start_thrs) \
     ({ if ((get_desc) >= (start_thrs)) netif_wake_subqueue(dev, idx); 1; })
+/* stop the queue; start it again at once if the ring has room meanwhile */
+#define netif_subqueue_try_stop(dev, idx, get_desc, start_thrs) \
+    ({ netif_stop_subqueue(dev, idx); (get_desc) >= (start_thrs) ? (netif_start_subqueue(dev, idx), -1) : 0; })
+#define __netif_txq_completed_wake(txq, pkts, bytes, get_desc, start_thrs, down_cond) \
+    ({ if ((get_desc) >= (start_thrs) && !(down_cond)) netif_tx_wake_queue(txq); 1; })
 #define netif_txq_completed_wake(txq, pkts, bytes, get_desc, start_thrs, down_cond) \
     ({ if ((get_desc) >= (start_thrs)) netif_tx_wake_queue(txq); 1; })
 int netif_rx(struct sk_buff* skb);
+#define NET_RX_SUCCESS 0
+#define NET_RX_DROP 1
 #define netif_rx_ni netif_rx
 #define netif_rx_any_context netif_rx
 #define __netif_rx netif_rx
@@ -756,7 +992,13 @@ static inline bool napi_complete(struct napi_struct* n) { return napi_complete_d
 #define napi_if_scheduled_mark_missed(n) false
 #define napi_is_scheduled(n) ((n)->scheduled)
 #define napi_get_frags(n) NULL
-#define dev_get_tstats64(d, s) do { } while (0)
+/* GRO over page fragments (e1000's jumbo frames): napi_get_frags never gives
+ * an skb, so the drivers never get here with one. */
+#define napi_gro_frags(n) GRO_CONSUMED
+#define napi_free_frags(n) do { } while (0)
+/* usbnet's per-CPU counters are dev->stats here (dev_sw_netstats_*_add) */
+void dev_get_tstats64(struct net_device* dev, struct rtnl_link_stats64* s);
+int dev_set_mac_address(struct net_device* dev, struct sockaddr* sa, struct netlink_ext_ack* extack);
 #define dev_fetch_sw_netstats(s, t) do { } while (0)
 #define dev_sw_netstats_rx_add(d, len) do { (d)->stats.rx_packets++; (d)->stats.rx_bytes += (len); } while (0)
 #define dev_sw_netstats_tx_add(d, p, len) do { (d)->stats.tx_packets += (p); (d)->stats.tx_bytes += (len); } while (0)
@@ -817,6 +1059,9 @@ void lkpi_netdev_stats_to_stats64(struct rtnl_link_stats64* stats64, const struc
     do { if (netif_msg_##type(priv)) netdev_##level(dev, fmt, ##args); } while (0)
 #define netif_emerg(priv, type, dev, fmt, args...) netif_level(emerg, priv, type, dev, fmt, ##args)
 #define netif_err(priv, type, dev, fmt, args...) netif_level(err, priv, type, dev, fmt, ##args)
+#define netif_crit(priv, type, dev, fmt, args...) netif_level(crit, priv, type, dev, fmt, ##args)
+#define netif_alert(priv, type, dev, fmt, args...) netif_level(alert, priv, type, dev, fmt, ##args)
+#define netif_emerg(priv, type, dev, fmt, args...) netif_level(emerg, priv, type, dev, fmt, ##args)
 #define netif_warn(priv, type, dev, fmt, args...) netif_level(warn, priv, type, dev, fmt, ##args)
 #define netif_notice(priv, type, dev, fmt, args...) netif_level(notice, priv, type, dev, fmt, ##args)
 #define netif_info(priv, type, dev, fmt, args...) netif_level(info, priv, type, dev, fmt, ##args)
@@ -874,6 +1119,17 @@ struct net_device_ops {
     int (*ndo_set_vf_spoofchk)(struct net_device* dev, int vf, bool setting);
     int (*ndo_get_vf_config)(struct net_device* dev, int vf, struct ifla_vf_info* ivf);
     int (*ndo_set_vf_link_state)(struct net_device* dev, int vf, int link_state);
+    int (*ndo_set_vf_rss_query_en)(struct net_device* dev, int vf, bool setting);
+    int (*ndo_set_vf_trust)(struct net_device* dev, int vf, bool setting);
+    int (*ndo_get_vf_stats)(struct net_device* dev, int vf, struct ifla_vf_stats* vf_stats);
+    /* bridges and macvlan offload: never called (there are none) */
+    int (*ndo_fdb_add)(struct ndmsg* ndm, struct nlattr* tb[], struct net_device* dev, const unsigned char* addr,
+                       u16 vid, u16 flags, struct netlink_ext_ack* extack);
+    int (*ndo_bridge_setlink)(struct net_device* dev, struct nlmsghdr* nlh, u16 flags, struct netlink_ext_ack* extack);
+    int (*ndo_bridge_getlink)(struct sk_buff* skb, u32 pid, u32 seq, struct net_device* dev, u32 filter_mask,
+                              int nlflags);
+    void* (*ndo_dfwd_add_station)(struct net_device* pdev, struct net_device* dev);
+    void (*ndo_dfwd_del_station)(struct net_device* pdev, void* priv);
     int (*ndo_setup_tc)(struct net_device* dev, enum tc_setup_type type, void* type_data);
     netdev_features_t (*ndo_fix_features)(struct net_device* dev, netdev_features_t features);
     int (*ndo_set_features)(struct net_device* dev, netdev_features_t features);
@@ -934,6 +1190,45 @@ u8 bitrev8(u8 x);
 #define of_get_ethdev_address(n, d) (-ENODEV)
 
 /* ---- ethtool (the kernel half) ------------------------------------------------ */
+#define __ETHTOOL_DECLARE_LINK_MODE_MASK(name) DECLARE_BITMAP(name, __ETHTOOL_LINK_MODE_MASK_NBITS)
+/* the net_device's ethtool state (Linux allocates it with the device) */
+struct ethtool_netdev_state {
+    unsigned wol_enabled : 1;
+    unsigned module_fw_flash_in_progress : 1;
+};
+struct ethtool_link_ext_stats { u64 link_down_events; };
+struct ethtool_eth_phy_stats {
+    enum ethtool_mac_stats_src src;
+    struct { u64 SymbolErrorDuringCarrier; } stats;
+};
+struct ethtool_phy_stats { u64 rx_packets, rx_bytes, rx_errors, tx_packets, tx_bytes, tx_errors; };
+/* phylib's operations for ethtool (statistics, cable tests): kept, unused. */
+struct phy_device;
+struct phy_tdr_config;
+struct phy_plca_cfg;
+struct phy_plca_status;
+struct ethtool_phy_ops {
+    int (*get_sset_count)(struct phy_device* dev);
+    int (*get_strings)(struct phy_device* dev, u8* data);
+    int (*get_stats)(struct phy_device* dev, struct ethtool_stats* stats, u64* data);
+    int (*get_plca_cfg)(struct phy_device* dev, struct phy_plca_cfg* plca_cfg);
+    int (*set_plca_cfg)(struct phy_device* dev, const struct phy_plca_cfg* plca_cfg, struct netlink_ext_ack* extack);
+    int (*get_plca_status)(struct phy_device* dev, struct phy_plca_status* plca_st);
+    int (*start_cable_test)(struct phy_device* phydev, struct netlink_ext_ack* extack);
+    int (*start_cable_test_tdr)(struct phy_device* phydev, struct netlink_ext_ack* extack,
+                                const struct phy_tdr_config* config);
+};
+extern const struct ethtool_phy_ops* lkpi_ethtool_phy_ops;
+static inline void ethtool_set_ethtool_phy_ops(const struct ethtool_phy_ops* ops) { lkpi_ethtool_phy_ops = ops; }
+struct ethtool_keee {
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(supported);
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(advertised);
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(lp_advertised);
+    u32 tx_lpi_timer;
+    bool tx_lpi_enabled;
+    bool eee_active;
+    bool eee_enabled;
+};
 struct ethtool_link_ksettings {
     struct ethtool_link_settings base;
     struct {
@@ -951,17 +1246,65 @@ bool ethtool_convert_link_mode_to_legacy_u32(u32* legacy_u32, const unsigned lon
 void ethtool_convert_legacy_u32_to_link_mode(unsigned long* dst, u32 legacy_u32);
 #define ethtool_op_get_link lkpi_ethtool_op_get_link
 u32 lkpi_ethtool_op_get_link(struct net_device* dev);
-int ethtool_op_get_ts_info(struct net_device* dev, void* info);
+struct kernel_ethtool_ts_info;
+int ethtool_op_get_ts_info(struct net_device* dev, struct kernel_ethtool_ts_info* info);
 #define ethtool_sprintf(data, fmt, ...) do { snprintf((char*)*(data), ETH_GSTRING_LEN, fmt, ##__VA_ARGS__); *(data) += ETH_GSTRING_LEN; } while (0)
 #define ethtool_puts(data, str) ethtool_sprintf(data, "%s", str)
-#define ETHTOOL_COALESCE_USECS (1 << 0)
-#define ETHTOOL_COALESCE_MAX_FRAMES (1 << 1)
-#define ETHTOOL_COALESCE_RX_USECS (1 << 0)
-#define ETHTOOL_COALESCE_TX_USECS (1 << 10)
+/* include/linux/ethtool.h's supported_coalesce_params bits */
+#define ETHTOOL_COALESCE_RX_USECS BIT(0)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES BIT(1)
+#define ETHTOOL_COALESCE_RX_USECS_IRQ BIT(2)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES_IRQ BIT(3)
+#define ETHTOOL_COALESCE_TX_USECS BIT(4)
+#define ETHTOOL_COALESCE_TX_MAX_FRAMES BIT(5)
+#define ETHTOOL_COALESCE_TX_USECS_IRQ BIT(6)
+#define ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ BIT(7)
+#define ETHTOOL_COALESCE_STATS_BLOCK_USECS BIT(8)
+#define ETHTOOL_COALESCE_USE_ADAPTIVE_RX BIT(9)
+#define ETHTOOL_COALESCE_USE_ADAPTIVE_TX BIT(10)
+#define ETHTOOL_COALESCE_PKT_RATE_LOW BIT(11)
+#define ETHTOOL_COALESCE_RX_USECS_LOW BIT(12)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES_LOW BIT(13)
+#define ETHTOOL_COALESCE_TX_USECS_LOW BIT(14)
+#define ETHTOOL_COALESCE_TX_MAX_FRAMES_LOW BIT(15)
+#define ETHTOOL_COALESCE_PKT_RATE_HIGH BIT(16)
+#define ETHTOOL_COALESCE_RX_USECS_HIGH BIT(17)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES_HIGH BIT(18)
+#define ETHTOOL_COALESCE_TX_USECS_HIGH BIT(19)
+#define ETHTOOL_COALESCE_TX_MAX_FRAMES_HIGH BIT(20)
+#define ETHTOOL_COALESCE_RATE_SAMPLE_INTERVAL BIT(21)
+#define ETHTOOL_COALESCE_USE_CQE_RX BIT(22)
+#define ETHTOOL_COALESCE_USE_CQE_TX BIT(23)
+#define ETHTOOL_COALESCE_USECS (ETHTOOL_COALESCE_RX_USECS | ETHTOOL_COALESCE_TX_USECS)
+#define ETHTOOL_COALESCE_MAX_FRAMES (ETHTOOL_COALESCE_RX_MAX_FRAMES | ETHTOOL_COALESCE_TX_MAX_FRAMES)
+#define ETHTOOL_COALESCE_USECS_IRQ (ETHTOOL_COALESCE_RX_USECS_IRQ | ETHTOOL_COALESCE_TX_USECS_IRQ)
+#define ETHTOOL_COALESCE_MAX_FRAMES_IRQ (ETHTOOL_COALESCE_RX_MAX_FRAMES_IRQ | ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ)
+#define ETHTOOL_COALESCE_USE_ADAPTIVE (ETHTOOL_COALESCE_USE_ADAPTIVE_RX | ETHTOOL_COALESCE_USE_ADAPTIVE_TX)
+/* RSS hash functions (include/linux/ethtool.h) */
+enum { ETH_RSS_HASH_TOP_BIT, ETH_RSS_HASH_XOR_BIT, ETH_RSS_HASH_CRC32_BIT, ETH_RSS_HASH_FUNCS_COUNT };
+#define ETH_RSS_HASH_TOP BIT(ETH_RSS_HASH_TOP_BIT)
+#define ETH_RSS_HASH_XOR BIT(ETH_RSS_HASH_XOR_BIT)
+#define ETH_RSS_HASH_CRC32 BIT(ETH_RSS_HASH_CRC32_BIT)
+#define ETH_RSS_HASH_UNKNOWN 0
+#define ETH_RSS_HASH_NO_CHANGE 0
 struct kernel_ethtool_ringparam { u32 rx_buf_len; u8 tcp_data_split; u8 tx_push; u8 rx_push; u32 cqe_size; u32 tx_push_buf_len; u32 tx_push_buf_max_len; };
 struct kernel_ethtool_coalesce { u8 use_cqe_mode_tx; u8 use_cqe_mode_rx; u32 tx_aggr_max_bytes; u32 tx_aggr_max_frames; u32 tx_aggr_time_usecs; };
 struct kernel_ethtool_ts_info { u32 cmd; u32 so_timestamping; int phc_index; u32 tx_types; u32 rx_filters; };
 enum ethtool_phys_id_state { ETHTOOL_ID_INACTIVE, ETHTOOL_ID_ACTIVE, ETHTOOL_ID_ON, ETHTOOL_ID_OFF };
+struct ethtool_rxfh_param {
+    u8 hfunc;
+    u32 indir_size;
+    u32* indir;
+    u32 key_size;
+    u8* key;
+    u32 rss_context;
+    u8 rss_delete;
+    u8 input_xfrm;
+};
+struct ethtool_pause_stats {
+    enum ethtool_mac_stats_src src;
+    struct_group(stats, u64 tx_pause_frames; u64 rx_pause_frames;);
+};
 struct ethtool_ops {
     u32 cap_link_lanes_supported : 1;
     u32 supported_coalesce_params;
@@ -1005,98 +1348,31 @@ struct ethtool_ops {
     int (*get_ts_info)(struct net_device*, struct kernel_ethtool_ts_info*);
     int (*get_module_info)(struct net_device*, struct ethtool_modinfo*);
     int (*get_module_eeprom)(struct net_device*, struct ethtool_eeprom*, u8*);
-    int (*get_eee)(struct net_device*, void*);
-    int (*set_eee)(struct net_device*, void*);
+    int (*get_eee)(struct net_device*, struct ethtool_keee*);
+    int (*set_eee)(struct net_device*, struct ethtool_keee*);
     int (*get_tunable)(struct net_device*, const struct ethtool_tunable*, void*);
     int (*set_tunable)(struct net_device*, const struct ethtool_tunable*, const void*);
+    int (*get_phy_tunable)(struct net_device*, const struct ethtool_tunable*, void*);
+    int (*set_phy_tunable)(struct net_device*, const struct ethtool_tunable*, const void*);
+    void (*get_pause_stats)(struct net_device*, struct ethtool_pause_stats*);
     int (*get_link_ksettings)(struct net_device*, struct ethtool_link_ksettings*);
     int (*set_link_ksettings)(struct net_device*, const struct ethtool_link_ksettings*);
     int (*get_fecparam)(struct net_device*, struct ethtool_fecparam*);
     int (*set_fecparam)(struct net_device*, struct ethtool_fecparam*);
     void (*get_ethtool_phy_stats)(struct net_device*, struct ethtool_stats*, u64*);
+    u32 (*get_rxfh_key_size)(struct net_device*);
+    u32 (*get_rxfh_indir_size)(struct net_device*);
+    int (*get_rxfh)(struct net_device*, struct ethtool_rxfh_param*);
+    int (*set_rxfh)(struct net_device*, struct ethtool_rxfh_param*, struct netlink_ext_ack*);
 };
+static inline u32 ethtool_rxfh_indir_default(u32 index, u32 n_rx_rings) { return index % n_rx_rings; }
 
-/* ---- MII (drivers/net/mii.c's interface) ------------------------------------------ */
-struct mii_if_info {
-    int phy_id;
-    int advertising;
-    int phy_id_mask;
-    int reg_num_mask;
-    unsigned int full_duplex : 1;
-    unsigned int force_media : 1;
-    unsigned int supports_gmii : 1;
-    struct net_device* dev;
-    int (*mdio_read)(struct net_device* dev, int phy_id, int location);
-    void (*mdio_write)(struct net_device* dev, int phy_id, int location, int val);
-};
-static inline struct mii_ioctl_data* if_mii(struct ifreq* rq) { return (struct mii_ioctl_data*)&rq->ifr_ifru; }
-int mii_link_ok(struct mii_if_info* mii);
-int mii_nway_restart(struct mii_if_info* mii);
-void mii_ethtool_gset(struct mii_if_info* mii, struct ethtool_cmd* ecmd);
-void mii_ethtool_get_link_ksettings(struct mii_if_info* mii, struct ethtool_link_ksettings* cmd);
-int mii_ethtool_sset(struct mii_if_info* mii, struct ethtool_cmd* ecmd);
-int mii_ethtool_set_link_ksettings(struct mii_if_info* mii, const struct ethtool_link_ksettings* cmd);
-int mii_check_gmii_support(struct mii_if_info* mii);
-void mii_check_link(struct mii_if_info* mii);
-unsigned int mii_check_media(struct mii_if_info* mii, unsigned int ok_to_print, unsigned int init_media);
-int generic_mii_ioctl(struct mii_if_info* mii_if, struct mii_ioctl_data* mii_data, int cmd, unsigned int* duplex_changed);
-static inline unsigned int mii_nway_result(unsigned int negotiated) {
-    if (negotiated & LPA_100FULL) return LPA_100FULL;
-    if (negotiated & LPA_100BASE4) return LPA_100BASE4;
-    if (negotiated & LPA_100HALF) return LPA_100HALF;
-    if (negotiated & LPA_10FULL) return LPA_10FULL;
-    return LPA_10HALF;
-}
-static inline unsigned int mii_duplex(unsigned int duplex_lock, unsigned int negotiated) {
-    return duplex_lock ? 1 : (mii_nway_result(negotiated) & LPA_DUPLEX) ? 1 : 0;
-}
-static inline u32 ethtool_adv_to_mii_adv_t(u32 ethadv) {
-    u32 r = 0;
-    if (ethadv & ADVERTISED_10baseT_Half) r |= ADVERTISE_10HALF;
-    if (ethadv & ADVERTISED_10baseT_Full) r |= ADVERTISE_10FULL;
-    if (ethadv & ADVERTISED_100baseT_Half) r |= ADVERTISE_100HALF;
-    if (ethadv & ADVERTISED_100baseT_Full) r |= ADVERTISE_100FULL;
-    if (ethadv & ADVERTISED_Pause) r |= ADVERTISE_PAUSE_CAP;
-    if (ethadv & ADVERTISED_Asym_Pause) r |= ADVERTISE_PAUSE_ASYM;
-    return r;
-}
-static inline u32 mii_adv_to_ethtool_adv_t(u32 adv) {
-    u32 r = 0;
-    if (adv & ADVERTISE_10HALF) r |= ADVERTISED_10baseT_Half;
-    if (adv & ADVERTISE_10FULL) r |= ADVERTISED_10baseT_Full;
-    if (adv & ADVERTISE_100HALF) r |= ADVERTISED_100baseT_Half;
-    if (adv & ADVERTISE_100FULL) r |= ADVERTISED_100baseT_Full;
-    if (adv & ADVERTISE_PAUSE_CAP) r |= ADVERTISED_Pause;
-    if (adv & ADVERTISE_PAUSE_ASYM) r |= ADVERTISED_Asym_Pause;
-    return r;
-}
-static inline u32 ethtool_adv_to_mii_ctrl1000_t(u32 ethadv) {
-    u32 r = 0;
-    if (ethadv & ADVERTISED_1000baseT_Half) r |= ADVERTISE_1000HALF;
-    if (ethadv & ADVERTISED_1000baseT_Full) r |= ADVERTISE_1000FULL;
-    return r;
-}
-static inline u32 mii_ctrl1000_to_ethtool_adv_t(u32 adv) {
-    u32 r = 0;
-    if (adv & ADVERTISE_1000HALF) r |= ADVERTISED_1000baseT_Half;
-    if (adv & ADVERTISE_1000FULL) r |= ADVERTISED_1000baseT_Full;
-    return r;
-}
-static inline u32 mii_lpa_to_ethtool_lpa_t(u32 lpa) { u32 r = 0; if (lpa & LPA_LPACK) r |= ADVERTISED_Autoneg; return r | mii_adv_to_ethtool_adv_t(lpa); }
-static inline u32 mii_stat1000_to_ethtool_lpa_t(u32 lpa) {
-    u32 r = 0;
-    if (lpa & LPA_1000HALF) r |= ADVERTISED_1000baseT_Half;
-    if (lpa & LPA_1000FULL) r |= ADVERTISED_1000baseT_Full;
-    return r;
-}
-static inline u8 mii_resolve_flowctrl_fdx(u16 lcladv, u16 rmtadv) {
-    u8 cap = 0;
-    if (lcladv & rmtadv & ADVERTISE_PAUSE_CAP) cap = 3;
-    else if (lcladv & rmtadv & ADVERTISE_PAUSE_ASYM) { if (lcladv & ADVERTISE_PAUSE_CAP) cap = 2; else if (rmtadv & ADVERTISE_PAUSE_CAP) cap = 1; }
-    return cap;
-}
-#define FLOW_CTRL_TX 0x01
-#define FLOW_CTRL_RX 0x02
+/* ---- MII: Linux's own kernel header (mii_if_info, the mii.c interface and
+ * the MII <-> link-mode conversions phylib uses); mii.c is the layer's. */
+#include <real/linux/mii.h>
+
+/* a MAC from the firmware (device tree, platform data): none, the driver reads its own */
+#define eth_platform_get_mac_address(dev, mac) ((void)(dev), (void)(mac), -ENODEV)
 
 /* netdev_ioctl-style helpers some drivers call */
 static inline int dev_eth_ioctl_lkpi(void) { return -EOPNOTSUPP; }

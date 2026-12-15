@@ -22,7 +22,6 @@ static int protocol_of(struct sock* sk) {
     return sk == lkpi_rtnl_marker ? NETLINK_ROUTE : NETLINK_GENERIC;
 }
 
-void do_trace_netlink_extack(const char* msg) { (void)msg; }
 
 /* ---- af_netlink's part --------------------------------------------------------- */
 struct nlmsghdr* __nlmsg_put(struct sk_buff* skb, u32 portid, u32 seq, int type, int len, int flags) {

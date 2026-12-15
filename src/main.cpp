@@ -1520,6 +1520,9 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
                     }
                 }
                 ModuleLoader::loadBootModules("/System/Drivers");
+                // USB Ethernet adapters no module took go to the built-in
+                // CDC-ECM driver now, before network-manager asks for a NIC.
+                usbmod::settle();
                 Debug::initializeKernelSymbols();
                 // graphics-compositor takes over the framebuffer, so login starts it after authentication.
                 BootSplash::progress(800);

@@ -1,3 +1,4 @@
+#include <drivers/usb/xhci.hpp>
 #include <drivers/modules/module_loader.hpp>
 
 #include <common/krandom.hpp>
@@ -279,6 +280,9 @@ public:
     const char* name() const override { return ops->name; }
     const char* ifName() const override { return ifname[0] ? ifname : nullptr; }
     int probePriority() const override { return ops->probePriority; }
+    int ethtool(void* buffer, size_t capacity) override {
+        return IDRV_NET_HAS(ops, ethtool) && ops->ethtool ? ops->ethtool(context, buffer, capacity) : -95;
+    }
 
     const IdrvNetOps* ops = nullptr;
     void* context = nullptr;
@@ -468,6 +472,15 @@ const IdrvKernelApi kApi = {
     apiNetlinkMulticast,
     apiNetifRegister,
     apiNetRegisterInterface,
+    usbmod::registerDriver,
+    usbmod::control,
+    usbmod::setConfiguration,
+    usbmod::setInterface,
+    usbmod::submit,
+    usbmod::cancel,
+    usbmod::clearHalt,
+    usbmod::reap,
+    usbmod::release,
 };
 
 // ---- Loading -------------------------------------------------------------
@@ -664,7 +677,8 @@ int ModuleLoader::loadFromMemory(const void* data, size_t size, const char* sour
             ++matching;
         }
     }
-    if (matching == 0 && requireDevice) {
+    const bool usbDriver = (module->flags & IDRV_MODULE_USB) != 0;
+    if (matching == 0 && requireDevice && !usbDriver) {
         PMM::FreeFrames(base, pages);
         return IDRV_ENODEV;   // nothing for it here: not an error
     }
@@ -729,7 +743,7 @@ int ModuleLoader::loadFromMemory(const void* data, size_t size, const char* sour
     apiLog(": ");
     logDec(loaded.devices);
     apiLog(loaded.devices == 1 ? " device\n" : " devices\n");
-    return loaded.devices > 0 || !requireDevice ? IDRV_OK : IDRV_ENODEV;
+    return loaded.devices > 0 || !requireDevice || usbDriver ? IDRV_OK : IDRV_ENODEV;
 }
 
 int ModuleLoader::loadFile(const char* path, bool requireDevice, bool atBoot) {
