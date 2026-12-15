@@ -69,6 +69,34 @@ enum class NativeCall : uint64_t {
   ProcessOpen = 1056,      // (pid) -> Process handle (Control when the caller may end it)
   PtyCreate = 1057,        // (uint64_t[2] out: master, slave)
   PtyControl = 1058,       // (master, op 1 size | 2 foreground | 3 hang up | 4 number, a, b)
+  // The native C library (plans/native-toolchain.md step 1): what its fds and
+  // terminals need of a file-like handle, by typed operation (HandleCtl), and
+  // what a posix-child spawn left the new program (StartupInfoOp).
+  HandleControl = 1059,    // (handle, HandleCtl, a, b)
+  StartupInfo = 1060,      // (StartupInfoOp, a, b)
+};
+
+enum HandleCtl : uint64_t {
+  HandleCtlDuplicate = 1,       // -> a new handle to the same open file
+  HandleCtlDuplicateInto = 2,   // (a = the handle to replace, 0-2 for the standard slots) -> it
+  HandleCtlGetFlags = 3,        // -> O_* status flags (O_NONBLOCK, O_APPEND, the access mode)
+  HandleCtlSetFlags = 4,        // (a = O_NONBLOCK | O_APPEND)
+  HandleCtlGetNoInherit = 5,    // -> 1 when a spawn leaves it behind (FD_CLOEXEC)
+  HandleCtlSetNoInherit = 6,    // (a = 0 or 1)
+  HandleCtlLock = 7,            // (a = F_GETLK/F_SETLK/F_SETLKW/F_OFD_*, b = struct flock*), or a = 0 flock(b)
+  HandleCtlTermGet = 8,         // (a = struct termios*)
+  HandleCtlTermSet = 9,         // (a = 0 now | 1 drain | 2 flush, b = const struct termios*)
+  HandleCtlSizeGet = 10,        // (a = struct winsize*)
+  HandleCtlSizeSet = 11,        // (a = const struct winsize*)
+  HandleCtlReadable = 12,       // (a = int*): bytes ready to read
+  HandleCtlPtyNumber = 13,      // (a = unsigned*): a PTY master's number
+  HandleCtlPtyUnlock = 14,      // (a = int*)
+  HandleCtlPipeSize = 15,       // -> a pipe's capacity
+};
+
+enum StartupInfoOp : uint64_t {
+  StartupFdTable = 1,     // (long* table, count) -> entries: fd -> handle, as a posix-child spawn left them
+  StartupDirectory = 2,   // (char* buffer, size) -> length: the directory it was started in
 };
 
 struct AbiInfo {

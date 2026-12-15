@@ -96,7 +96,12 @@ void reportBadEnvironment(uint64_t vectorPtr, int count, const char** values) {
     }
 }
 
+// Set when copyStringVectorFromUser fails because the vector is too long
+// (E2BIG, as Linux: rustc then passes its linker arguments in a file).
+bool gVectorTooBig = false;
+
 bool copyStringVectorFromUser(uint64_t vectorPtr, int* outCount, const char*** outValues) {
+    gVectorTooBig = false;
     if (!outCount || !outValues) {
         return false;
     }
@@ -125,6 +130,7 @@ bool copyStringVectorFromUser(uint64_t vectorPtr, int* outCount, const char*** o
             break;
         }
         if (++count > kMaxCount) {
+            gVectorTooBig = true;
             Console::get().drawText("[PROC] exec refused: too many argv/envp entries\n");
             return false;
         }
@@ -164,6 +170,7 @@ bool copyStringVectorFromUser(uint64_t vectorPtr, int* outCount, const char*** o
             }
         }
         if (!item) {
+            gVectorTooBig = first != '\0';   // readable but over the limit (or out of memory)
             Console::get().drawText("[PROC] exec refused: an argv/envp string over 128 KiB or unreadable\n");
             for (int j = 0; j < i; j++) delete[] values[j];
             delete[] values;
@@ -789,14 +796,14 @@ Process* Abi::loadProgram(uint64_t path, uint64_t argv, uint64_t envp, uint64_t*
     int argc = 0;
     const char** kernelArgv = nullptr;
     if (!copyStringVectorFromUser(argv, &argc, &kernelArgv)) {
-        *error = syscall_error(SysErrInvalid);
+        *error = syscall_error(gVectorTooBig ? SysErrArgListTooLong : SysErrInvalid);
         return nullptr;
     }
     int envc = 0;
     const char** kernelEnvp = nullptr;
     if (envp && !copyStringVectorFromUser(envp, &envc, &kernelEnvp)) {
         freeStringVector(kernelArgv, argc);
-        *error = syscall_error(SysErrInvalid);
+        *error = syscall_error(gVectorTooBig ? SysErrArgListTooLong : SysErrInvalid);
         return nullptr;
     }
     // With the kernel's address space, as sys_spawn explains.

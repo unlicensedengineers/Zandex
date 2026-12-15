@@ -1,15 +1,16 @@
 --- a/options/posix/generic/spawn.cpp
 +++ b/options/posix/generic/spawn.cpp
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,9 @@
  #include <stdlib.h>
  #include <signal.h>
  #include <sys/wait.h>
 +#include <sys/stat.h>
++#include <stdio.h>
 +#include <string.h>
  
  #include <bits/ensure.h>
  #include <mlibc/debug.hpp>
-@@ -187,10 +189,209 @@
+@@ -187,10 +190,226 @@
  	_exit(127);
  }
  
@@ -144,12 +145,18 @@
 +	return ec;
 +}
 +
++/* Why the fast path declined, for the message when fork cannot run either
++ * (native Zandex programs have no fork). */
++static __thread const char *fast_why;
++
 +static int fast_spawn(pid_t *res, const char *path, const posix_spawn_file_actions_t *fa,
 +		const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
++	fast_why = "the kernel's spawn is not there";
 +	if(!__instantos_spawn || !__instantos_fd_top)
 +		return ENOSYS;
 +	const short supported = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
 +		POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_USEVFORK;
++	fast_why = "an attribute flag it does not take";
 +	if(attr->__flags & ~supported)
 +		return ENOSYS;
 +	/* The kernel's child starts with no signal blocked and every
@@ -159,9 +166,19 @@
 +		mask = attr->__mask;
 +	else
 +		pthread_sigmask(SIG_BLOCK, nullptr, &mask);
-+	for(int i = 1; i < NSIG; i++)
-+		if(sigismember(&mask, i) == 1)
++	/* The C library's own signals (SIGCANCEL is blocked while cancellation
++	 * is disabled) mean nothing to the new program. */
++	for(int i = 1; i < NSIG; i++) {
++		if(i >= 32 && i < 35)
++			continue;
++		if(sigismember(&mask, i) == 1) {
++			static __thread char why[40];
++			snprintf(why, sizeof why, "signal %d is blocked", i);
++			fast_why = why;
 +			return ENOSYS;
++		}
++	}
++	fast_why = "an ignored signal";
 +	for(int i = 1; i < NSIG; i++) {
 +		if(i >= 32 && i < 35)
 +			continue;   /* the C library's own */
@@ -171,6 +188,7 @@
 +		if(sigaction(i, nullptr, &sa) == 0 && sa.sa_handler == SIG_IGN)
 +			return ENOSYS;
 +	}
++	fast_why = "a file action, a closed fd 0-2, too many fds or a refused spawn";
 +	if(!envp)
 +		envp = environ;
 +	if(!attr->__fn || strchr(path, '/'))
@@ -219,3 +237,14 @@
  	pid_t pid;
  	int ec = 0, cs;
  	struct args args;
+@@ -233,7 +452,9 @@
+ 		else
+ 			waitpid(pid, nullptr, 0);
+ 	} else {
+-		ec = -pid;
++		ec = errno;   /* it was -pid, which made every failed fork EPERM */
++		if(ec == ENOSYS && fast_why)
++			fprintf(stderr, "posix_spawn %s: no fork here, and the direct spawn declined: %s\n", path, fast_why);
+ 	}
+ 
+ 	close(args.p[0]);

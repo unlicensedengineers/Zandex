@@ -891,6 +891,17 @@ void Scheduler::schedule() {
     }
 
     SchedLock::lock();
+    if (current() && current() != idle() && current()->getState() == ProcessState::Terminated &&
+        current()->queuedIn >= 0) {
+        // A dead process must never be picked again: a wake that queued it
+        // before it died left it in a ready queue, getNextProcess chose it,
+        // and sys_exit returned to the program (a native rustc ran past
+        // exit() into the next function and jumped to its stack).
+        static int logged = 0;
+        if (logged++ < 8)
+            Cereal::get().write("[sched] a terminated process was still queued; dropped\n");
+        removeFromReadyQueue(current());
+    }
     if (current() && current() != idle() && current()->getState() == ProcessState::Running) {
         // Still runnable: put it back in the ready queue.
         current()->setState(ProcessState::Ready);

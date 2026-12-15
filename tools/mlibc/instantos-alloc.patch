@@ -1,0 +1,16 @@
+diff --git a/options/internal/generic/allocator.cpp b/options/internal/generic/allocator.cpp
+index fea71e7c..28b5cfee 100644
+--- a/options/internal/generic/allocator.cpp
++++ b/options/internal/generic/allocator.cpp
+@@ -28,7 +28,10 @@ MemoryAllocator &getAllocator() {
+ 
+ uintptr_t VirtualAllocator::map(size_t length) {
+ 	void *ptr;
+-	__ensure(!mlibc::sysdep<AnonAllocate>(length, &ptr));
++	// No memory for it: frigg's pool returns null, so malloc fails with ENOMEM
++	// (Rust's try_reserve expects that) instead of the process aborting.
++	if (mlibc::sysdep<AnonAllocate>(length, &ptr))
++		return 0;
+ 	return (uintptr_t)ptr;
+ }
+ 

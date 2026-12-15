@@ -98,6 +98,10 @@ constexpr int kTcpKeepIdle = 4;
 constexpr int kTcpKeepInterval = 5;
 constexpr int kTcpKeepCount = 6;
 constexpr int kTcpInfoOption = 11;
+constexpr int kTcpDeferAccept = 9;
+constexpr int kTcpQuickAck = 12;
+constexpr int kIpProtoIp = 0;                      // IPPROTO_IP options
+constexpr int kIpTtl = 2;
 
 // A contiguous run of unacknowledged outbound bytes (or a SYN/FIN control
 // segment).  Retained until the peer ACKs past it so it can be retransmitted.
@@ -129,6 +133,9 @@ struct SocketObject {
     int sendBufferSize;
     bool reuseAddress;
     bool keepAlive;
+    uint8_t ipTtl;             // IP_TTL, 64 unless set
+    bool tcpQuickAck;          // TCP_QUICKACK, kept for getsockopt
+    int tcpDeferAccept;        // TCP_DEFER_ACCEPT seconds, kept for getsockopt
     bool oobInline;
     bool broadcast;
     bool lingerEnabled;
@@ -444,7 +451,17 @@ bool socketAddressConflicts(const SocketObject* socket, const uint8_t* address, 
         if (socketAddressPort(other->localAddress, other->localAddressLength) != port) {
             continue;
         }
-        if (!socket->reuseAddress || !other->reuseAddress) {
+        // Different specific addresses never overlap (127.0.0.1 and the
+        // interface's address may share a port); 0.0.0.0 overlaps everything.
+        const uint32_t ip = socketAddressIp(address, length);
+        const uint32_t otherIp = socketAddressIp(other->localAddress, other->localAddressLength);
+        if (ip != 0 && otherIp != 0 && ip != otherIp) {
+            continue;
+        }
+        // As Linux: SO_REUSEADDR on both lets a port be bound again, except
+        // where a listener holds it (std's TcpListener sets it, and expects
+        // a second listener on the same port to fail).
+        if (!socket->reuseAddress || !other->reuseAddress || other->listening) {
             return true;
         }
     }
@@ -685,6 +702,7 @@ void socketSetNonBlocking(void* object, bool nonBlocking) {
     }
 }
 
+uint8_t netSetOutgoingTtl(uint8_t ttl);   // net.cpp: the TTL of what goes out next; returns the old one
 uint64_t netSendUdpDatagram(uint16_t srcPort, const uint8_t* dstAddress, uint64_t dstAddressLength, uint64_t buffer, uint64_t length,
                             uint32_t srcIpNetworkOrder);
 bool netSendIcmpMessage(uint32_t dstIpNetworkOrder, const uint8_t* message, uint64_t length);
@@ -804,7 +822,8 @@ uint64_t sendDatagram(SocketObject* socket, const uint8_t* destination, uint64_t
         : nullptr;
     if (!target) {
         // A socket bound to an interface's address sends by that interface.
-        return netSendUdpDatagram(
+        const uint8_t ttl = netSetOutgoingTtl(socket->ipTtl);
+        const uint64_t sent = netSendUdpDatagram(
             socketAddressPort(socket->localAddress, socket->localAddressLength),
             destination,
             destinationLength,
@@ -812,6 +831,8 @@ uint64_t sendDatagram(SocketObject* socket, const uint8_t* destination, uint64_t
             length,
             socketAddressIp(socket->localAddress, socket->localAddressLength)
         );
+        netSetOutgoingTtl(ttl);
+        return sent;
     }
     return enqueueDatagram(target, socket, buffer, length);
 }
@@ -972,6 +993,13 @@ uint64_t Syscall::sys_bind(uint64_t socketHandle, uint64_t address, uint64_t add
     }
     if (socketAddressFamily(copiedAddress) != socket->domain) {
         return syscall_error(SysErrAddressFamilyNotSupported);
+    }
+    // Only this machine's addresses can be bound: any, loopback (127/8), a
+    // multicast group or the interface's.
+    if (const uint32_t ip = socketAddressIp(copiedAddress, copiedLength);
+        ip != 0 && (ip & 0xff) != 127 && ((ip & 0xff) < 224 || (ip & 0xff) > 239) &&
+        ip != netLocalAddressNetworkOrder()) {
+        return syscall_error(SysErrAddressNotAvailable);
     }
     if (socketAddressPort(copiedAddress, copiedLength) == 0 &&
         !allocateEphemeralPort(socket, copiedAddress, copiedLength)) {
@@ -1146,6 +1174,24 @@ uint64_t Syscall::sys_listen(uint64_t socketHandle, uint64_t backlog) {
     }
     if (socket->type != kSockStream || socket->connected || backlog > 4096) {
         return syscall_error(SysErrOperationNotSupported);
+    }
+    // Two sockets bound to one port with SO_REUSEADDR: only one may listen.
+    if (!socket->listening && socket->bound) {
+        socket->listening = true;
+        for (SocketObject* other = gSockets; other; other = other->next) {
+            if (other == socket || !other->listening || other->domain != socket->domain ||
+                other->type != socket->type ||
+                socketAddressPort(other->localAddress, other->localAddressLength) !=
+                    socketAddressPort(socket->localAddress, socket->localAddressLength)) {
+                continue;
+            }
+            const uint32_t ip = socketAddressIp(socket->localAddress, socket->localAddressLength);
+            const uint32_t otherIp = socketAddressIp(other->localAddress, other->localAddressLength);
+            if (ip == 0 || otherIp == 0 || ip == otherIp) {
+                socket->listening = false;
+                return syscall_error(SysErrAddressInUse);
+            }
+        }
     }
     socket->listenBacklog = backlog == 0 ? 1 : static_cast<int>(backlog);
     socket->listening = true;
@@ -1679,9 +1725,11 @@ void tcpTransmit(SocketObject* socket, uint32_t seq, uint8_t flags, const uint8_
         socket->tcpAnnouncedRight = socket->tcpRecvNext + (static_cast<uint32_t>(window) << socket->tcpRecvScale);
         socket->tcpAnnounced = true;
     }
+    const uint8_t ttl = netSetOutgoingTtl(socket->ipTtl);
     netTransmitTcpSegment(
         tcpLocalPort(socket), socket->peerAddress, socket->peerAddressLength,
         seq, socket->tcpRecvNext, flags, window, data, length, syn ? &options : nullptr);
+    netSetOutgoingTtl(ttl);
     if ((flags & kTcpAck) != 0) {
         socket->tcpAckPending = 0;
         socket->tcpAckDeadline = 0;
@@ -2864,6 +2912,10 @@ uint64_t Syscall::sys_getsockopt(
             case kTcpMaxSeg:
                 return copyIntOptionToUser(static_cast<int>(socket->remoteTcp ? socket->tcpSendMss : kTcpMss),
                                            optionValue, optionLength);
+            case kTcpQuickAck:
+                return copyIntOptionToUser(socket->tcpQuickAck ? 1 : 0, optionValue, optionLength);
+            case kTcpDeferAccept:
+                return copyIntOptionToUser(socket->tcpDeferAccept, optionValue, optionLength);
             case kTcpInfoOption: {
                 uint32_t length = 0;
                 if (!copyFromUser(&length, optionLength, sizeof(length))) {
@@ -2883,6 +2935,9 @@ uint64_t Syscall::sys_getsockopt(
             default:
                 return syscall_error(SysErrProtoOpt);
         }
+    }
+    if (level == kIpProtoIp && optionName == kIpTtl) {
+        return copyIntOptionToUser(socket->ipTtl ? socket->ipTtl : 64, optionValue, optionLength);
     }
     if (level != kSolSocket) {
         return syscall_error(SysErrProtoOpt);
@@ -2967,6 +3022,20 @@ uint64_t Syscall::sys_setsockopt(
                 }
                 socket->tcpNoDelay = value != 0;
                 return 0;
+            // Kept for getsockopt: ACKs already go out at once while a
+            // connection starts, and accept() hands over connections at once.
+            case kTcpQuickAck:
+                if (!copyIntOptionFromUser(optionValue, optionLength, &value)) {
+                    return syscall_error(SysErrInvalid);
+                }
+                socket->tcpQuickAck = value != 0;
+                return 0;
+            case kTcpDeferAccept:
+                if (!copyIntOptionFromUser(optionValue, optionLength, &value)) {
+                    return syscall_error(SysErrInvalid);
+                }
+                socket->tcpDeferAccept = value < 0 ? 0 : value;
+                return 0;
             // Accepted and not acted on: segments always go out at once, and
             // there are no keepalive probes yet.
             case kTcpMaxSeg:
@@ -2980,6 +3049,13 @@ uint64_t Syscall::sys_setsockopt(
             default:
                 return syscall_error(SysErrProtoOpt);
         }
+    }
+    if (level == kIpProtoIp && optionName == kIpTtl) {
+        if (!copyIntOptionFromUser(optionValue, optionLength, &value) || value < -1 || value == 0 || value > 255) {
+            return syscall_error(SysErrInvalid);
+        }
+        socket->ipTtl = static_cast<uint8_t>(value == -1 ? 64 : value);   // -1: the default
+        return 0;
     }
     if (level != kSolSocket) {
         return syscall_error(SysErrProtoOpt);

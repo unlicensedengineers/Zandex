@@ -75,6 +75,16 @@ struct Chunk {
     HandleEntry* rights;
     uint32_t rightsCount;
     Chunk* next;
+    uint8_t from[kAddressMax];   // records: the sender's name (0 long: unnamed)
+    uint8_t fromLength;
+    Ucred cred;                  // who sent it (SCM_CREDENTIALS)
+};
+
+// A name to send to (sendto on a datagram socket).
+struct Name {
+    char key[kPathMax + 1];
+    uint64_t keyLength;
+    bool abstract;
 };
 
 } // namespace
@@ -108,6 +118,14 @@ struct UnixSocket {
     uint64_t receiveTimeoutMs;
     uint64_t sendTimeoutMs;
     UnixSocket* nextBound;
+    // A datagram socket connect()ed to a name: sends without an address go
+    // there, looked up at each send (gone: ECONNREFUSED, as Linux).
+    bool dgramConnected;
+    char connectKey[kPathMax + 1];
+    uint64_t connectKeyLength;
+    bool connectAbstract;
+    uint8_t connectAddress[kAddressMax];
+    uint64_t connectAddressLength;
 };
 
 namespace {
@@ -218,7 +236,7 @@ UnixSocket* newSocket(int type) {
 Ucred credOf(Process* process) {
     Ucred cred {};
     if (process) {
-        cred.pid = static_cast<int32_t>(process->getPID());
+        cred.pid = static_cast<int32_t>(process->getGroupPID());   // the process, as getpid()
         cred.uid = process->getUID();
         cred.gid = process->getGID();
     }
@@ -425,8 +443,14 @@ uint64_t queueRoom(const UnixSocket* target) {
 // Sends `length` bytes (and the handles, which go with the first byte). A
 // stream may send part when the peer's queue is short of room (at least one
 // byte once it has any); a record goes whole or waits.
+uint64_t sendDatagramTo(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64_t flags,
+                        HandleEntry* rights, uint32_t rightsCount, const Name* to);
+
 uint64_t sendCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64_t flags,
-                    HandleEntry* rights, uint32_t rightsCount) {
+                    HandleEntry* rights, uint32_t rightsCount, const Name* to = nullptr) {
+    if (socket->type == kSockDgram && (to || !socket->connected)) {
+        return sendDatagramTo(socket, buffer, length, flags, rights, rightsCount, to);
+    }
     auto fail = [&](uint64_t error) {
         if (rights) {
             releaseRights(rights, rightsCount);
@@ -472,6 +496,11 @@ uint64_t sendCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
             chunk->length = n;
             chunk->rights = rights;
             chunk->rightsCount = rightsCount;
+            chunk->cred = credOf(Scheduler::get().getCurrentProcess());
+            if (isRecordType(socket)) {
+                memcpy(chunk->from, socket->address, socket->addressLength);
+                chunk->fromLength = static_cast<uint8_t>(socket->addressLength);
+            }
             if (peer->rxTail) {
                 peer->rxTail->next = chunk;
             } else {
@@ -524,7 +553,87 @@ struct RecvResult {
     uint64_t bytes;
     uint32_t handleCount;
     uint32_t flags;
+    uint8_t from[kAddressMax];
+    uint64_t fromLength;     // 0: unnamed (or a stream)
+    Ucred cred;
+    bool hasCred;            // cred is the (first) sender's
 };
+
+// A datagram to a bound socket by name, or to the name connect() gave. The
+// record goes whole or waits for room.
+uint64_t sendDatagramTo(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64_t flags,
+                        HandleEntry* rights, uint32_t rightsCount, const Name* to) {
+    auto fail = [&](uint64_t error) {
+        if (rights) {
+            releaseRights(rights, rightsCount);
+        }
+        return error;
+    };
+    if (length > kQueueCapacity) {
+        return fail(syscall_error(SysErrMessageSize));
+    }
+    const bool nonBlocking = socket->nonBlocking || (flags & kMsgDontWait) != 0;
+    const uint64_t until = deadline(socket->sendTimeoutMs);
+    for (;;) {
+        if (socket->writeShut) {
+            return fail(syscall_error(SysErrBrokenPipe));
+        }
+        UnixSocket* target = nullptr;
+        if (to) {
+            target = findBound(to->key, to->keyLength, to->abstract);
+            if (!target) {
+                return fail(syscall_error(to->abstract ? SysErrConnectionRefused : SysErrNoEntry));
+            }
+        } else if (socket->dgramConnected) {
+            target = findBound(socket->connectKey, socket->connectKeyLength, socket->connectAbstract);
+            if (!target) {
+                return fail(syscall_error(SysErrConnectionRefused));
+            }
+        } else {
+            return fail(syscall_error(SysErrNotConnected));
+        }
+        if (target->type != kSockDgram) {
+            return fail(syscall_error(SysErrWrongProtocolType));
+        }
+        if (queueRoom(target) >= length) {
+            auto* chunk = new Chunk {};
+            uint8_t* data = new uint8_t[length ? length : 1];
+            if (!chunk || !data) {
+                delete chunk;
+                delete[] data;
+                return fail(syscall_error(SysErrNoMemory));
+            }
+            if (length != 0 && !Syscall::copyFromUser(data, buffer, static_cast<size_t>(length))) {
+                delete chunk;
+                delete[] data;
+                return fail(syscall_error(SysErrInvalid));
+            }
+            chunk->data = data;
+            chunk->length = length;
+            chunk->rights = rights;
+            chunk->rightsCount = rightsCount;
+            memcpy(chunk->from, socket->address, socket->addressLength);
+            chunk->fromLength = static_cast<uint8_t>(socket->addressLength);
+            chunk->cred = credOf(Scheduler::get().getCurrentProcess());
+            if (target->rxTail) {
+                target->rxTail->next = chunk;
+            } else {
+                target->rxHead = chunk;
+            }
+            target->rxTail = chunk;
+            target->rxBytes += length;
+            Scheduler::get().wakeChannel(target);
+            return length;
+        }
+        if (nonBlocking) {
+            return fail(syscall_error(SysErrAgain));
+        }
+        const uint64_t waited = waitForEvent(socket, until);
+        if (waited != 0) {
+            return fail(waited);
+        }
+    }
+}
 
 uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64_t flags,
                     uint64_t* handlesOut, uint32_t handleCapacity, RecvResult* result) {
@@ -532,7 +641,7 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
     if (socket->listening) {
         return syscall_error(SysErrNotConnected);
     }
-    if (!socket->connected) {
+    if (!socket->connected && socket->type != kSockDgram) {
         return syscall_error(SysErrNotConnected);
     }
     const bool nonBlocking = socket->nonBlocking || (flags & kMsgDontWait) != 0;
@@ -552,6 +661,10 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
                 if (chunk->length > length) {
                     result->flags |= kSocketMsgTrunc;
                 }
+                memcpy(result->from, chunk->from, chunk->fromLength);
+                result->fromLength = chunk->fromLength;
+                result->cred = chunk->cred;
+                result->hasCred = true;
                 if (peek) {
                     result->bytes = n;
                     return 0;
@@ -567,9 +680,13 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
                 if (!socket->rxHead) {
                     socket->rxTail = nullptr;
                 }
+                const bool wasFull = socket->rxBytes + 1 > kQueueCapacity / 2;
                 socket->rxBytes -= chunk->length;
                 freeChunk(chunk);
                 Scheduler::get().wakeChannel(socket, socket->peer);   // room for its sender
+                if (wasFull && !socket->peer && socket->type == kSockDgram) {
+                    wakeAll();   // senders by name wait on their own sockets
+                }
                 result->bytes = n;
                 return 0;
             }
@@ -588,6 +705,10 @@ uint64_t recvCommon(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64
                         result->flags |= kSocketMsgCtrunc;
                     }
                     tookRights = true;
+                }
+                if (!result->hasCred) {
+                    result->cred = chunk->cred;
+                    result->hasCred = true;
                 }
                 const uint64_t available = chunk->length - chunk->offset;
                 const uint64_t n = available < length - copied ? available : length - copied;
@@ -674,10 +795,6 @@ uint64_t create(int type, int protocol) {
         return syscall_error(SysErrInvalid);
     }
     if (protocol != 0) {
-        return syscall_error(SysErrProtocolNotSupported);
-    }
-    if (base == kSockDgram) {
-        // Unconnected datagrams (bind + sendto) are not there yet; socketpair has them.
         return syscall_error(SysErrProtocolNotSupported);
     }
     UnixSocket* socket = newSocket(base);
@@ -797,6 +914,25 @@ uint64_t connect(UnixSocket* socket, uint64_t address, uint64_t length) {
     if (uint64_t e = parseAddress(address, length, raw, &rawLength, key, &keyLength, &abstract); e != 0) {
         return e;
     }
+    if (socket->type == kSockDgram) {
+        // A default destination (and Linux's only-from-it filter, which is
+        // not kept here); connecting again replaces it.
+        UnixSocket* target = findBound(key, keyLength, abstract);
+        if (!target) {
+            return syscall_error(abstract ? SysErrConnectionRefused : SysErrNoEntry);
+        }
+        if (target->type != kSockDgram) {
+            return syscall_error(SysErrWrongProtocolType);
+        }
+        memcpy(socket->connectKey, key, keyLength);
+        socket->connectKey[keyLength] = '\0';
+        socket->connectKeyLength = keyLength;
+        socket->connectAbstract = abstract;
+        memcpy(socket->connectAddress, target->address, target->addressLength);
+        socket->connectAddressLength = target->addressLength;
+        socket->dgramConnected = true;
+        return 0;
+    }
     const uint64_t until = deadline(socket->sendTimeoutMs);
     for (;;) {
         UnixSocket* listener = findBound(key, keyLength, abstract);
@@ -894,23 +1030,55 @@ uint64_t recv(UnixSocket* socket, uint64_t buffer, uint64_t length, uint64_t fla
     return e != 0 ? e : result.bytes;
 }
 
+// The message, with its name fields when the caller says it has them.
+bool readMessage(uint64_t messagePtr, SocketMessage* message) {
+    *message = {};
+    if (!Syscall::copyFromUser(message, messagePtr, kSocketMessageBaseSize)) {
+        return false;
+    }
+    if ((message->flags & kSocketMsgHasName) == 0) {
+        return true;
+    }
+    return Syscall::copyFromUser(&message->name, messagePtr + kSocketMessageBaseSize,
+                                 sizeof(SocketMessage) - kSocketMessageBaseSize);
+}
+
 uint64_t sendMsg(UnixSocket* socket, uint64_t messagePtr, uint64_t flags) {
     SocketMessage message {};
-    if (!Syscall::copyFromUser(&message, messagePtr, sizeof(message))) {
+    if (!readMessage(messagePtr, &message)) {
         return syscall_error(SysErrInvalid);
+    }
+    Name to {};
+    // Rust passes a name pointer with length 0 for "no name".
+    const bool named = (message.flags & kSocketMsgHasName) != 0 && message.name != 0 && message.nameLength != 0;
+    if (named) {
+        uint8_t raw[kAddressMax];
+        uint64_t rawLength = 0;
+        if (uint64_t e = parseAddress(message.name, message.nameLength, raw, &rawLength,
+                                      to.key, &to.keyLength, &to.abstract); e != 0) {
+            return e;
+        }
+        if (socket->type != kSockDgram) {
+            // A stream or seqpacket socket ignores the name once connected (Linux).
+            if (!socket->connected) {
+                return syscall_error(SysErrOperationNotSupported);
+            }
+        }
     }
     HandleEntry* rights = nullptr;
     if (uint64_t e = collectRights(message.handles, message.handleCount, &rights); e != 0) {
         return e;
     }
-    return sendCommon(socket, message.buffer, message.length, flags, rights, message.handleCount);
+    return sendCommon(socket, message.buffer, message.length, flags, rights, message.handleCount,
+                      named && socket->type == kSockDgram ? &to : nullptr);
 }
 
 uint64_t recvMsg(UnixSocket* socket, uint64_t messagePtr, uint64_t flags) {
     SocketMessage message {};
-    if (!Syscall::copyFromUser(&message, messagePtr, sizeof(message))) {
+    if (!readMessage(messagePtr, &message)) {
         return syscall_error(SysErrInvalid);
     }
+    const bool hasName = (message.flags & kSocketMsgHasName) != 0;
     uint32_t capacity = message.handleCount;
     if (capacity > kSocketMaxRights) {
         capacity = kSocketMaxRights;
@@ -930,9 +1098,29 @@ uint64_t recvMsg(UnixSocket* socket, uint64_t messagePtr, uint64_t flags) {
     }
     message.handleCount = result.handleCount;
     message.flags = result.flags;
+    if (hasName) {
+        // Datagrams: the sender's name, or an unnamed one's family alone;
+        // connected streams report none.
+        uint8_t unnamed[2] = {kAfUnix, 0};
+        const uint8_t* from = result.fromLength ? result.from : unnamed;
+        const uint64_t fromLength = result.fromLength ? result.fromLength
+                                    : (isRecordType(socket) && socket->type == kSockDgram ? 2 : 0);
+        const uint64_t n = message.nameLength < fromLength ? message.nameLength : fromLength;
+        if (message.name != 0 && n != 0 && !Syscall::copyToUser(message.name, from, static_cast<size_t>(n))) {
+            delete[] handles;
+            return syscall_error(SysErrInvalid);
+        }
+        message.nameLength = message.name ? static_cast<uint32_t>(fromLength) : 0;
+        message.credValid = socket->passCred && result.hasCred ? 1 : 0;
+        if (message.credValid) {
+            message.credPid = result.cred.pid;
+            message.credUid = result.cred.uid;
+            message.credGid = result.cred.gid;
+        }
+    }
     if ((result.handleCount != 0 &&
          !Syscall::copyToUser(message.handles, handles, result.handleCount * sizeof(uint64_t))) ||
-        !Syscall::copyToUser(messagePtr, &message, sizeof(message))) {
+        !Syscall::copyToUser(messagePtr, &message, hasName ? sizeof(message) : kSocketMessageBaseSize)) {
         delete[] handles;
         return syscall_error(SysErrInvalid);   // the handles stay installed, as on Linux
     }
@@ -944,7 +1132,7 @@ uint64_t shutdown(UnixSocket* socket, uint64_t how) {
     if (how > 2) {
         return syscall_error(SysErrInvalid);
     }
-    if (!socket->connected) {
+    if (!socket->connected && socket->type != kSockDgram) {
         return syscall_error(SysErrNotConnected);
     }
     if (how == 0 || how == 2) {
@@ -1037,7 +1225,7 @@ uint64_t setsockopt(UnixSocket* socket, uint64_t level, uint64_t option, uint64_
         if (length < sizeof(on) || !Syscall::copyFromUser(&on, value, sizeof(on))) {
             return syscall_error(SysErrInvalid);
         }
-        socket->passCred = on != 0;   // recorded; SCM_CREDENTIALS are not sent yet
+        socket->passCred = on != 0;   // received messages then carry SCM_CREDENTIALS
         return 0;
     }
     case kSoSendBuffer:
@@ -1053,6 +1241,9 @@ uint64_t getsockname(UnixSocket* socket, uint64_t address, uint64_t lengthPtr) {
 }
 
 uint64_t getpeername(UnixSocket* socket, uint64_t address, uint64_t lengthPtr) {
+    if (socket->dgramConnected && !socket->connected) {
+        return copyAddressOut(socket->connectAddress, socket->connectAddressLength, address, lengthPtr);
+    }
     if (!socket->connected || !socket->peer) {
         return syscall_error(SysErrNotConnected);
     }
@@ -1090,6 +1281,9 @@ int16_t poll(void* object, int16_t events) {
         revents |= kPollRdHup;
     }
     if (socket->connected && socket->peer && !socket->writeShut && queueRoom(socket->peer) > 0) {
+        revents |= kPollOut;
+    }
+    if (socket->type == kSockDgram && !socket->connected && !socket->writeShut) {
         revents |= kPollOut;
     }
     if (socket->connected && !socket->peer) {

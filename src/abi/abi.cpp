@@ -7,6 +7,7 @@
 #include <abi/dir.hpp>
 #include <time/tsc_timer.hpp>
 #include <cpu/process/process.hpp>
+#include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/syscall.hpp>
 #include <graphics/console.hpp>
 
@@ -54,7 +55,66 @@ const char* posixOnlyName(uint64_t number) {
 
 uint32_t gLinesLeft = 200;   // per boot
 
+// Linux's numbers, which the kernel's fcntl and ioctl take.
+constexpr uint64_t kFGetFd = 1, kFSetFd = 2, kFGetFl = 3, kFSetFl = 4, kFGetPipeSz = 1032;
+constexpr uint64_t kFlockMagic = 0x494f4c4b;
+constexpr uint64_t kTcgets = 0x5401, kTcsets = 0x5402, kTcsetsw = 0x5403, kTcsetsf = 0x5404;
+constexpr uint64_t kTiocgwinsz = 0x5413, kTiocswinsz = 0x5414, kFionread = 0x541B;
+constexpr uint64_t kTiocgptn = 0x80045430, kTiocsptlck = 0x40045431;
+
 } // namespace
+} // namespace Abi
+
+using namespace Abi;
+
+// What the native C library's fds need of a file-like handle, as typed
+// operations: the posix fcntl/ioctl/dup stay refused to native programs, and
+// these are the parts of them that make sense on a handle. A friend of
+// Syscall, so it reaches the sys_* calls.
+struct NativeLibcCalls {
+static uint64_t handleControl(uint64_t handle, uint64_t op, uint64_t a, uint64_t b) {
+  Syscall& s = Syscall::get();
+  switch (op) {
+    case HandleCtlDuplicate: return s.sys_dup(handle);
+    case HandleCtlDuplicateInto: return s.sys_dup2(handle, a);
+    case HandleCtlGetFlags: return s.sys_fcntl(handle, kFGetFl, 0);
+    case HandleCtlSetFlags: return s.sys_fcntl(handle, kFSetFl, a);
+    case HandleCtlGetNoInherit: return s.sys_fcntl(handle, kFGetFd, 0);
+    case HandleCtlSetNoInherit: return s.sys_fcntl(handle, kFSetFd, a ? 1 : 0);
+    case HandleCtlLock:
+      if (a == 0) return s.sys_fcntl(handle, kFlockMagic, b);
+      if ((a >= 5 && a <= 7) || (a >= 36 && a <= 38)) return s.sys_fcntl(handle, a, b);
+      return syscall_error(SysErrInvalid);
+    case HandleCtlTermGet: return s.sys_ioctl(handle, kTcgets, a);
+    case HandleCtlTermSet:
+      if (a > 2) return syscall_error(SysErrInvalid);
+      return s.sys_ioctl(handle, a == 0 ? kTcsets : a == 1 ? kTcsetsw : kTcsetsf, b);
+    case HandleCtlSizeGet: return s.sys_ioctl(handle, kTiocgwinsz, a);
+    case HandleCtlSizeSet: return s.sys_ioctl(handle, kTiocswinsz, a);
+    case HandleCtlReadable: return s.sys_ioctl(handle, kFionread, a);
+    case HandleCtlPtyNumber: return s.sys_ioctl(handle, kTiocgptn, a);
+    case HandleCtlPtyUnlock: return s.sys_ioctl(handle, kTiocsptlck, a);
+    case HandleCtlPipeSize: return s.sys_fcntl(handle, kFGetPipeSz, 0);
+  }
+  return syscall_error(SysErrInvalid);
+}
+
+static uint64_t startupInfo(uint64_t op, uint64_t a, uint64_t b) {
+  Syscall& s = Syscall::get();
+  switch (op) {
+    case StartupFdTable: return s.sys_fdtable_fetch(a, b);
+    case StartupDirectory: {
+      const uint64_t r = s.sys_getcwd(a, b);
+      if (r > static_cast<uint64_t>(-4096)) return r;
+      Process* p = Scheduler::get().getCurrentProcess();
+      return p ? strlen(p->getCwd()) : 0;
+    }
+  }
+  return syscall_error(SysErrInvalid);
+}
+};
+
+namespace Abi {
 
 const char* kindName(Kind kind) {
   return kind == KindNative ? "native" : kind == KindLinux ? "linux" : "posix";
@@ -170,6 +230,8 @@ uint64_t handleNative(Process* process, uint64_t number, uint64_t a1, uint64_t a
     case NativeCall::ProcessOpen: return processOpen(a1);
     case NativeCall::PtyCreate: return Syscall::get().abiPty(0, a1, 0, 0);
     case NativeCall::PtyControl: return a2 == 0 ? syscall_error(SysErrInvalid) : Syscall::get().abiPty(a2, a1, a3, a4);
+    case NativeCall::HandleControl: return NativeLibcCalls::handleControl(a1, a2, a3, a4);
+    case NativeCall::StartupInfo: return NativeLibcCalls::startupInfo(a1, a2, a3);
   }
   return syscall_error(SysErrNoSys);
 }

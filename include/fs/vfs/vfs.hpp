@@ -201,7 +201,7 @@ public:
     int chmod(FileDescriptor* fd, uint32_t mode);
     int chmod(const char* path, uint32_t mode);
     int utime(FileDescriptor* fd, uint64_t atime, uint64_t mtime);
-    int utime(const char* path, uint64_t atime, uint64_t mtime);
+    int utime(const char* path, uint64_t atime, uint64_t mtime, bool follow = true);   // follow=false: a symlink's own
     int stat(const char* path, FileStats* stats);
     int lstat(const char* path, FileStats* stats);
     int statfs(const char* path, FsStats* stats);

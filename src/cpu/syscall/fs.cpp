@@ -1815,7 +1815,21 @@ uint64_t Syscall::sys_mkdir(uint64_t path, uint64_t mode) {
     }
 
     int result = VFS::get().mkdir(pathname, mode);
-    return result == 0 ? 0 : syscall_error(SysErrNoEntry);
+    if (result == 0) {
+        return 0;
+    }
+    // Another thread may have made it since the check above (create_dir_all
+    // from several threads at once): that is EEXIST, not ENOENT.
+    if (VFS::get().stat(pathname, &stats) == 0) {
+        return syscall_error(SysErrExists);
+    }
+    if (result == -static_cast<int>(SysErrReadOnly)) {
+        return syscall_error(SysErrReadOnly);
+    }
+    Cereal::get().write("[vfs] mkdir failed with its parent there: ");
+    Cereal::get().write(pathname);
+    Cereal::get().write("\n");
+    return syscall_error(SysErrNoEntry);
 }
 
 uint64_t Syscall::sys_rmdir(uint64_t path) {
@@ -2971,6 +2985,50 @@ uint64_t Syscall::sys_rename(uint64_t oldPath, uint64_t newPath) {
         return syscall_error(SysErrNotDirectory);
     }
 
+    // POSIX's cases, the same on every file system: the names are the same
+    // file (nothing to do), a directory into itself, and replacing what is
+    // there only with its own kind, a directory only when it is empty.
+    FileStats from {};
+    if (VFS::get().lstat(oldPathname, &from) != 0) {
+        return syscall_error(SysErrNoEntry);
+    }
+    const bool fromDir = from.type == FileType::Directory;
+    if (fromDir) {
+        const size_t n = strlen(oldPathname);
+        if (strncmp(newPathname, oldPathname, n) == 0 && newPathname[n] == '/') {
+            return syscall_error(SysErrInvalid);
+        }
+    }
+    FileStats to {};
+    if (VFS::get().lstat(newPathname, &to) == 0) {
+        if (to.dev == from.dev && to.inode == from.inode) {
+            return 0;
+        }
+        const bool toDir = to.type == FileType::Directory;
+        if (fromDir && !toDir) {
+            return syscall_error(SysErrNotDirectory);
+        }
+        if (!fromDir && toDir) {
+            return syscall_error(SysErrIsDirectory);
+        }
+        if (toDir) {
+            DirEntry entries[4] {};
+            uint64_t readCount = 0;
+            if (VFS::get().readdir(newPathname, entries, 4, &readCount) == 0) {
+                for (uint64_t i = 0; i < readCount; ++i) {
+                    if (!dirEntryIsDotOrDotDot(entries[i])) {
+                        return syscall_error(SysErrNotEmpty);
+                    }
+                }
+            }
+            // An empty directory gives way (file systems' rename ops replace
+            // files only).
+            if (VFS::get().rmdir(newPathname) != 0) {
+                return syscall_error(SysErrNotEmpty);
+            }
+        }
+    }
+
     if (VFS::get().rename(oldPathname, newPathname) == 0) {
         return 0;
     }
@@ -3184,8 +3242,10 @@ uint64_t Syscall::sys_chmod(uint64_t target, uint64_t mode, uint64_t byHandle) {
     return VFS::get().chmod(pathname, static_cast<uint32_t>(mode)) == 0 ? 0 : missingPathError(pathname);
 }
 
+// byHandle: 1 = target is a handle; 2 = a path whose last symlink is not
+// followed (utimensat's AT_SYMLINK_NOFOLLOW); 0 = a path.
 uint64_t Syscall::sys_utime(uint64_t target, uint64_t atime, uint64_t mtime, uint64_t byHandle) {
-    if (byHandle) {
+    if (byHandle == 1) {
         Process* current = Scheduler::get().getCurrentProcess();
         if (!current) {
             return syscall_error(SysErrInvalid);
@@ -3218,7 +3278,7 @@ uint64_t Syscall::sys_utime(uint64_t target, uint64_t atime, uint64_t mtime, uin
     if (readOnlyNode(pathname)) {
         return syscall_error(SysErrReadOnly);
     }
-    return VFS::get().utime(pathname, atime, mtime) == 0 ? 0 : missingPathError(pathname);
+    return VFS::get().utime(pathname, atime, mtime, byHandle != 2) == 0 ? 0 : missingPathError(pathname);
 }
 
 uint64_t Syscall::sys_seek(uint64_t handle, uint64_t offset, uint64_t whence) {

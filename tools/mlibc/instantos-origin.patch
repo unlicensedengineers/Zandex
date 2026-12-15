@@ -1,0 +1,22 @@
+--- a/options/rtld/generic/linker.cpp
++++ b/options/rtld/generic/linker.cpp
+@@ -817,7 +817,8 @@
+ 			if(dynamic->d_un.d_val & DF_BIND_NOW)
+ 				object->eagerBinding = true;
+ 
+-			auto ignored = DF_BIND_NOW | DF_SYMBOLIC | DF_STATIC_TLS;
++			// DF_ORIGIN (1): $ORIGIN is expanded in every object's paths anyway.
++			auto ignored = DF_BIND_NOW | DF_SYMBOLIC | DF_STATIC_TLS | 0x1;
+ #ifdef __riscv
+ 			// Work around https://sourceware.org/bugzilla/show_bug.cgi?id=24673.
+ 			ignored |= DF_TEXTREL;
+@@ -836,7 +837,8 @@
+ 			// The DF_1_PIE flag is informational only. It is used by e.g file(1).
+ 			// The DF_1_NODELETE flag has a similar effect to RTLD_NODELETE, both of which we
+ 			// ignore because we don't implement dlclose().
+-			if(dynamic->d_un.d_val & ~(DF_1_NOW | DF_1_PIE | DF_1_NODELETE))
++			// DF_1_ORIGIN (0x80): $ORIGIN is expanded in every object's paths anyway.
++			if(dynamic->d_un.d_val & ~(DF_1_NOW | DF_1_PIE | DF_1_NODELETE | 0x80))
+ 				mlibc::infoLogger() << "\e[31mrtld: DT_FLAGS_1(" << frg::hex_fmt{dynamic->d_un.d_val}
+ 						<< ") is not implemented correctly!\e[39m"
+ 						<< frg::endlog;

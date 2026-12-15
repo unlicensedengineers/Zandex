@@ -1021,10 +1021,10 @@ int VFS::utime(FileDescriptor* fd, uint64_t atime, uint64_t mtime) {
     return node->ops->utime(node, atime, mtime);
 }
 
-int VFS::utime(const char* path, uint64_t atime, uint64_t mtime) {
+int VFS::utime(const char* path, uint64_t atime, uint64_t mtime, bool follow) {
     if (!initialized) return -1;
 
-    VNode* node = resolvePath(path, nullptr);
+    VNode* node = resolvePath(path, nullptr, follow);
     NodeRef nodeRef(node);
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->utime) return -1;

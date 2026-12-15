@@ -377,6 +377,7 @@ public:
     static int nodeRename(VNode* oldParent, const char* oldName, VNode* newParent, const char* newName);
     static int nodeLink(VNode* oldParent, const char* oldName, VNode* newParent, const char* newName);
     static int nodeSymlink(VNode* parent, const char* name, const char* target, VNode** result);
+    static int nodeMknod(VNode* parent, const char* name, uint32_t mode, uint64_t dev, VNode** result);
 
     bool isMounted() const { return mounted; }
     bool isWritable() const { return writable; }
@@ -487,8 +488,9 @@ private:
     int dirInsert(VNode* dir, const char* name, uint32_t inodeNum, uint8_t fileType);
     int dirRemove(VNode* dir, const char* name, uint32_t* removedInode);
     bool dirIsEmpty(Ext4Node* dirNode);
+    // special: kModeFifo for a FIFO (mknod), 0 otherwise.
     VNode* createEntry(VNode* parent, const char* name, uint32_t mode, bool isDir,
-                       const char* symlinkTarget);
+                       const char* symlinkTarget, uint16_t special = 0);
 
     // --- metadata_csum (crc32c) helpers; no-ops when the feature is absent ---
     void superblockSetCsum();

@@ -60,6 +60,7 @@ Ext4FS::Ext4FS(BlockDevice* device)
     ops.rename = nodeRename;
     ops.link = nodeLink;
     ops.symlink = nodeSymlink;
+    ops.mknod = nodeMknod;
     ops.fsync = nodeFsync;
 }
 
@@ -1829,7 +1830,7 @@ bool Ext4FS::dirIsEmpty(Ext4Node* dir) {
 }
 
 VNode* Ext4FS::createEntry(VNode* parent, const char* name, uint32_t mode,
-                           bool isDir, const char* symlinkTarget) {
+                           bool isDir, const char* symlinkTarget, uint16_t special) {
     if (!writable || !parent || !name) return nullptr;
     Ext4Node* p = static_cast<Ext4Node*>(parent->getData());
     if (!p || (p->mode & kModeFmtMask) != kModeDir) return nullptr;
@@ -1848,13 +1849,14 @@ VNode* Ext4FS::createEntry(VNode* parent, const char* name, uint32_t mode,
 
     Ext4Inode ino;
     memset(&ino, 0, sizeof(ino));
-    const uint16_t fmt = isDir ? kModeDir : (symlinkTarget ? kModeLnk : kModeReg);
+    const uint16_t fmt = special ? special : isDir ? kModeDir : (symlinkTarget ? kModeLnk : kModeReg);
     ino.i_mode = static_cast<uint16_t>((mode & 07777) | fmt);
     ino.i_links_count = isDir ? 2 : 1;
     ino.i_atime = ino.i_ctime = ino.i_mtime = nowTime();
     ino.i_flags = 0;   // block-mapped
 
-    const uint8_t fileType = isDir ? kFtDir : (symlinkTarget ? kFtSymlink : kFtRegFile);
+    const uint8_t fileType = special == kModeFifo ? kFtFifo
+                           : isDir ? kFtDir : (symlinkTarget ? kFtSymlink : kFtRegFile);
 
     if (isDir) {
         const uint64_t blk = allocBlock();
@@ -2054,6 +2056,22 @@ int Ext4FS::nodeSymlink(VNode* parent, const char* name, const char* target, VNo
     if (!fs || !fs->writable) return -1;
     JTxn txn(fs);
     VNode* v = fs->createEntry(parent, name, 0777, false, target);
+    if (!v) return -1;
+    if (result) *result = v;
+    else { if (v->getData()) kfree(v->getData()); delete v; }
+    return txn.commit() == 0 ? 0 : -1;
+}
+
+// FIFOs only (mkfifo): an inode with no data, which openFifo pairs readers and
+// writers on by its number. Devices and sockets stay unsupported.
+int Ext4FS::nodeMknod(VNode* parent, const char* name, uint32_t mode, uint64_t dev, VNode** result) {
+    (void)dev;
+    refreshVNode(parent);
+    if (!parent || (mode & 0170000) != kModeFifo) return -1;
+    Ext4FS* fs = static_cast<Ext4FS*>(parent->getFS());
+    if (!fs || !fs->writable) return -1;
+    JTxn txn(fs);
+    VNode* v = fs->createEntry(parent, name, mode, false, nullptr, kModeFifo);
     if (!v) return -1;
     if (result) *result = v;
     else { if (v->getData()) kfree(v->getData()); delete v; }

@@ -73,6 +73,10 @@ fi
 # instantos-spawn.patch: posix_spawn without fork, through the kernel's
 # process_spawn in its posix-child mode (the sysdeps' __instantos_spawn); the
 # fork path stays for what it cannot do the same way (plans/native-abi.md step 7).
+# instantos-origin.patch: ld.so takes DF_ORIGIN/DF_1_ORIGIN without a warning
+# (it expands $ORIGIN in every object's paths; Rust's programs all have them).
+# instantos-alloc.patch: malloc returns NULL when the kernel has no memory for a
+# large block (it aborted; std's try_reserve tests ask for absurd sizes).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -81,7 +85,8 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-unicode.patch" "$ROOT/tools/mlibc/instantos-strftime.patch" \
              "$ROOT/tools/mlibc/instantos-mutex-destroy.patch" "$ROOT/tools/mlibc/instantos-dlopen.patch" \
              "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch" \
-             "$ROOT/tools/mlibc/instantos-spawn.patch"; do
+             "$ROOT/tools/mlibc/instantos-spawn.patch" "$ROOT/tools/mlibc/instantos-origin.patch" \
+             "$ROOT/tools/mlibc/instantos-alloc.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then
@@ -90,6 +95,11 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
     exit 2
   fi
 done
+
+# tools/build-zandex-libc.sh builds the same source for native programs.
+if [ "${MLIBC_PATCH_ONLY:-0}" = "1" ]; then
+  exit 0
+fi
 
 if [ "${MLIBC_CLEAN:-0}" = "1" ]; then
   rm -rf "$MLIBC_BUILD_DIR"

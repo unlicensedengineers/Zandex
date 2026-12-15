@@ -49,6 +49,7 @@ mkdir -p "$B"
 step fetch-mlibc  outside/iUserApps/outside/mlibc/meson.build  tools/fetch-mlibc.sh
 step cacert       ""                                    tools/fetch-cacert.sh
 step fonts        ""                                    tools/fetch-fonts.sh
+step firmware     ""                                    tools/linux-port/fetch-firmware.sh
 step mlibc        "$B/mlibc-root/lib/libc.so"           tools/build-mlibc.sh
 step ncurses      "$B/mlibc-root/lib/libncursesw.a"     tools/build-ncurses.sh
 # mlibc exports getrandom() (since iUserApps 5c825d5) but no header declares it,

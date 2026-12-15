@@ -1,0 +1,4 @@
+#!/bin/sh
+# The C++ compiler of x86_64-unknown-zandex (see zandex-cc).
+Z="${ZANDEX_LLVM:-$HOME/zandex-llvm}"
+exec "$Z/install/bin/clang++" --target=x86_64-unknown-zandex --sysroot="$Z/sysroot" "$@"
