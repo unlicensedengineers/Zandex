@@ -1379,6 +1379,17 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
       return Abi::isErr(r) ? r : k[6] + (k[7] ? 1 : 0);
     }
     case 38: return s.sys_setitimer(a1, a2, a3);
+    case 222: {   // timer_create: the id goes to *a3 (an int)
+      const uint64_t r = s.sys_posix_timer(0, a1, a2, 0, 0);
+      if (Abi::isErr(r)) return r;
+      const int32_t id = static_cast<int32_t>(r);
+      if (!toUser(a3, &id, sizeof(id))) { s.sys_posix_timer(4, r, 0, 0, 0); return Abi::uerr(SysErrFault); }
+      return 0;
+    }
+    case 223: return s.sys_posix_timer(1, a1, a2, a3, a4);   // timer_settime
+    case 224: return s.sys_posix_timer(2, a1, a2, 0, 0);     // timer_gettime
+    case 225: return s.sys_posix_timer(3, a1, 0, 0, 0);      // timer_getoverrun
+    case 226: return s.sys_posix_timer(4, a1, 0, 0, 0);      // timer_delete
     case 36: return s.sys_getitimer(a1, a2);
     case 39: return s.sys_gettgid();
     case 41: return install(s.sys_socket(a1, a2, a3));

@@ -77,6 +77,8 @@ fi
 # (it expands $ORIGIN in every object's paths; Rust's programs all have them).
 # instantos-alloc.patch: malloc returns NULL when the kernel has no memory for a
 # large block (it aborted; std's try_reserve tests ask for absurd sizes).
+# instantos-strtod.patch: strtod/strtof/strtold (and the wide ones) are musl's
+# floatscan, correctly rounded with ERANGE (mlibc's own was off by an ulp or more).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -86,7 +88,7 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-mutex-destroy.patch" "$ROOT/tools/mlibc/instantos-dlopen.patch" \
              "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch" \
              "$ROOT/tools/mlibc/instantos-spawn.patch" "$ROOT/tools/mlibc/instantos-origin.patch" \
-             "$ROOT/tools/mlibc/instantos-alloc.patch"; do
+             "$ROOT/tools/mlibc/instantos-alloc.patch" "$ROOT/tools/mlibc/instantos-strtod.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

@@ -105,6 +105,13 @@ void fillUserSigInfo(UserSigInfo& out, int sig, const SignalInfo& in) {
     memset(&out, 0, sizeof(out));
     out.signo = sig;
     out.code = in.code;
+    if (in.code == SI_TIMER) {
+        // Linux's _timer: si_timerid, si_overrun, si_value.
+        memcpy(out.raw + 0, &in.timerid, 4);
+        memcpy(out.raw + 4, &in.overrun, 4);
+        memcpy(out.raw + 8, &in.value, 8);
+        return;
+    }
     if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
         if (in.code > 0 && in.code != SI_KERNEL) {
             out.fault.addr = in.addr;
@@ -164,6 +171,11 @@ Process* receiverFor(Process* target, int sig) {
     return target;
 }
 } // namespace
+
+// For the POSIX timers (posix_timer.cpp): which thread takes a process signal.
+Process* signalReceiverFor(Process* target, int sig) {
+    return receiverFor(target, sig);
+}
 
 // --- sending -----------------------------------------------------------------
 

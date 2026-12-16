@@ -38,6 +38,7 @@ const char* posixOnlyName(uint64_t number) {
     case Tgkill: return "tgkill";
     case SetItimer: return "setitimer";
     case GetItimer: return "getitimer";
+    case PosixTimer: return "timer_create";
     case Chdir: return "chdir";
     case Getcwd: return "getcwd";
     case Getppid: return "getppid";

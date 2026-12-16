@@ -1,3 +1,4 @@
+#include <cpu/syscall/posix_timer.hpp>
 #include <abi/task.hpp>
 #include <cpu/stats.hpp>
 #include <memory/vmm.hpp>
@@ -1267,6 +1268,10 @@ void Scheduler::wakeExpiredSleepers(uint64_t nowMs) {
         }
         if (process->alarmDeadlineMs != 0) {
             const uint64_t at = process->alarmDeadlineMs * 1000000;
+            if (at < next) next = at;
+        }
+        if (process->posixTimers) {
+            const uint64_t at = PosixTimers::fire(process, nowNs);
             if (at < next) next = at;
         }
         if (process->getState() == ProcessState::Blocked && process->sleepDeadlineReached(nowNs)) {

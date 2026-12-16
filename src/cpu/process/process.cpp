@@ -1,3 +1,4 @@
+#include <cpu/syscall/posix_timer.hpp>
 #include <abi/dir.hpp>
 #include <abi/abi.hpp>
 #include <memory/mapped_object.hpp>
@@ -605,6 +606,7 @@ int Process::openHandleCount() const {
 Process::~Process() {
     if (state == ProcessState::Blocked) schedBlockedChanged(this, false);
     dropFdStash();
+    PosixTimers::release(this);
     if (linuxScratch) {
         kfree(linuxScratch);
         linuxScratch = nullptr;

@@ -68,6 +68,7 @@ struct ProcessContext {
 #define SI_USER 0
 #define SI_KERNEL 0x80
 #define SI_TKILL (-6)
+#define SI_TIMER (-2)
 #define CLD_EXITED 1
 #define CLD_KILLED 2
 
@@ -81,6 +82,9 @@ struct SignalInfo {
   uint32_t uid;
   int32_t status;    // SIGCHLD: exit status or signal
   uint64_t addr;     // fault address (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP)
+  uint64_t value = 0;   // SI_TIMER: the timer's sigev_value
+  int32_t timerid = 0;  // SI_TIMER: which timer
+  int32_t overrun = 0;  // SI_TIMER: expirations it missed while pending
 };
 
 struct SignalHandler {
@@ -402,6 +406,9 @@ public:
   uint64_t alarmDeadlineMs = 0;
   uint64_t alarmRequestMs = 0;   // what the countdown began with (getitimer shows no more)
   uint64_t alarmIntervalMs = 0;
+  // POSIX timers (timer_create, the PosixTimer syscall): kept by the main
+  // thread for the whole process, made at the first; checked with the alarm.
+  struct PosixTimerSet* posixTimers = nullptr;
   // Acts on the pending signals before the return to user mode: runs a
   // handler (a frame on the user stack, the context moved to the handler) or
   // the default action. `atSyscallExit`: the context is that of a syscall

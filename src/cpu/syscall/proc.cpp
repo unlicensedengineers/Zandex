@@ -1,3 +1,4 @@
+#include <cpu/syscall/posix_timer.hpp>
 #include <abi/abi.hpp>
 #include <cpu/cpuid.hpp>
 #include <abi/dir.hpp>
@@ -451,6 +452,7 @@ uint64_t Syscall::sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
         Scheduler::get().scheduleFromSyscall();
     }
     current->clearSleep();
+    PosixTimers::release(current);   // exec deletes the POSIX timers
     VMM::SetAddressSpace(kernelPML4);
 
     const uint64_t imageStack = newProc->getContext()->rsp;
