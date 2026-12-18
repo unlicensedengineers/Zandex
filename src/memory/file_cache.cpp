@@ -7,6 +7,7 @@
 #include <memory/heap.hpp>
 #include <memory/pmm.hpp>
 #include <memory/vmm.hpp>
+#include <cpu/cereal/cereal.hpp>
 
 namespace {
 
@@ -168,16 +169,42 @@ uint64_t FileCache::get(VNode* node, uint64_t page) {
     return *s;
 }
 
+namespace FileCache {
+// One read of the cluster; *raced: a change to the bucket kept pages out.
+bool fillOnce(VNode* node, uint64_t page, uint64_t filePages, bool* raced);
+}
+
 bool FileCache::fill(VNode* node, uint64_t page, uint64_t filePages) {
-    FileSystem* fs = node->getFS();
-    const uint64_t inode = node->getInode();
-    const uint32_t bucket = bucketOf(fs, inode);
     // With little memory left, what nothing maps goes first.
     constexpr uint64_t kLow = 32ULL << 20;
     if (PMM::FreeMemory() < kLow) {
         reclaim(kClusterPages * 8);
         if (PMM::FreeMemory() < kLow / 2) return false;
     }
+    // A change to a file of the same bucket while the disk was read makes the
+    // pages unsafe to keep (they may be this file's old bytes); that is no
+    // failure, the file is read again. Returning false for it made a program's
+    // page fault on its own code fail with SIGSEGV while another program wrote
+    // a file that shared the bucket (Chromium writing its profile as it
+    // started: content_shell died on a text page).
+    for (int attempt = 0; attempt < 8; attempt++) {
+        bool raced = false;
+        if (fillOnce(node, page, filePages, &raced)) {
+            if (attempt) {
+                static uint32_t left = 20;   // how often it happens, the first few
+                if (left && left--) Cereal::get().write("[filecache] a change in the bucket during the read: read again\n");
+            }
+            return true;
+        }
+        if (!raced) return false;
+    }
+    return false;
+}
+
+bool FileCache::fillOnce(VNode* node, uint64_t page, uint64_t filePages, bool* raced) {
+    FileSystem* fs = node->getFS();
+    const uint64_t inode = node->getInode();
+    const uint32_t bucket = bucketOf(fs, inode);
     uint64_t first = page - page % kClusterPages;
     uint64_t count = filePages - first < kClusterPages ? filePages - first : kClusterPages;
     const int buffer = takeBuffer();
@@ -232,6 +259,8 @@ bool FileCache::fill(VNode* node, uint64_t page, uint64_t filePages) {
                         in = true;
                     }
                     kept = kept || (first + i == page && s && *s);
+                } else {
+                    *raced = true;
                 }
             }
             if (!in) PMM::FreeFrame(frame);
@@ -239,6 +268,35 @@ bool FileCache::fill(VNode* node, uint64_t page, uint64_t filePages) {
     }
     if (single) PMM::FreeFrame(single);
     if (buffer >= 0) giveBuffer(buffer);
+    if (!kept && !*raced) {
+        // Why a page could not be kept: the read's answer and the cluster.
+        static uint32_t left = 20;
+        if (left && left--) {
+            auto hex = [](char* out, uint64_t v) {
+                char tmp[17];
+                int n = 0;
+                do { tmp[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+                int i = 0;
+                while (n) out[i++] = tmp[--n];
+                out[i] = 0;
+            };
+            char a[20], b[20], c[20], d[20], e[20];
+            hex(a, static_cast<uint64_t>(got));
+            hex(b, page);
+            hex(c, first);
+            hex(d, count);
+            hex(e, filePages);
+            Cereal& log = Cereal::get();
+            log.write("[filecache] not kept: read gave 0x");
+            log.write(got < 0 ? "-" : "");
+            log.write(got < 0 ? "(error)" : a);
+            log.write(" page 0x"); log.write(b);
+            log.write(" cluster 0x"); log.write(c);
+            log.write(" count 0x"); log.write(d);
+            log.write(" file pages 0x"); log.write(e);
+            log.write(buffer >= 0 ? " buffer\n" : " single\n");
+        }
+    }
     return kept;
 }
 

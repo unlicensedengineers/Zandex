@@ -46,7 +46,9 @@ ENTRIES+=("bin/login:$OUT_DIR/driver")
 ISO_ROOT="$OUT_DIR/iso"; EFI_DIR="$ISO_ROOT/EFI/BOOT"; EFI_IMG="$EFI_DIR/efiboot.img"
 rm -rf "$ISO_ROOT"; mkdir -p "$EFI_DIR"
 "$B/mkInitrd_build/mkInitrd" "$OUT_DIR/initrd.img" "${ENTRIES[@]}" >/dev/null
-dd if=/dev/zero of="$EFI_IMG" bs=1M count=128 status=none
+# sized to what it holds (the initrd outgrew a fixed 128 MiB: mcopy said "Disk full")
+efi_mb=$(stat -c %s "$B/BOOTX64.EFI" "$B/INSTANTOS.EFI" "$OUT_DIR/initrd.img" | awk '{ s += $1 } END { print int(s / 1048576) + 16 }')
+dd if=/dev/zero of="$EFI_IMG" bs=1M count="$efi_mb" status=none
 mformat -i "$EFI_IMG" ::
 mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT
 mcopy -i "$EFI_IMG" "$B/BOOTX64.EFI" "$B/INSTANTOS.EFI" ::/EFI/BOOT/

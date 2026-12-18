@@ -5,6 +5,7 @@
 #include <cpu/process/process.hpp>
 #include <cpu/process/scheduler.hpp>
 #include <cpu/smp.hpp>
+#include <cpu/syscall/syscall.hpp>
 #include <memory/file_cache.hpp>
 #include <memory/heap.hpp>
 #include <memory/pmm.hpp>
@@ -33,6 +34,7 @@ enum Kind : uint32_t {
     KPidStatus,
     KPidStat,
     KPidMounts,
+    KPidMaps,
 };
 
 struct Name {
@@ -47,7 +49,7 @@ constexpr Name kRootNames[] = {
 };
 constexpr Name kPidNames[] = {
     { "exe", KPidExe },       { "cwd", KPidCwd },   { "cmdline", KPidCmdline }, { "comm", KPidComm },
-    { "status", KPidStatus }, { "stat", KPidStat }, { "mounts", KPidMounts },
+    { "status", KPidStatus }, { "stat", KPidStat }, { "mounts", KPidMounts }, { "maps", KPidMaps },
 };
 
 uint64_t inodeOf(Kind kind, uint32_t pid) { return (static_cast<uint64_t>(pid) << 8) | kind; }
@@ -122,6 +124,18 @@ struct Text {
                 ch(static_cast<char>('0' + rest / div % 10));
             }
         }
+        return *this;
+    }
+    // Lower-case hex, at least `width` digits.
+    Text& hex(uint64_t value, int width) {
+        char digits[16];
+        int count = 0;
+        do {
+            digits[count++] = "0123456789abcdef"[value & 15];
+            value >>= 4;
+        } while (value);
+        while (count < width) digits[count++] = '0';
+        while (count) ch(digits[--count]);
         return *this;
     }
     Text& kb(const char* key, uint64_t bytes) {
@@ -356,6 +370,28 @@ void pidStat(Text& t, Process* p) {
     t.s(" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
 }
 
+// Linux's format, which Chromium's stack traces, sanitizers and debuggers parse:
+// "start-end perms offset dev inode   path".
+void pidMaps(Text& t, Process* p) {
+    p->forEachRegion(
+        [](void* ctx, uint64_t start, uint64_t end, uint64_t prot, bool shared, const char* path, uint64_t offset) {
+            Text& t = *static_cast<Text*>(ctx);
+            const bool none = prot & MemoryProtNone;
+            const uint64_t before = t.len;
+            t.hex(start, 8).ch('-').hex(end, 8).ch(' ');
+            t.ch(!none && (prot & MemoryProtRead) ? 'r' : '-');
+            t.ch(!none && (prot & MemoryProtWrite) ? 'w' : '-');
+            t.ch(!none && (prot & MemoryProtExecute) ? 'x' : '-');
+            t.ch(shared ? 's' : 'p').ch(' ').hex(offset, 8).s(" 00:00 0");
+            if (path) {
+                while (t.len - before < 73) t.ch(' ');
+                t.s(path);
+            }
+            t.ch('\n');
+        },
+        &t);
+}
+
 bool render(Kind kind, uint32_t pid, Text& t) {
     switch (kind) {
     case KCpuInfo: cpuInfo(t); return true;
@@ -376,6 +412,7 @@ bool render(Kind kind, uint32_t pid, Text& t) {
     case KPidComm: comm(t, p); t.ch('\n'); return true;
     case KPidStatus: pidStatus(t, p); return true;
     case KPidStat: pidStat(t, p); return true;
+    case KPidMaps: pidMaps(t, p); return true;
     default: return false;
     }
 }

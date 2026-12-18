@@ -489,6 +489,14 @@ public:
   // What is mapped at a program address, for the profiler: the file and the
   // offset in it, or "[exe] NAME"/"[ld.so]"/"[anon]" with the offset from its base.
   void describeAddress(uint64_t addr, const char** file, uint64_t* offset) const;
+  void logFailedFault(uint64_t addr, bool write, uint64_t start, uint64_t end, uint64_t prot, const char* why,
+                      uint64_t offset, int fills, bool filled);
+  // Every region of the address space in order, for /proc/PID/maps: its range,
+  // MemoryProt* bits, MAP_SHARED, and the file and offset it maps (path null
+  // for anonymous memory). Under the address space's lock; emit must not sleep.
+  void forEachRegion(void (*emit)(void* ctx, uint64_t start, uint64_t end, uint64_t prot, bool shared,
+                                 const char* path, uint64_t offset),
+                     void* ctx) const;
   // One "[hang]" line block for this thread: its state, the syscall it is in
   // and for how long, its user rip/rsp, and the return addresses into program
   // files found on its user stack (no frame pointers in -O3 code, so a scan).

@@ -21,6 +21,7 @@
 #include <cpu/tlb.hpp>
 #include <cpu/profiler.hpp>
 #include <cpu/cereal/cereal.hpp>
+#include <graphics/console.hpp>
 #include <debug/diag.hpp>
 
 extern "C" void forkChildTrampoline();
@@ -1309,6 +1310,16 @@ void Process::describeAddress(uint64_t addr, const char** file, uint64_t* offset
     }
 }
 
+void Process::forEachRegion(void (*emit)(void*, uint64_t, uint64_t, uint64_t, bool, const char*, uint64_t),
+                            void* ctx) const {
+    if (!sharedState) return;
+    MmLockGuard mm(&sharedState->mmLock);
+    for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
+        const char* path = r->file && r->file->getPath()[0] ? r->file->getPath() : nullptr;
+        emit(ctx, r->start, r->end, r->prot, r->shared, path, path ? r->fileOffset : 0);
+    }
+}
+
 int16_t pollReadinessFor(Process* thread, int64_t fd, int16_t events);   // fs.cpp
 
 namespace {
@@ -1716,6 +1727,40 @@ bool Process::tryFaultWithoutBkl(uint64_t faultAddr, uint64_t errCode) {
     return handled;
 }
 
+// A fault inside a mapped region that could not be served (or needed more than
+// one read): the program is about to get SIGSEGV for a page it may use. The
+// first 40 a boot.
+void Process::logFailedFault(uint64_t addr, bool write, uint64_t start, uint64_t end, uint64_t prot, const char* why,
+                             uint64_t offset, int fills, bool filled) {
+    static uint32_t left = 40;
+    if (!left) return;
+    --left;
+    auto& con = Console::get();
+    con.drawText("[fault] pid ");
+    con.drawNumber(static_cast<int64_t>(getPID()));
+    con.drawText(" (");
+    con.drawText(getName());
+    con.drawText(") ");
+    con.drawText(write ? "write " : "read ");
+    con.drawHex(addr);
+    con.drawText(": ");
+    con.drawText(why);
+    con.drawText(", region ");
+    con.drawHex(start);
+    con.drawText("-");
+    con.drawHex(end);
+    con.drawText(" prot ");
+    con.drawHex(prot);
+    con.drawText(" offset ");
+    con.drawHex(offset);
+    con.drawText(" fills ");
+    con.drawNumber(fills);
+    con.drawText(filled ? " (last filled)" : " (last not filled)");
+    con.drawText(" free MiB ");
+    con.drawNumber(static_cast<int64_t>(PMM::FreeFrameCount() * PAGE_SIZE >> 20));
+    con.drawText("\n");
+}
+
 bool Process::handleDemandFault(uint64_t faultAddr, bool write) {
     if (!sharedState || !sharedState->pageTable) {
         return false;
@@ -1756,16 +1801,23 @@ again:
         if (!shared) {
             // A file's VMO: the page is read first, without the address
             // space's lock (the big kernel lock may go too), then found again.
+            bool filled = false;
             if (fills++ < 3) {
                 MappedObject* object = region->object;
                 object->retain();
                 mm.drop();
-                const bool filled = object->fill(at);
+                filled = object->fill(at);
                 object->release();
                 mm.take();
                 if (filled) goto again;
             }
+            logFailedFault(faultAddr, write, region->start, region->end, region->prot, "object page not mapped",
+                           at, fills, filled);
             return false;
+        }
+        if (fills > 1) {
+            logFailedFault(faultAddr, write, region->start, region->end, region->prot, "object page took fills", at,
+                           fills, true);
         }
         if (!write) objectFaultAround(region, sharedState->pageTable, va);
         return true;

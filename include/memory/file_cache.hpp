@@ -28,8 +28,9 @@ uint64_t get(VNode* node, uint64_t page);
 
 // Reads `page` and what of its cluster the file has (`pages` long) and keeps it.
 // May give up the big kernel lock while it reads, where the caller's
-// StorageLock::AllowUnlocked says so. False: nothing was kept (no memory, or the
-// file changed meanwhile); the caller reads the page for itself.
+// StorageLock::AllowUnlocked says so; read again when a file of its bucket
+// changed meanwhile. False: nothing was kept (no memory, a read error, or
+// changes all eight times).
 bool fill(VNode* node, uint64_t page, uint64_t pages);
 
 // The file's data changed from byte `from` on, `length` bytes of it (~0: all).

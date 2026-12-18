@@ -19,6 +19,11 @@ IDT::IDT(){
     }
     setEntry(8, (uint64_t)isrTable[8], 0x08, 1, 0x8E);
     setEntry(2, (uint64_t)isrTable[2], 0x08, 2, 0x8E);   // NMI: its own stack (GDT::nmiStack)
+    // int3 and into from user mode are breakpoints and overflow traps, as on Linux
+    // (DPL 3); with DPL 0 they were general protection faults, so a program's
+    // deliberate crash (Chromium's IMMEDIATE_CRASH is int3) came out as SIGSEGV.
+    setEntry(3, (uint64_t)isrTable[3], 0x08, 0, 0xEE);
+    setEntry(4, (uint64_t)isrTable[4], 0x08, 0, 0xEE);
 
     for (unsigned int i = 32; i < 256; i++) {
         if (irqTable[i-32] != nullptr) {

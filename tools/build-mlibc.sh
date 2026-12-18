@@ -79,6 +79,10 @@ fi
 # large block (it aborted; std's try_reserve tests ask for absurd sizes).
 # instantos-strtod.patch: strtod/strtof/strtold (and the wide ones) are musl's
 # floatscan, correctly rounded with ERANGE (mlibc's own was off by an ulp or more).
+# instantos-public-malloc.patch: memory the caller frees (getline/getdelim, scanf's
+# %ms, realpath(p, NULL), open_memstream) comes from the public malloc, which a
+# program may replace (Chromium's PartitionAlloc aborted on mlibc's own blocks),
+# and getserv*/getproto* give their frg::string memory back to mlibc's allocator.
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -88,7 +92,8 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-mutex-destroy.patch" "$ROOT/tools/mlibc/instantos-dlopen.patch" \
              "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch" \
              "$ROOT/tools/mlibc/instantos-spawn.patch" "$ROOT/tools/mlibc/instantos-origin.patch" \
-             "$ROOT/tools/mlibc/instantos-alloc.patch" "$ROOT/tools/mlibc/instantos-strtod.patch"; do
+             "$ROOT/tools/mlibc/instantos-alloc.patch" "$ROOT/tools/mlibc/instantos-strtod.patch" \
+             "$ROOT/tools/mlibc/instantos-public-malloc.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

@@ -1,0 +1,116 @@
+--- a/options/ansi/generic/stdio.cpp
++++ b/options/ansi/generic/stdio.cpp
+@@ -1637,14 +1637,14 @@
+ 
+ 		if(allocate_buf && dest) {
+ 			if(type == SCANF_TYPE_L) {
+-				wchar_t *temp = (wchar_t *)getAllocator().allocate((temp_wdest.size() + 1) * sizeof(wchar_t));
++				wchar_t *temp = (wchar_t *)malloc((temp_wdest.size() + 1) * sizeof(wchar_t));
+ 				memcpy(temp, temp_wdest.data(), temp_wdest.size() * sizeof(wchar_t));
+ 				temp[temp_wdest.size()] = L'\0';
+ 
+ 				wchar_t **dest_ptr = (wchar_t **)dest;
+ 				*dest_ptr = temp;
+ 			} else {
+-				char *temp = (char *)getAllocator().allocate(temp_dest.size() + 1);
++				char *temp = (char *)malloc(temp_dest.size() + 1);
+ 				memcpy(temp, temp_dest.data(), temp_dest.size());
+ 				temp[temp_dest.size()] = '\0';
+ 
+@@ -2336,7 +2336,7 @@
+ 
+ 		// Double the size of the buffer (but make sure it's at least 1024)
+ 		capacity = (capacity >= 1024) ? capacity * 2 : 1024;
+-		buffer = reinterpret_cast<char *>(getAllocator().reallocate(*line, capacity));
++		buffer = reinterpret_cast<char *>(realloc(*line, capacity));
+ 		if (!buffer) {
+ 			errno = ENOMEM;
+ 			return -1;
+--- a/options/posix/generic/posix_stdlib.cpp
++++ b/options/posix/generic/posix_stdlib.cpp
+@@ -432,7 +432,7 @@
+ 	}
+ 
+ 	if(!out)
+-		out = reinterpret_cast<char *>(getAllocator().allocate(resolv.size()));
++		out = reinterpret_cast<char *>(malloc(resolv.size()));
+ 	strcpy(out, resolv.data());
+ 	return out;
+ }
+--- a/options/posix/generic/netdb.cpp
++++ b/options/posix/generic/netdb.cpp
+@@ -46,7 +46,7 @@
+ 
+ 	if (protoentStorage.p_aliases) {
+ 		for (size_t i = 0; protoentStorage.p_aliases[i]; i++)
+-			free(protoentStorage.p_aliases[i]);
++			getAllocator().free(protoentStorage.p_aliases[i]);   // frg::string memory
+ 
+ 		free(protoentStorage.p_aliases);
+ 		protoentStorage.p_aliases = nullptr;
+@@ -594,15 +594,15 @@
+ 
+ 	static struct servent ret;
+ 	if (ret.s_name) {
+-		free(ret.s_name);
++		getAllocator().free(ret.s_name);
+ 		ret.s_name = nullptr;
+ 
+ 		for (char **alias = ret.s_aliases; *alias != nullptr; alias++) {
+-			free(*alias);
++			getAllocator().free(*alias);
+ 			*alias = nullptr;
+ 		}
+ 
+-		free(ret.s_proto);
++		getAllocator().free(ret.s_proto);
+ 		ret.s_proto = nullptr;
+ 	}
+ 
+@@ -655,15 +655,15 @@
+ 
+ 	static struct servent ret;
+ 	if (ret.s_name) {
+-		free(ret.s_name);
++		getAllocator().free(ret.s_name);
+ 		ret.s_name = nullptr;
+ 
+ 		for (char **alias = ret.s_aliases; *alias != nullptr; alias++) {
+-			free(*alias);
++			getAllocator().free(*alias);
+ 			*alias = nullptr;
+ 		}
+ 
+-		free(ret.s_proto);
++		getAllocator().free(ret.s_proto);
+ 		ret.s_proto = nullptr;
+ 	}
+ 
+--- a/options/posix/include/mlibc/posix-file-io.hpp
++++ b/options/posix/include/mlibc/posix-file-io.hpp
+@@ -5,6 +5,7 @@
+ #include <frg/vector.hpp>
+ #include <mlibc/file-io.hpp>
+ #include <mlibc/allocator.hpp>
++#include <stdlib.h>
+ 
+ namespace mlibc {
+ 
+@@ -50,7 +51,16 @@
+ 	char **_bufloc;
+ 	size_t *_sizeloc;
+ 
+-	frg::vector<char, MemoryAllocator> _buf = {getAllocator()};
++	// The caller frees the buffer with free(), so it comes from the public
++	// malloc (a program may replace it).
++	struct PublicAllocator {
++		void *allocate(size_t size) { return malloc(size); }
++		void free(void *ptr) { ::free(ptr); }
++		void deallocate(void *ptr, size_t) { ::free(ptr); }
++		void *reallocate(void *ptr, size_t size) { return realloc(ptr, size); }
++	};
++	PublicAllocator _publicAllocator;
++	frg::vector<char, PublicAllocator> _buf = {_publicAllocator};
+ };
+ 
+ struct fmemopen_mem_file final : public mem_file {
