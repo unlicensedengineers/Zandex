@@ -12,20 +12,20 @@ fun main() -> i32 {
     io.println(cwd.cstr())
     String msg = String()
     msg.append("written\n")
-    bool ok = fs.write_file("/tmp/insty-out.txt", msg.as_bytes())
-    String back = fs.read_file("/tmp/insty-out.txt")
+    bool ok = fs.writeFile("/tmp/insty-out.txt", msg.asBytes())
+    String back = fs.readFile("/tmp/insty-out.txt")
     io.print("read back: ")
     io.print(back.cstr())
     Vector<String> a = os.args()
     io.print("args: ")
-    io.println_int(a.len())
+    io.printlnInt(a.len())
     String home = os.env("HOME")
     io.print("HOME=")
     io.println(home.cstr())
-    String exe = os.exe_path()
+    String exe = os.exePath()
     io.print("exe: ")
     io.println(exe.cstr())
-    if ok && back.len() == 8 && fs.file_exists("/tmp/insty-out.txt") && fs.dir_exists("/tmp") {
+    if ok && back.len() == 8 && fs.fileExists("/tmp/insty-out.txt") && fs.dirExists("/tmp") {
         return 42
     }
     return 1
