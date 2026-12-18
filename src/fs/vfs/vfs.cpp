@@ -4,6 +4,7 @@
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
 #include <fs/storage/storage_lock.hpp>
+#include <memory/file_cache.hpp>
 
 namespace {
 constexpr int kOpenCreate = 0100;
@@ -871,7 +872,19 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size, int64_t at) {
     }
     
     const uint64_t offset = at >= 0 ? static_cast<uint64_t>(at) : fd->getOffset();
-    int64_t result = node->ops->read(node, buffer, size, offset);
+    // Files on a disk are read through the page cache (memory/file_cache.hpp):
+    // a page read once, by read() or a mapping, is not read from the disk
+    // again, and a miss reads 512 KiB around it. What it cannot serve (no
+    // memory) is read directly.
+    bool whole = false;
+    int64_t result = FileCache::read(node, buffer, size, offset, &whole);
+    if (result < 0) {
+        result = node->ops->read(node, buffer, size, offset);
+    } else if (!whole) {
+        const int64_t more = node->ops->read(node, static_cast<uint8_t*>(buffer) + result, size - result,
+                                             offset + static_cast<uint64_t>(result));
+        if (more > 0) result += more;
+    }
     // (A pipe with nothing to read right now is no failure.)
     if (result < 0 && node->getType() != FileType::Pipe) {
         Console::get().drawText("[VFS] read op failed fs=");

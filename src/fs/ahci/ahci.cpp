@@ -1,3 +1,4 @@
+#include <common/string.hpp>
 #include <cpu/stats.hpp>
 #include <stdint.h>
 #include <fs/ahci/ahci.hpp>
@@ -369,8 +370,14 @@ bool AHCIPort::executeCommand(uint8_t cmd, uint64_t lba, uint32_t count, void* b
     HBACmdHeader* cmdheader = commandList + slot;
     cmdheader->cfl = sizeof(FISRegH2D) / sizeof(uint32_t);
     cmdheader->w = isWrite ? 1 : 0;
-    cmdheader->prdtl = (uint16_t)((count - 1) / 16) + 1;
-
+    // The buffer is physically contiguous (the device's bounce buffer, or one
+    // frame), so an entry can take up to 4 MiB (AHCI 1.3 4.2.3.3: DBC is 22
+    // bits). One command moves up to 65536 sectors (READ/WRITE DMA EXT).
+    constexpr uint32_t kSectorsPerEntry = (4u << 20) / 512;
+    if (count > 65536) {
+        return false;
+    }
+    cmdheader->prdtl = (uint16_t)((count - 1) / kSectorsPerEntry) + 1;
     if (cmdheader->prdtl > 8) {
         return false;
     }
@@ -382,9 +389,9 @@ bool AHCIPort::executeCommand(uint8_t cmd, uint64_t lba, uint32_t count, void* b
 
     zeroMemory(cmdtbl, 256);
 
-    // One PRDT entry per 8 KiB (16 sectors). `left` counts down while they are
-    // filled; the FIS below must carry the whole `count`. (It used to take the
-    // counted-down value, so a command over 16 sectors moved only its last
+    // One PRDT entry per 4 MiB. `left` counts down while they are filled; the
+    // FIS below must carry the whole `count`. (It used to take the
+    // counted-down value, so a command over one entry moved only its last
     // entry's sectors: a 64 KiB write wrote 8 KiB, a read left the rest stale.)
     uint64_t buf = dmaAddress(buffer);
     uint32_t left = count;
@@ -392,10 +399,10 @@ bool AHCIPort::executeCommand(uint8_t cmd, uint64_t lba, uint32_t count, void* b
     for (i = 0; i < cmdheader->prdtl - 1; i++) {
         cmdtbl->prdt_entry[i].dba = buf & 0xFFFFFFFF;
         cmdtbl->prdt_entry[i].dbau = (buf >> 32) & 0xFFFFFFFF;
-        cmdtbl->prdt_entry[i].dbc = 8 * 1024 - 1;
+        cmdtbl->prdt_entry[i].dbc = kSectorsPerEntry * 512 - 1;
         cmdtbl->prdt_entry[i].i = 1;
-        buf += 8 * 1024;
-        left -= 16;
+        buf += kSectorsPerEntry * 512;
+        left -= kSectorsPerEntry;
     }
 
     cmdtbl->prdt_entry[i].dba = buf & 0xFFFFFFFF;
@@ -463,7 +470,36 @@ bool AHCIPort::issue(int slot, uint8_t cmd, uint64_t lba, uint32_t count) {
 // off, so a command the drive never completes must not be waited for
 // forever: on the boot CPU that stops the clock tick, and with it the whole
 // system. Returns false on a task-file error or after kCommandTimeoutMs.
+namespace {
+// What the disks did, logged every 5 s while they work: how much of the time
+// goes to commands (a CPU waits with interrupts off through each).
+struct DiskTally {
+    uint64_t reads, readSectors, smallReads, writes, writeSectors, waitNs, lastLogMs;
+} gTally;
+
+void tallyCommand(uint8_t cmd, uint32_t count, uint64_t ns) {
+    DiskTally& t = gTally;
+    if (cmd == ATA_CMD_WRITE_DMA_EX) {
+        t.writes++;
+        t.writeSectors += count;
+    } else {
+        t.reads++;
+        t.readSectors += count;
+        if (count <= 8) t.smallReads++;
+    }
+    t.waitNs += ns;
+    const uint64_t now = time_get_uptime_ms();
+    if (now - t.lastLogMs >= 5000) {
+        t.lastLogMs = now;
+        Console::get().log("[ahci] t={} ms: reads {} ({} of 4 KiB or less, {} MiB), writes {} ({} MiB), {} ms in commands",
+                           now, t.reads, t.smallReads, t.readSectors / 2048, t.writes, t.writeSectors / 2048,
+                           t.waitNs / 1000000);
+    }
+}
+}
+
 bool AHCIPort::waitForCompletion(int slot, uint8_t cmd, uint64_t lba, uint32_t count) {
+    const uint64_t startNs = time_get_uptime_ns();
     const uint64_t start = time_get_uptime_ms();
     const uint64_t deadline = start + kCommandTimeoutMs;
     g_ahciDebug.cmd = cmd;
@@ -508,6 +544,7 @@ bool AHCIPort::waitForCompletion(int slot, uint8_t cmd, uint64_t lba, uint32_t c
         }
         if ((port->ci & (1u << slot)) == 0) {
             g_ahciDebug.startMs = 0;
+            tallyCommand(cmd, count, time_get_uptime_ns() - startNs);
             // A slow command (a drive spinning up, read retries) holds this
             // CPU with interrupts off all along: say which one it was.
             const uint64_t tookMs = time_get_uptime_ms() - start;
@@ -716,8 +753,9 @@ SATABlockDevice::SATABlockDevice(AHCIPort* port) : port(port), totalSize(0), dma
     // because it uses an identity-mapped PMM frame; the old read()/write() used
     // kmalloc_aligned() memory, whose physical mapping is not guaranteed to be
     // usable for DMA here. Using an identity-mapped frame mirrors the proven
-    // IDENTIFY path. 64 KiB matches the PRDT capacity (8 entries * 8 KiB).
-    const uint64_t kDmaBytes = 64 * 1024;
+    // IDENTIFY path. 1 MiB a command: on a hard disk every command costs a
+    // seek or a rotation, and 64 KiB ones made a 512 KiB read eight of them.
+    const uint64_t kDmaBytes = 1024 * 1024;
     const uint64_t pages = (kDmaBytes + PMM::PAGE_SIZE - 1) / PMM::PAGE_SIZE;
     uint64_t frame = PMM::AllocFrames(pages);
     if (frame) {
@@ -763,9 +801,7 @@ bool SATABlockDevice::read(uint64_t offset, void* buffer, uint64_t size) {
         // image's bytes instead of the freshly DMA'd sector data.
         const uint8_t* src =
             reinterpret_cast<const uint8_t*>(VMM::PhysToVirt(reinterpret_cast<uint64_t>(dmaBuffer))) + sectorOffset;
-        for (uint64_t i = 0; i < chunk; i++) {
-            dst[i] = src[i];
-        }
+        memcpy(dst, src, chunk);
 
         dst += chunk;
         curOffset += chunk;
@@ -808,9 +844,7 @@ bool SATABlockDevice::write(uint64_t offset, const void* buffer, uint64_t size) 
         // physical dmaBuffer address below.
         uint8_t* dmaDst =
             reinterpret_cast<uint8_t*>(VMM::PhysToVirt(reinterpret_cast<uint64_t>(dmaBuffer))) + sectorOffset;
-        for (uint64_t i = 0; i < chunk; i++) {
-            dmaDst[i] = src[i];
-        }
+        memcpy(dmaDst, src, chunk);
 
         if (!port->write(sector, sectorCount, dmaBuffer)) {
             return false;

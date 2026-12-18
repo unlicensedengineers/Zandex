@@ -13,6 +13,7 @@
 #                 (desktop_driver.c has content_shell on /cr/hello.html)
 #   DRIVER_CFLAGS for desktop_driver.c (-DEXTRA_ENV='"INSTANTOS_OZONE_LOG=1"')
 #   SKIP_STAGE=1  reuse the last disk;  DISK_MB (2560);  QEMU_* as there
+#   DISK_OPTS     more -drive options (throttling.iops-total=100: a hard disk's seeks)
 #   DISK_CACHE    QEMU's cache mode for the throwaway disk (unsafe: a flush is no
 #                 host fsync, which on hippo held QEMU's lock for seconds)
 set -euo pipefail
@@ -63,7 +64,7 @@ timeout "${QEMU_TIMEOUT:-900}" qemu-system-x86_64 \
   -drive "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd" \
   -drive "if=pflash,format=raw,file=$OUT_DIR/OVMF_VARS.fd" \
   -drive "file=$OUT_DIR/desktop.iso,media=cdrom" \
-  -device ich9-ahci,id=ahci -drive "id=d0,file=$OUT_DIR/run.img,if=none,format=raw,cache=${DISK_CACHE:-unsafe}" -device ide-hd,drive=d0,bus=ahci.0 \
+  -device ich9-ahci,id=ahci -drive "id=d0,file=$OUT_DIR/run.img,if=none,format=raw,cache=${DISK_CACHE:-unsafe}${DISK_OPTS:+,$DISK_OPTS}" -device ide-hd,drive=d0,bus=ahci.0 \
   -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 \
   -device virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off -netdev "${NETDEV:-user,id=net0}" \
   -accel "${QEMU_ACCEL:-kvm}" -cpu max,+tsc -m "${QEMU_MEM:-4G}" -smp "${QEMU_SMP:-4}" -display none -monitor none \

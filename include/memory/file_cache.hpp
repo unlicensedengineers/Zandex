@@ -19,7 +19,11 @@ class FileSystem;
 // used with or without the big kernel lock.
 namespace FileCache {
 
-constexpr uint64_t kClusterPages = 128;   // read at a time, and mapped around a fault
+constexpr uint64_t kClusterPages = 128;   // mapped around a fault
+// Read at a time: 2 MiB. On a hard disk a command costs a seek (~10 ms) and
+// 2 MiB more transfer about as much, and programs touch most of their files'
+// pages (Chromium read 267 of its 220 MB binary's MiB in 512 KiB pieces).
+constexpr uint64_t kReadPages = 512;
 
 bool caches(VNode* node);
 
@@ -32,6 +36,12 @@ uint64_t get(VNode* node, uint64_t page);
 // changed meanwhile. False: nothing was kept (no memory, a read error, or
 // changes all eight times).
 bool fill(VNode* node, uint64_t page, uint64_t pages);
+
+// read() of a file on a disk (ext4) through the cache: what is here is copied,
+// a miss reads its cluster (read-ahead). How many bytes (0 at the end), or -1
+// when the cache cannot serve it; *whole: it served all up to `size` or the
+// end, else the rest is for the caller to read directly.
+int64_t read(VNode* node, void* buffer, uint64_t size, uint64_t offset, bool* whole);
 
 // The file's data changed from byte `from` on, `length` bytes of it (~0: all).
 void invalidate(FileSystem* fs, uint64_t inode, uint64_t from = 0, uint64_t length = ~0ULL);

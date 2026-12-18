@@ -26,6 +26,8 @@ struct File {
     Chunk** chunks;
     uint64_t chunkCapacity;
     File* next;
+    uint64_t size;   // the file's size when last asked, if sizeKnown
+    bool sizeKnown;
 };
 
 constexpr uint32_t kBuckets = 256;
@@ -86,7 +88,7 @@ uint64_t dropPages(File* f, uint64_t first, uint64_t last, uint64_t limit, May m
 int takeBuffer() {
     for (uint32_t i = 0; i < kBuffers; i++) {
         if (__atomic_exchange_n(&gBufferBusy[i], 1, __ATOMIC_ACQUIRE) != 0) continue;
-        if (!gBuffers[i]) gBuffers[i] = PMM::AllocFrames(FileCache::kClusterPages);
+        if (!gBuffers[i]) gBuffers[i] = PMM::AllocFrames(FileCache::kReadPages);
         if (gBuffers[i]) return static_cast<int>(i);
         __atomic_store_n(&gBufferBusy[i], 0, __ATOMIC_RELEASE);
         return -1;
@@ -114,7 +116,7 @@ bool makeRoom(FileSystem* fs, uint64_t inode, uint64_t page) {
             if (f && !needCapacity) needChunk = f->chunks[c] == nullptr;
         }
         if (!needFile && !needCapacity && !needChunk) return true;
-        File* newFile = needFile ? new File{fs, inode, nullptr, 0, nullptr} : nullptr;
+        File* newFile = needFile ? new File{fs, inode, nullptr, 0, nullptr, 0, false} : nullptr;
         Chunk** newChunks = needCapacity ? new Chunk*[needCapacity] : nullptr;
         Chunk* newChunk = needChunk ? new Chunk : nullptr;
         if ((needFile && !newFile) || (needCapacity && !newChunks) || (needChunk && !newChunk)) {
@@ -205,8 +207,8 @@ bool FileCache::fillOnce(VNode* node, uint64_t page, uint64_t filePages, bool* r
     FileSystem* fs = node->getFS();
     const uint64_t inode = node->getInode();
     const uint32_t bucket = bucketOf(fs, inode);
-    uint64_t first = page - page % kClusterPages;
-    uint64_t count = filePages - first < kClusterPages ? filePages - first : kClusterPages;
+    uint64_t first = page - page % kReadPages;
+    uint64_t count = filePages - first < kReadPages ? filePages - first : kReadPages;
     const int buffer = takeBuffer();
     uint64_t single = 0;
     uint8_t* to;
@@ -307,6 +309,7 @@ void FileCache::invalidate(FileSystem* fs, uint64_t inode, uint64_t from, uint64
         IrqSpinlockGuard guard(gLock);
         gChanges[bucket]++;
         if (File* f = findFile(bucket, fs, inode)) {
+            f->sizeKnown = false;
             const uint64_t last = length == ~0ULL || from + length < from ? ~0ULL : (from + length - 1) / kPage;
             dropPages(f, from / kPage, last, ~0ULL, [](uint64_t) { return true; });
         }
@@ -326,6 +329,69 @@ uint64_t FileCache::reclaim(uint64_t pages) {
         }
     }
     return done;
+}
+
+int64_t FileCache::read(VNode* node, void* buffer, uint64_t size, uint64_t offset, bool* whole) {
+    *whole = false;
+    FileSystem* fs = node ? node->getFS() : nullptr;
+    if (!fs || !fs->isBlockBacked() || !caches(node) || size == 0) return -1;
+    const uint64_t inode = node->getInode();
+    const uint32_t bucket = bucketOf(fs, inode);
+    // The size: remembered since the last change, else asked (which takes the
+    // storage lock) and remembered if nothing changed meanwhile.
+    uint64_t fileSize = 0;
+    bool known = false;
+    uint32_t changes;
+    {
+        IrqSpinlockGuard guard(gLock);
+        changes = gChanges[bucket];
+        if (File* f = findFile(bucket, fs, inode); f && f->sizeKnown) {
+            fileSize = f->size;
+            known = true;
+        }
+    }
+    if (!known) {
+        FileStats st{};
+        if (!node->ops->stat || node->ops->stat(node, &st) != 0) return -1;
+        fileSize = st.size;
+    }
+    if (offset >= fileSize) {
+        *whole = true;
+        return 0;
+    }
+    if (size > fileSize - offset) size = fileSize - offset;
+    const uint64_t filePages = (fileSize + kPage - 1) / kPage;
+    auto* out = static_cast<uint8_t*>(buffer);
+    uint64_t done = 0;
+    int misses = 0;
+    while (done < size) {
+        const uint64_t at = offset + done;
+        const uint64_t page = at / kPage;
+        const uint64_t within = at % kPage;
+        uint64_t n = kPage - within;
+        if (n > size - done) n = size - done;
+        if (const uint64_t frame = get(node, page)) {
+            memcpy(out + done, reinterpret_cast<const uint8_t*>(VMM::PhysToVirt(frame)) + within, n);
+            PMM::FreeFrame(frame);   // get()'s reference
+            done += n;
+            misses = 0;
+            continue;
+        }
+        // A miss reads the page's cluster; one reclaimed again at once is
+        // tried twice more, then the rest is read directly.
+        if (misses++ >= 3 || !fill(node, page, filePages)) break;
+    }
+    if (!known && done) {
+        IrqSpinlockGuard guard(gLock);
+        if (gChanges[bucket] == changes) {
+            if (File* f = findFile(bucket, fs, inode)) {
+                f->size = fileSize;
+                f->sizeKnown = true;
+            }
+        }
+    }
+    *whole = done == size;
+    return done ? static_cast<int64_t>(done) : -1;
 }
 
 uint64_t FileCache::pages() {
