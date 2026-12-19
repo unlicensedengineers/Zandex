@@ -71,8 +71,16 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     }
     int st = 0;
     SC3(N_WAIT, child, &st, 0);
-    sw("[crtest] shell ended ");
-    sdec((st & 0x7f) ? 1000 + (st & 0x7f) : (st >> 8) & 0xff);
-    sw("\n");
+    /* One write: two let another process's log line in between. */
+    {
+        static char line[64] = "[crtest] shell ended ";
+        int v = (st & 0x7f) ? 1000 + (st & 0x7f) : (st >> 8) & 0xff;
+        char d[12];
+        int k = 0, at = 21;
+        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+        while (k) line[at++] = d[--k];
+        line[at++] = '\n';
+        swn(line, (u64)at);
+    }
     for (;;) msleep(1000);
 }

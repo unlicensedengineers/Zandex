@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Hello from Electron</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #3060d0; color: #fff;
+               font: 32px sans-serif; display: flex; align-items: center; justify-content: center; }
+</style></head>
+<body><div id="t">Electron on Zandex</div>
+<script>
+  window.zandex.ping(41).then((n) => {
+    document.getElementById('t').textContent += ' \u00b7 ' + n;
+    window.zandex.ready(navigator.userAgent + ' ping=' + n);
+  });
+</script></body></html>

@@ -422,6 +422,7 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
                            int32_t maxHeight) {
     switch (action) {
         case WindowControlAction::Restore:
+            state &= ~WindowStateWantsMaximize;
             if (state & WindowStateClosed) {
                 break;
             }
@@ -441,6 +442,7 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
             }
             break;
         case WindowControlAction::Maximize:
+            state &= ~WindowStateWantsMaximize;
             if (state & WindowStateClosed) {
                 break;
             }
@@ -477,6 +479,11 @@ void WindowObject::control(WindowControlAction action, int32_t maxX, int32_t max
             break;
         case WindowControlAction::RequestWindowed:
             state &= ~WindowStateWantsFullscreen;
+            break;
+        case WindowControlAction::RequestMaximize:
+            if ((state & WindowStateClosed) == 0) {
+                state |= WindowStateWantsMaximize;
+            }
             break;
         case WindowControlAction::Fullscreen:
             if (state & WindowStateClosed) {

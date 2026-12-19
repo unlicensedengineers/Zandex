@@ -16,7 +16,9 @@ PORT="${PORT:-$HOME/chromium-port}"
 SRC="$PORT/src"
 OUT="${OUT:-out/instantos}"
 CLANG="$SRC/third_party/llvm-build/Release+Asserts/bin"
-export PATH="$PORT/depot_tools:$PATH" DEPOT_TOOLS_UPDATE=0
+# depot_tools last: its gn wrapper fails without gclient's bootstrap, and
+# Electron's Node runs `gn` (tools/electron-port/build.sh puts the tree's first).
+export PATH="$PATH:$PORT/depot_tools" DEPOT_TOOLS_UPDATE=0
 [ -e "$TREE/tools/ladybird-port/instantos-c++" ] || ln -s instantos-cc "$TREE/tools/ladybird-port/instantos-c++"
 
 # Linux's kernel headers (linux/, asm/, asm-generic/) from Chromium's host
@@ -95,6 +97,11 @@ mkdir -p "$SRC/ui/ozone/platform/instantos"
 for f in "$here"/ozone/*; do
   tr -d '\r' < "$f" > "$SRC/ui/ozone/platform/instantos/.new"
   put "$SRC/ui/ozone/platform/instantos/.new" "$SRC/ui/ozone/platform/instantos/$(basename "$f")"
+done
+# File dialogs through /bin/file-chooser (tools/chromium-port/shell_dialogs).
+for f in "$here"/shell_dialogs/*; do
+  tr -d '\r' < "$f" > "$SRC/ui/shell_dialogs/.new"
+  put "$SRC/ui/shell_dialogs/.new" "$SRC/ui/shell_dialogs/$(basename "$f")"
 done
 # Sound through audio-manager (tools/chromium-port/audio).
 mkdir -p "$SRC/media/audio/instantos"

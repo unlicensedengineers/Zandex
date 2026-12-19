@@ -1,0 +1,16 @@
+// Code - OSS (VS Code built from its open source), /Apps/Code (plans/layout.md):
+// Electron and the app are in stuff/ (tools/electron-port/make-vscode-item.sh),
+// code.app runs stuff/bin/code.
+{
+	"name": "Code - OSS",
+	"description": {
+		"default": "VS Code, built from its open source: an editor for code with a terminal and extensions",
+	},
+	"launch": "code.app",
+	"icon": "code.svg",
+	"keywords": ["vscode", "vs code", "visual studio code", "code", "editor", "ide", "programming", "developer"],
+	"extra": {
+		"window": "Code - OSS",   // "FILE - FOLDER - Code - OSS"
+		"note": "Editor",
+	},
+}

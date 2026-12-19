@@ -34,8 +34,10 @@ namespace {
 constexpr long kSysWindowControl = 59;
 constexpr long kRequestFullscreen = 6;
 constexpr long kRequestWindowed = 7;
-constexpr long kMaximize = 2;
-constexpr long kRestore = 0;
+// The owner's own requests (Maximize and Restore are the compositor's: it
+// knows the work area); the compositor maximizes into the work area.
+constexpr long kRequestMaximize = 18;
+constexpr long kRequestRestore = 19;
 
 // Key event modifiers (KeyModifiers in syscall.hpp).
 constexpr uint16_t kModShift = 1 << 0;
@@ -396,8 +398,8 @@ void InstantOSWindow::SetFullscreen(bool fullscreen, int64_t target_display_id) 
 
 void InstantOSWindow::Maximize() {
   if (!window_) return;
-  instantos_syscall(kSysWindowControl, static_cast<long>(window_), kMaximize, 0,
-                    0, 0);
+  instantos_syscall(kSysWindowControl, static_cast<long>(window_), kRequestMaximize,
+                    0, 0, 0);
   SetState(PlatformWindowState::kMaximized);
 }
 
@@ -413,8 +415,8 @@ void InstantOSWindow::Restore() {
     SetFullscreen(false, 0);
     return;
   }
-  instantos_syscall(kSysWindowControl, static_cast<long>(window_), kRestore, 0,
-                    0, 0);
+  instantos_syscall(kSysWindowControl, static_cast<long>(window_), kRequestRestore,
+                    0, 0, 0);
   SetState(PlatformWindowState::kNormal);
 }
 

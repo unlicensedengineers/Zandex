@@ -207,7 +207,10 @@ enum WindowStateFlags : uint32_t {
     // Its owner asked for the pointer (RequestPointerLock): while the window
     // has the focus the compositor hides the pointer and sends it every
     // pointer event (deltaX/deltaY are the motion; x, y stay put).
-    WindowStateWantsPointerLock = 1 << 6
+    WindowStateWantsPointerLock = 1 << 6,
+    // Its owner asked for it maximized (RequestMaximize); the compositor
+    // maximizes it into the work area, which clears this.
+    WindowStateWantsMaximize = 1 << 7
 };
 
 // CompositorCreateWindow's flags.
@@ -255,7 +258,12 @@ enum class WindowControlAction : uint32_t {
     // The owner, on an ordinary window of its own that is neither maximized
     // nor fullscreen: its content becomes maxWidth x maxHeight (1 to 8192);
     // a Resized event follows. Programs whose windows size themselves (Qt).
-    RequestResize = 17
+    RequestResize = 17,
+    // The owner, on an ordinary window of its own: maximized (sets
+    // WindowStateWantsMaximize; the compositor knows the work area), and back
+    // from maximized (as Restore). Electron and Chromium's windows.
+    RequestMaximize = 18,
+    RequestRestore = 19
 };
 
 struct WindowInfo {

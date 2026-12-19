@@ -1,0 +1,52 @@
+#!/bin/sh
+# stuff/bin/code of the Code - OSS bundle: Code - OSS (VS Code's open source)
+# on our Electron, lib/code-oss/code-oss, on the InstantOS Ozone platform. No
+# sandbox or zygote (the kernel has neither seccomp nor namespaces).
+#
+# Drawing, as the Chromium bundle's: egl (Mesa's GLES, zero copy) when the
+# system has a GPU node, else the CPU. CODE_GPU, else the first word of
+# ~/.config/code-oss-gpu, chooses: egl, vulkan, swiftshader, off.
+# ~/.config/code-oss-flags.conf adds Electron flags (# starts a comment).
+#
+# On a first start (no settings file yet) the user's settings get Zandex's
+# defaults: maximized windows, the system's title bar, no telemetry or update
+# checks (the Store updates it).
+d=${0%/*}
+# The bundle's fonts unless a fontconfig file that exists is set: without one
+# Chromium's font code stops at the first text.
+if [ -z "${FONTCONFIG_FILE:-}" ] || [ ! -f "$FONTCONFIG_FILE" ]; then
+  export FONTCONFIG_FILE="$d/../share/fonts.conf"
+fi
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+user="$config/Code - OSS/User"
+if [ ! -e "$user/settings.json" ] && mkdir -p "$user" 2>/dev/null; then
+  cat > "$user/settings.json" <<'JSON'
+{
+  // Zandex's defaults for Code - OSS (written once, at the first start).
+  "window.newWindowDimensions": "maximized",
+  "window.titleBarStyle": "native",
+  "workbench.startupEditor": "none",
+  "telemetry.telemetryLevel": "off",
+  "update.mode": "none",
+  "extensions.autoCheckUpdates": true,
+  "chat.disableAIFeatures": true
+}
+JSON
+fi
+mode=${CODE_GPU:-}
+[ -z "$mode" ] && [ -f "$config/code-oss-gpu" ] && read -r mode _ < "$config/code-oss-gpu"
+[ -z "$mode" ] && mode=auto
+if [ "$mode" = auto ]; then
+  if [ -e /dev/dri/renderD128 ]; then mode=egl; else mode=off; fi
+fi
+case "$mode" in
+  egl)         gpu="--use-gl=egl --ignore-gpu-blocklist" ;;
+  vulkan)      gpu="--use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist" ;;
+  swiftshader) gpu="--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" ;;
+  *)           gpu="--disable-gpu" ;;
+esac
+extra=
+[ -f "$config/code-oss-flags.conf" ] && extra=$(sed 's/#.*//' "$config/code-oss-flags.conf")
+# $gpu and $extra split into words on purpose.
+exec "$d/../lib/code-oss/code-oss" --ozone-platform=instantos $gpu \
+  --no-sandbox --no-zygote --password-store=basic $extra "$@"

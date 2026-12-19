@@ -7,6 +7,27 @@ import sys, os
 PA = 'base/allocator/partition_allocator/src/partition_alloc/'
 
 EDITS = [
+    # File dialogs through /bin/file-chooser (tools/chromium-port/shell_dialogs,
+    # copied in by build.sh): without D-Bus or GTK there was none at all.
+    ('ui/shell_dialogs/shell_dialog_linux.cc',
+     """    std::unique_ptr<SelectFilePolicy> policy) {
+#if BUILDFLAG(USE_DBUS)""",
+     """    std::unique_ptr<SelectFilePolicy> policy) {
+#if defined(__INSTANTOS__)
+  return new SelectFileDialogZandex(listener, std::move(policy));
+#elif BUILDFLAG(USE_DBUS)"""),
+    ('ui/shell_dialogs/shell_dialog_linux.cc',
+     '#include "ui/shell_dialogs/select_file_policy.h"\n',
+     '#include "ui/shell_dialogs/select_file_policy.h"\n#include "ui/shell_dialogs/select_file_dialog_zandex.h"\n'),
+    ('ui/shell_dialogs/BUILD.gn',
+     """      "shell_dialog_linux.cc",
+    ]
+    deps += [ "//ui/linux:linux_ui" ]""",
+     """      "shell_dialog_linux.cc",
+      "select_file_dialog_zandex.cc",
+      "select_file_dialog_zandex.h",
+    ]
+    deps += [ "//ui/linux:linux_ui" ]"""),
     # The media pipeline's errors reach the log (only DVLOG, off in release
     # builds, had them): a video that fails says why. INSTANTOS_MEDIA_LOG=1
     # logs every media event.

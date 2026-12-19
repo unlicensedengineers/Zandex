@@ -652,7 +652,9 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
                              action == static_cast<uint64_t>(WindowControlAction::RequestPointerLock) ||
                              action == static_cast<uint64_t>(WindowControlAction::ReleasePointerLock) ||
                              action == static_cast<uint64_t>(WindowControlAction::WarpPointer) ||
-                             action == static_cast<uint64_t>(WindowControlAction::RequestResize);
+                             action == static_cast<uint64_t>(WindowControlAction::RequestResize) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestMaximize) ||
+                             action == static_cast<uint64_t>(WindowControlAction::RequestRestore);
     if (current && ownerAction) {
         // A program asks for (or leaves) fullscreen on a window of its own; the
         // compositor sees the request in the window's state and carries it out.
@@ -670,6 +672,12 @@ uint64_t Syscall::sys_window_control(uint64_t windowId, uint64_t action, uint64_
         WindowControlAction what = static_cast<WindowControlAction>(action);
         if (what == WindowControlAction::RequestMinimize) {
             what = WindowControlAction::Minimize;
+        }
+        if (what == WindowControlAction::RequestRestore) {
+            what = WindowControlAction::Restore;
+        }
+        if (what == WindowControlAction::RequestMaximize && (window->getFlags() & WindowFlagPopup) != 0) {
+            return static_cast<uint64_t>(-1);
         }
         const bool popupAction = what == WindowControlAction::PopupPlace || what == WindowControlAction::PopupShow ||
                                  what == WindowControlAction::PopupHide;

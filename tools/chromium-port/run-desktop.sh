@@ -12,6 +12,7 @@
 #   PROGRAM_ARGV  the program and its arguments, C strings separated by commas
 #                 (desktop_driver.c has content_shell on /cr/hello.html)
 #   DRIVER_CFLAGS for desktop_driver.c (-DEXTRA_ENV='"INSTANTOS_OZONE_LOG=1"')
+#   STAGE         the script that fills the disk (stage.sh; tools/electron-port's)
 #   SKIP_STAGE=1  reuse the last disk;  DISK_MB (2560);  QEMU_* as there
 #   DISK_OPTS     more -drive options (throttling.iops-total=100: a hard disk's seeks)
 #   DISK_CACHE    QEMU's cache mode for the throwaway disk (unsafe: a flush is no
@@ -25,7 +26,7 @@ B="$tree/build"
 mkdir -p "$OUT_DIR"
 if [ "${SKIP_STAGE:-0}" != 1 ]; then
   rm -rf "$OUT_DIR/root"
-  bash "$here/stage.sh" "$OUT_DIR/root"
+  bash "${STAGE:-$here/stage.sh}" "$OUT_DIR/root"
   rm -f "$OUT_DIR/root.img"; truncate -s "${DISK_MB}M" "$OUT_DIR/root.img"
   mke2fs -q -F -b 4096 -O "has_journal,extent,filetype,sparse_super,^metadata_csum,^64bit,^uninit_bg,^dir_index" \
     -E lazy_itable_init=0,lazy_journal_init=0 -d "$OUT_DIR/root" "$OUT_DIR/root.img"
