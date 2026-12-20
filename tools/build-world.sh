@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds Zandex with its ported userland: mlibc, bash, the GNU tools, TLS and
-# curl, NetSurf, e2fsprogs, Lua and TinyCC, then the ISO that bundles them.
+# curl, e2fsprogs, Lua and TinyCC, then the ISO that bundles them.
 # Each port is a script in the repo's tools/; this only runs them in
 # dependency order and keeps going when one fails, so one broken port does not
 # cost the rest. Run it on Ubuntu 24.04 (the Zandex WSL distro, or CI:
@@ -72,8 +72,6 @@ step libcurl      "$B/mlibc-root/lib/libcurl.a"         tools/build-libcurl.sh
 step curl         "$B/curl/curl"                        tools/build-curl.sh
 step libpng       "$B/mlibc-root/lib/libpng16.a"        tools/build-libpng.sh
 step libjpeg      "$B/mlibc-root/lib/libjpeg.a"         tools/build-libjpeg.sh
-step netsurf-libs ""                                    tools/build-netsurf-libs.sh
-step netsurf      "$B/netsurf-port/netsurf-3.11/nsfb"   tools/build-netsurf.sh
 step e2fsprogs    "$B/e2fsprogs/mke2fs"                 tools/build-e2fsprogs.sh
 step lua          "$B/lua/item/files/bin/lua"                          tools/build-lua.sh
 

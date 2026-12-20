@@ -8,6 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 TAG=20261124
 URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+# kernel.org's official mirror: git.kernel.org answers automated clients with
+# 503 now and then (CI). Every file is checked by its SHA-256 either way.
+MIRROR="https://gitlab.com/kernel-firmware/linux-firmware/-/raw"
 OUT="${BUILD_DIR:-build}/firmware"
 
 # path  sha256  (the driver that requests it)
@@ -39,7 +42,13 @@ for entry in "${FILES[@]}"; do
     path=$1 sum=$2 dst="$OUT/$1"
     if [ -f "$dst" ] && echo "$sum  $dst" | sha256sum -c --status; then continue; fi
     mkdir -p "$(dirname "$dst")"
-    curl -fsSL "$URL/$path?h=$TAG" -o "$dst.part"
+    ok=0
+    for try in 1 2 3; do
+        if curl -fsSL --retry 2 "$URL/$path?h=$TAG" -o "$dst.part" ||
+           curl -fsSL --retry 2 "$MIRROR/$TAG/$path" -o "$dst.part"; then ok=1; break; fi
+        sleep $((try * 5))
+    done
+    if [ $ok = 0 ]; then echo "fetch-firmware: could not download $path" >&2; exit 1; fi
     if ! echo "$sum  $dst.part" | sha256sum -c --status; then
         echo "fetch-firmware: $path does not match its checksum" >&2
         rm -f "$dst.part"; exit 1
