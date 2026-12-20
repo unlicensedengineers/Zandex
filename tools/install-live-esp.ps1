@@ -14,8 +14,18 @@
 #    installed system's \EFI\InstantOS and Windows' files stay as they are.
 #    (iboot reads the iboot.cfg beside itself from 0.1.0-alpha.17 on; older
 #    images would boot the installed system instead, so they are refused.)
-# 4. Adds "Zandex Live" to the firmware's boot menu (bcdedit), once.
-# 5. With -Next, the next restart goes to Zandex Live once (BootNext).
+# 4. The installed system's boot files: when \EFI\InstantOS\iboot.cfg names
+#    no kernel (an install made with install-limine-windows.ps1, which boots
+#    \EFI\BOOT's INSTANTOS.EFI and INITRD), copies those two to
+#    \EFI\InstantOS\kernel.efi and initrd and names them there, so it still
+#    boots the same files, and an update (which writes \EFI\InstantOS's)
+#    is what then starts.
+# 5. The boot menu: with Limine (limine.conf in \EFI\Limine, \EFI\BOOT or
+#    the root), a "/Zandex Live" entry (its old "/InstantOS (live,
+#    installer)" entry is replaced by it: that would now start the installed
+#    kernel); else
+#    "Zandex Live" in the firmware's boot menu (bcdedit), and with -Next the
+#    next restart goes there once.
 #
 # Then: restart, choose Zandex Live, sign in as Live; the installer opens and
 # offers "Update Zandex" for the installed partition. After that the installed
@@ -95,8 +105,14 @@ try {
         Get-ChildItem "$esp\EFI" | Format-Table Name, LastWriteTime -AutoSize | Out-String | Write-Host
         $free = (Get-PSDrive $letter).Free
         $need = (Get-ChildItem "$work\boot" | Measure-Object Length -Sum).Sum
+        $installedCfg = "$esp\EFI\InstantOS\iboot.cfg"
+        $seed = (Test-Path $installedCfg) -and -not ((Get-Content $installedCfg -Raw) -match '(?m)^\s*kernel=') -and
+                (Test-Path "$esp\EFI\BOOT\INSTANTOS.EFI") -and (Test-Path "$esp\EFI\BOOT\INITRD")
+        if ($seed) { $need += (Get-Item "$esp\EFI\BOOT\INSTANTOS.EFI").Length + (Get-Item "$esp\EFI\BOOT\INITRD").Length }
+        $limine = @("$esp\EFI\Limine\limine.conf", "$esp\EFI\BOOT\limine.conf", "$esp\limine.conf", "$esp\boot\limine\limine.conf") |
+                  Where-Object { Test-Path $_ } | Select-Object -First 1
         $old = Get-ChildItem "$esp\EFI\$dirName" -ErrorAction SilentlyContinue | Measure-Object Length -Sum
-        if ($free + $old.Sum -lt $need + 1MB) { throw "The EFI partition has $([math]::Round($free / 1MB)) MB free; Zandex Live needs $([math]::Round($need / 1MB)) MB." }
+        if ($free + $old.Sum -lt $need + 1MB) { throw "The EFI partition has $([math]::Round($free / 1MB)) MB free; this needs $([math]::Round($need / 1MB)) MB." }
 
         $backup = "D:\InstantOS-ESP-backup\$(Get-Date -Format yyyyMMdd-HHmmss)"
         # Windows keeps its live boot store locked; bcdedit /export saves it.
@@ -119,11 +135,54 @@ try {
         [IO.File]::WriteAllText("$dir\iboot.cfg", $cfg, (New-Object Text.ASCIIEncoding))
         Write-Host "Wrote \EFI\$dirName ($Version):"
         Get-ChildItem $dir | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+
+        # ---- 4. the installed system's boot files ---------------------------------
+        if ($seed) {
+            foreach ($pair in @(@("INSTANTOS.EFI", "kernel.efi"), @("INITRD", "initrd"))) {
+                if (-not (Test-Path "$esp\EFI\InstantOS\$($pair[1])")) {
+                    Copy-Item "$esp\EFI\BOOT\$($pair[0])" "$esp\EFI\InstantOS\$($pair[1]).new" -Force
+                    Move-Item "$esp\EFI\InstantOS\$($pair[1]).new" "$esp\EFI\InstantOS\$($pair[1])" -Force
+                }
+            }
+            $text = (Get-Content $installedCfg -Raw).TrimEnd() + "`r`nkernel=\EFI\InstantOS\kernel.efi`r`ninitrd=\EFI\InstantOS\initrd`r`n"
+            [IO.File]::WriteAllText("$installedCfg.new", $text, (New-Object Text.ASCIIEncoding))
+            Move-Item "$installedCfg.new" $installedCfg -Force
+            Write-Host "\EFI\InstantOS now names its own kernel and INITRD (copied from \EFI\BOOT); iboot.cfg:"
+            Write-Host $text
+        }
+
+        # ---- 5. the boot menu: Limine ---------------------------------------------
+        if ($limine) {
+            $conf = [IO.File]::ReadAllText($limine)
+            $nl = if ($conf.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $entry = "/$entryName$nl" +
+                     "    comment: Zandex $Version from its initrd alone, no disk mounted: update or install from here$nl" +
+                     "    protocol: efi$nl" +
+                     "    path: boot():/EFI/$dirName/iboot.efi$nl" +
+                     "    cmdline: root=none kernel=/EFI/$dirName/kernel.efi initrd=/EFI/$dirName/initrd$nl"
+            # The old live entry (or ours from a run before) is replaced where it
+            # stands, so default_entry's numbers still name the same entries.
+            $pattern = [regex]'(?ms)^/(Zandex Live|InstantOS \(live, installer\))[ \t]*\r?\n.*?(?=^/[^/]|\z)'
+            if ($pattern.IsMatch($conf)) {
+                $conf = $pattern.Replace($conf, ($entry + $nl).Replace('$', '$$'), 1)
+                $conf = $pattern.Replace($conf, '', -1, $pattern.Match($conf).Index + $entry.Length)
+            } else {
+                $conf = $conf.TrimEnd() + "$nl$nl" + $entry
+            }
+            [IO.File]::WriteAllText("$limine.new", $conf, (New-Object Text.ASCIIEncoding))
+            Move-Item "$limine.new" $limine -Force
+            Write-Host "Limine's menu ($($limine.Substring(2))) now reads:"
+            Write-Host $conf
+        }
     } finally {
         mountvol $esp /D | Out-Null
     }
 
-    # ---- 4. the boot menu entry --------------------------------------------------
+    # ---- 5. the boot menu without Limine: a firmware entry ---------------------
+    if ($limine) {
+        Write-Host "Done. Restart and choose $entryName in Limine's menu; sign in as Live and the installer offers Update Zandex."
+        return
+    }
     $id = $null
     $current = $null
     foreach ($line in (bcdedit /enum firmware)) {
@@ -141,7 +200,7 @@ try {
         Write-Host "Added boot entry $id (remove: bcdedit /delete $id)."
     }
 
-    # ---- 5. the next restart -----------------------------------------------------
+    # the next restart
     if ($Next -and $id) {
         bcdedit /set "{fwbootmgr}" bootsequence $id | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "bcdedit could not set the next boot." }
