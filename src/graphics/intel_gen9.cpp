@@ -279,6 +279,9 @@ bool IntelGen9Driver::initialize(iFramebuffer& fallback) {
     Console::get().drawHex(gmadr);
     Console::get().drawText("\n");
     logDiagnostics();
+    if (!isGen12()) {
+        probeOutputs();
+    }
 
     if (!recoverDisplayMode(fallback)) {
         Console::get().drawText("[i915] display: could not recover firmware mode\n");

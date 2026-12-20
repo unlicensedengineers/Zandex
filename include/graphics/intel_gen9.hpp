@@ -395,6 +395,14 @@ private:
     // Read-only register dump for bring-up on real hardware (nothing is
     // written): PCI GTT/stolen config, display pipes, engine rings, CPU PAT.
     void logDiagnostics();
+    // What drives the screen, read only (intel_gen9_outputs.cpp): transcoder,
+    // port, PLL, timings, and over DisplayPort's AUX channel the sink's DPCD
+    // and the monitor's EDID.
+    void probeOutputs();
+    int auxTransfer(uint32_t ctl, const uint8_t* send, uint32_t sendLen, uint8_t* reply, uint32_t replyCap);
+    bool dpcdRead(uint32_t ctl, uint32_t address, uint8_t* out, uint32_t length);
+    int auxI2c(uint32_t ctl, uint8_t command, const uint8_t* data, uint32_t length, uint8_t* out, uint32_t outCap);
+    bool auxReadEdid(uint32_t ctl, uint8_t* out, uint32_t blocks);
     bool recoverDisplayMode(iFramebuffer& fallback);
 
     uint16_t readConfig16(uint16_t offset) const;
