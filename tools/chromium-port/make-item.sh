@@ -14,7 +14,7 @@ tree="$(cd "$here/../.." && pwd)"
 # The item's own revision: a new one makes the Store offer an update.
 : "${ITEM_REV:=6}"
 export PATH="/usr/lib/llvm-20/bin:$PATH"
-src="$PORT/src"; B="$src/$BUILD_OUT"
+src="${CR_SRC:-$(if [ -d "$PORT/src-chrome" ]; then echo "$PORT/src-chrome"; else echo "$PORT/src"; fi)}"; B="$src/$BUILD_OUT"
 version="$(. "$src/chrome/VERSION"; echo "$MAJOR.$MINOR.$BUILD.$PATCH")"
 
 item="$OUT/chromium"; rm -rf "$item"
@@ -37,6 +37,10 @@ mkdir -p "$stuff/bin/locales"
 cp "$B"/locales/*.pak "$stuff/bin/locales/"
 
 cp "$here/bundle/fonts.conf" "$stuff/share/fonts.conf"
+# Chromium's test fonts (and their fonts.conf) are content_shell's data; a
+# tree that built only chrome makes them here.
+[ -d "$B/test_fonts" ] && [ -f "$B/etc/fonts/fonts.conf" ] || \
+  "$src/third_party/ninja/ninja" -C "$B" third_party/test_fonts:test_fonts etc/fonts/fonts.conf >/dev/null
 for f in Arimo Tinos Cousine; do cp "$B/test_fonts/$f"-*.ttf "$stuff/share/fonts/"; done
 cp "$B/test_fonts/NotoColorEmoji.ttf" "$stuff/share/fonts/"
 cp "$src/LICENSE" "$stuff/share/doc/LICENSE"

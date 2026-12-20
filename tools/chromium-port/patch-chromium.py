@@ -4,9 +4,55 @@ the argument. Each edit is (file, old, new); one already made is skipped, one
 whose old text is gone is an error."""
 import sys, os
 
+def replace_file(path, text):
+    """Writes a new file over path (never into it: src-chrome is a hard-linked
+    copy of src, and a write in place would change both)."""
+    tmp = path + ".zandex-new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    st = os.stat(path) if os.path.exists(path) else None
+    if st: os.chmod(tmp, st.st_mode & 0o7777)
+    os.replace(tmp, path)
+
 PA = 'base/allocator/partition_allocator/src/partition_alloc/'
 
 EDITS = [
+    # WebHID: Linux's HID service needs udev, so Create() gave null and
+    # HidManagerImpl observed it (a page binding WebHID, Discord's, crashed
+    # the browser process at address 0x40). An empty service instead: no
+    # devices, Connect fails.
+    ('services/device/hid/hid_service.cc',
+     """std::unique_ptr<HidService> HidService::Create() {
+#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && defined(USE_UDEV)
+  return std::make_unique<HidServiceLinux>();""",
+     """#if defined(__INSTANTOS__)
+namespace {
+class HidServiceNone final : public HidService {
+ public:
+  HidServiceNone() { FirstEnumerationComplete(); }
+  void Connect(const std::string& device_guid,
+               bool allow_protected_reports,
+               bool allow_fido_reports,
+               ConnectCallback callback) override {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(std::move(callback),
+                                  scoped_refptr<HidConnection>()));
+  }
+
+ private:
+  base::WeakPtr<HidService> GetWeakPtr() override {
+    return weak_factory_.GetWeakPtr();
+  }
+  base::WeakPtrFactory<HidServiceNone> weak_factory_{this};
+};
+}  // namespace
+#endif
+
+std::unique_ptr<HidService> HidService::Create() {
+#if defined(__INSTANTOS__)
+  return std::make_unique<HidServiceNone>();
+#elif (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)) && defined(USE_UDEV)
+  return std::make_unique<HidServiceLinux>();"""),
     # File dialogs through /bin/file-chooser (tools/chromium-port/shell_dialogs,
     # copied in by build.sh): without D-Bus or GTK there was none at all.
     ('ui/shell_dialogs/shell_dialog_linux.cc',
@@ -225,8 +271,22 @@ def main():
             print('patch-chromium: %s: text not found (or not unique)' % path, file=sys.stderr)
             bad = 1
             continue
-        open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+        replace_file(p, s.replace(old, new))
         print('patch-chromium:', path)
+    # The tree is shared with Electron (tools/electron-port), whose BoringSSL
+    # patches make bcm call RIPEMD-160, which only Electron's build compiles:
+    # Chromium's links then failed (RIPEMD160_Init undefined). Only once
+    # Electron's patches are in.
+    p = os.path.join(root, 'third_party/boringssl/BUILD.gn')
+    s = open(p, encoding='utf-8').read()
+    anchor = 'if (is_electron_build) {\n  # Needed to build a nodejs-compatible boringssl.'
+    extra = ('if (!is_electron_build) {\n'
+             '  # InstantOS: Electron\'s patches in the shared tree need it.\n'
+             '  all_sources += [ "decrepit/ripemd/internal.h", "decrepit/ripemd/ripemd.cc" ]\n'
+             '}\n\n')
+    if anchor in s and extra not in s:
+        replace_file(p, s.replace(anchor, extra + anchor))
+        print('patch-chromium:', 'third_party/boringssl/BUILD.gn')
     sys.exit(bad)
 
 main()

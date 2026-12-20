@@ -13,7 +13,11 @@ set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 TREE="$(cd "$here/../.." && pwd)"
 PORT="${PORT:-$HOME/chromium-port}"
-SRC="$PORT/src"
+# Chromium builds in its own tree, src-chrome (a hard-linked copy of src
+# without Electron's patches), when there is one; Electron (CR_SRC=src, set by
+# tools/electron-port/build.sh) in src. Files in them are replaced, never
+# written in place, so the copies stay apart.
+SRC="${CR_SRC:-$(if [ -d "$PORT/src-chrome" ]; then echo "$PORT/src-chrome"; else echo "$PORT/src"; fi)}"
 OUT="${OUT:-out/instantos}"
 CLANG="$SRC/third_party/llvm-build/Release+Asserts/bin"
 # depot_tools last: its gn wrapper fails without gclient's bootstrap, and
@@ -71,6 +75,7 @@ END
 done
 
 mkdir -p "$SRC/build/toolchain/instantos"
+rm -f "$SRC/build/toolchain/instantos/BUILD.gn"
 cat > "$SRC/build/toolchain/instantos/BUILD.gn" <<END
 import("//build/toolchain/gcc_toolchain.gni")
 

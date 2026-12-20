@@ -137,7 +137,15 @@ void SelectFileDialogZandex::SelectFileImpl(
       break;
     case SELECT_SAVEAS_FILE:
       request.mode = ZandexChooserRequest::Mode::kSave;
-      request.confirm_overwrite = show_overwrite_confirmation();
+      // Electron's SelectFileDialogLinux has the dialog options of its
+      // dialog.showSaveDialog (patched in); Chromium's has neither.
+      request.confirm_overwrite = [](auto* self) {
+        if constexpr (requires { self->show_overwrite_confirmation(); }) {
+          return self->show_overwrite_confirmation();
+        } else {
+          return true;
+        }
+      }(this);
       break;
     case SELECT_OPEN_MULTI_FILE:
       request.multiple = true;
@@ -147,7 +155,13 @@ void SelectFileDialogZandex::SelectFileImpl(
       break;
   }
   request.title = base::UTF16ToUTF8(title);
-  request.button = button_label();
+  request.button = [](auto* self) -> std::string {
+    if constexpr (requires { self->button_label(); }) {
+      return self->button_label();
+    } else {
+      return std::string();
+    }
+  }(this);
   request.path = default_path;
   if (request.path.empty()) {
     const base::FilePath* last = type == SELECT_SAVEAS_FILE

@@ -1473,7 +1473,20 @@ void Process::logStuckState(uint64_t nowMs, uint64_t userRip, uint64_t userRsp) 
         line.flush();
     }
 
-    line.put("[hang]     stack:");
+    logUserStack(rsp, "[hang]     stack:");
+    asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
+}
+
+// The return addresses on a user stack: words from rsp up (the top 16 KiB, as
+// far as it is mapped) that point into code the program ran, as file+offset.
+// Some are stale, but the first ones are the calls the thread is in.
+void Process::logUserStack(uint64_t rsp, const char* prefix) {
+    if (!sharedState || !sharedState->pageTable || rsp < 0x1000 || rsp >= 0x0000800000000000ULL) return;
+    HangLine line;
+    uint64_t savedCR3;
+    asm volatile("mov %%cr3, %0" : "=r"(savedCR3));
+    VMM::SetAddressSpace(sharedState->pageTable);
+    line.put(prefix);
     uint32_t found = 0;
     uint64_t lastPrinted = 0;
     uint64_t mappedPage = 0;
@@ -1500,11 +1513,11 @@ void Process::logStuckState(uint64_t nowMs, uint64_t userRip, uint64_t userRsp) 
         found++;
         if (line.full()) {
             line.flush();
-            line.put("[hang]     stack:");
+            line.put(prefix);
         }
     }
     asm volatile("mov %0, %%cr3" :: "r"(savedCR3) : "memory");
-    if (line.n > 18) line.flush();
+    if (line.n > __builtin_strlen(prefix)) line.flush();
 }
 
 bool Process::pollHasReadyFd(int64_t* fd, int16_t* revents) {

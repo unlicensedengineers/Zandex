@@ -504,6 +504,8 @@ public:
   // did not answer in 30 s): nothing else says what it was stuck in.
   // userRip/userRsp: where a thread dying of a signal was (else its syscall's).
   void logStuckState(uint64_t nowMs, uint64_t userRip = 0, uint64_t userRsp = 0);
+  // The return addresses on the user stack from rsp, one log line per few.
+  void logUserStack(uint64_t rsp, const char* prefix);
   // Blocked in poll with a descriptor that is ready now (its wake-up was lost):
   // the first such one, else false. Reads the poll array from its memory.
   bool pollHasReadyFd(int64_t* fd, int16_t* revents);

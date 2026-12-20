@@ -8,6 +8,16 @@ electron/shell/zandex) stand in for them. Each edit is checked: it either
 applies or is already there."""
 import os, re, shutil, sys
 
+def replace_file(path, text):
+    """Writes a new file over path (never into it: src-chrome is a hard-linked
+    copy of src, and a write in place would change both)."""
+    tmp = path + ".zandex-new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    st = os.stat(path) if os.path.exists(path) else None
+    if st: os.chmod(tmp, st.st_mode & 0o7777)
+    os.replace(tmp, path)
+
 SRC = sys.argv[1]
 E = os.path.join(SRC, "electron")
 here = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +31,7 @@ def edit(rel, old, new, count=1):
     if s.count(old) != count:
         failed.append(f"{rel}: {old[:60]!r} found {s.count(old)} times")
         return
-    open(p, "w").write(s.replace(old, new))
+    replace_file(p, s.replace(old, new))
 
 # --- BUILD.gn -------------------------------------------------------------
 edit("BUILD.gn", """if (is_linux) {
@@ -409,7 +419,24 @@ for name in os.listdir(os.path.join(here, "shell")):
     data = open(os.path.join(here, "shell", name)).read().replace("\r\n", "\n")
     target = os.path.join(dst, name)
     if not os.path.exists(target) or open(target).read() != data:
-        open(target, "w").write(data)
+        replace_file(target, data)
+
+# --- menu_bar.cc: a menu that closes inside RunMenu (it can on Zandex: the
+# popup's window goes at once) deletes its MenuDelegate there, and the
+# AddObserver after it used the freed object (Vesktop's browser process
+# crashed at addr 0x40). Observe before running it; OnMenuClosed tells the
+# observers before it deletes itself.
+edit("shell/browser/ui/views/menu_bar.cc", """  auto* menu_delegate = new MenuDelegate(this);
+  menu_delegate->RunMenu(menu_model_->GetSubmenuModelAt(id), source,
+                         event.IsKeyEvent()
+                             ? ui::mojom::MenuSourceType::kKeyboard
+                             : ui::mojom::MenuSourceType::kMouse);
+  menu_delegate->AddObserver(this);""", """  auto* menu_delegate = new MenuDelegate(this);
+  menu_delegate->AddObserver(this);
+  menu_delegate->RunMenu(menu_model_->GetSubmenuModelAt(id), source,
+                         event.IsKeyEvent()
+                             ? ui::mojom::MenuSourceType::kKeyboard
+                             : ui::mojom::MenuSourceType::kMouse);""")
 
 if failed:
     print("patch-electron.py: these edits did not apply:", *failed, sep="\n  ")

@@ -13,6 +13,7 @@
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
 PORT="${PORT:-$HOME/chromium-port}"
+export CR_SRC="$PORT/src"   # Electron's tree (Chromium's own is src-chrome)
 ALL="$PORT/src/electron/build/args/all.gn"
 # Electron's build runs npm/yarn scripts: a host Node.js with npm and corepack
 # (fetch.sh puts one in ~/hostnode).

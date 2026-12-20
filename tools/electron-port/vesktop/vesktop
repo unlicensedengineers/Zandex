@@ -1,0 +1,49 @@
+#!/bin/sh
+# stuff/bin/vesktop of the Vesktop bundle: Vesktop (an open-source Discord
+# client) on our Electron, lib/vesktop/vesktop, on the InstantOS Ozone
+# platform. No sandbox or zygote (the kernel has neither seccomp nor
+# namespaces).
+#
+# Drawing, as the Chromium bundle's: egl (Mesa's GLES, zero copy) when the
+# system has a GPU node, else the CPU. VESKTOP_GPU, else the first word of
+# ~/.config/vesktop-gpu, chooses: egl, vulkan, swiftshader, off.
+# ~/.config/vesktop-flags.conf adds Electron flags (# starts a comment).
+d=${0%/*}
+# The bundle's fonts (with colour emoji) unless a fontconfig file that exists
+# is set: without one Chromium's font code stops at the first text.
+if [ -z "${FONTCONFIG_FILE:-}" ] || [ ! -f "$FONTCONFIG_FILE" ]; then
+  export FONTCONFIG_FILE="$d/../share/fonts.conf"
+fi
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+# A first start skips Vesktop's setup window with Zandex's answers: no tray
+# (Zandex has none yet, so a window "minimised to tray" could not come back)
+# and no rich presence (no game detection here).
+data="$config/vesktop"
+if [ ! -e "$data/state.json" ] && mkdir -p "$data" 2>/dev/null; then
+  [ -e "$data/settings.json" ] || cat > "$data/settings.json" <<'JSON'
+{
+  "discordBranch": "stable",
+  "tray": false,
+  "minimizeToTray": false,
+  "arRPC": false
+}
+JSON
+  printf '{ "firstLaunch": false }\n' > "$data/state.json"
+fi
+mode=${VESKTOP_GPU:-}
+[ -z "$mode" ] && [ -f "$config/vesktop-gpu" ] && read -r mode _ < "$config/vesktop-gpu"
+[ -z "$mode" ] && mode=auto
+if [ "$mode" = auto ]; then
+  if [ -e /dev/dri/renderD128 ]; then mode=egl; else mode=off; fi
+fi
+case "$mode" in
+  egl)         gpu="--use-gl=egl --ignore-gpu-blocklist" ;;
+  vulkan)      gpu="--use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist" ;;
+  swiftshader) gpu="--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist" ;;
+  *)           gpu="--disable-gpu" ;;
+esac
+extra=
+[ -f "$config/vesktop-flags.conf" ] && extra=$(sed 's/#.*//' "$config/vesktop-flags.conf")
+# $gpu and $extra split into words on purpose.
+exec "$d/../lib/vesktop/vesktop" --ozone-platform=instantos $gpu \
+  --no-sandbox --no-zygote --password-store=basic $extra "$@"

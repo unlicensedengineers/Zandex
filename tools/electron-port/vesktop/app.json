@@ -1,0 +1,14 @@
+{
+    // Vesktop, an open-source Discord desktop client, on Zandex's Electron.
+    "name": "Vesktop",
+    "launch": "vesktop.app",
+    "icon": "vesktop.svg",
+    "description": {
+        "default": "Discord in its own window: chat, voice and video calls, screen sharing"
+    },
+    "keywords": ["discord", "chat", "voice", "messages", "vencord"],
+    "extra": {
+        "window": "Vesktop",
+        "note": "Discord"
+    }
+}

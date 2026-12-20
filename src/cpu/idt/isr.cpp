@@ -284,9 +284,13 @@ static void handleException(InterruptFrame* frame) {
         case 17: faultSignal = SIGBUS;  faultInfo = {1 /*BUS_ADRALN*/, 0, 0, 0, frame->rip}; break;
         default: break;
         }
+        // takeFaultSignal points the frame at the handler: keep where it was.
+        const uint64_t faultRip = frame->rip;
+        const uint64_t faultRsp = frame->rsp;
         if (current && current->takeFaultSignal(frame, faultSignal, faultInfo)) {
             // A fault a program's own handler takes is otherwise silent; the
-            // first few are logged (a handler that returns faults again).
+            // first few are logged (a handler that returns faults again), with
+            // the return addresses on its stack.
             static uint32_t handledLeft = 12;
             if (handledLeft) {
                 --handledLeft;
@@ -298,12 +302,23 @@ static void handleException(InterruptFrame* frame) {
                 con.drawText(") fault ");
                 con.drawNumber(static_cast<int64_t>(frame->interrupt));
                 con.drawText(" at rip ");
-                con.drawHex(frame->rip);
+                con.drawHex(faultRip);
+                const char* file = nullptr;
+                uint64_t offset = 0;
+                current->describeAddress(faultRip, &file, &offset);
+                if (file) {
+                    con.drawText(" (");
+                    con.drawText(file);
+                    con.drawText("+");
+                    con.drawHex(offset);
+                    con.drawText(")");
+                }
                 con.drawText(" addr ");
                 con.drawHex(faultInfo.addr);
                 con.drawText(" err ");
                 con.drawHex(frame->errCode);
                 con.drawText(", to its handler\n");
+                current->logUserStack(faultRsp, "[signal]   stack:");
             }
             return;
         }
