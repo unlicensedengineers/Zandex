@@ -60,7 +60,7 @@ jobs:
           path: |
             build
             !build/*.iso
-          key: ports-v1-${{ hashFiles('tools/build-*.sh', 'tools/fetch-*.sh', 'tools/netsurf-port/**', 'tools/ci/deps.sh', '.github/workflows/alpha.yml', 'outside/iUserApps/outside/mlibc-sysdeps/**') }}
+          key: ports-v1-${{ hashFiles('tools/build-*.sh', 'tools/fetch-*.sh', 'tools/mlibc/**', 'tools/netsurf-port/**', 'tools/ci/deps.sh', '.github/workflows/alpha.yml', 'outside/iUserApps/outside/mlibc-sysdeps/**') }}
 
       - name: Version
         id: v

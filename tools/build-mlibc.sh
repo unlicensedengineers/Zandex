@@ -83,6 +83,9 @@ fi
 # %ms, realpath(p, NULL), open_memstream) comes from the public malloc, which a
 # program may replace (Chromium's PartitionAlloc aborted on mlibc's own blocks),
 # and getserv*/getproto* give their frg::string memory back to mlibc's allocator.
+# instantos-home-lib.patch: ld.so searches $HOME/.local/lib after the system's
+# directories, where the Store installs an account's own libraries (apps
+# installed for one account could not find their libc++, SDL2 or Qt).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -93,7 +96,7 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-pathconf.patch" "$ROOT/tools/mlibc/instantos-cpuclock.patch" \
              "$ROOT/tools/mlibc/instantos-spawn.patch" "$ROOT/tools/mlibc/instantos-origin.patch" \
              "$ROOT/tools/mlibc/instantos-alloc.patch" "$ROOT/tools/mlibc/instantos-strtod.patch" \
-             "$ROOT/tools/mlibc/instantos-public-malloc.patch"; do
+             "$ROOT/tools/mlibc/instantos-public-malloc.patch" "$ROOT/tools/mlibc/instantos-home-lib.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then

@@ -1,0 +1,50 @@
+--- a/options/rtld/generic/main.cpp
++++ b/options/rtld/generic/main.cpp
+@@ -457,6 +457,7 @@
+ 	aux++;
+ 
+ 	const char *env_ld_library_path = nullptr;
++	const char *env_home = nullptr;
+ 	const char *env_ld_preload = nullptr;
+ 
+ 	auto match_config = [](frg::string_view v) {
+@@ -483,6 +484,9 @@
+ 		auto name = view.sub_string(0, s);
+ 		auto value = const_cast<char *>(view.data() + s + 1);
+ 
++		if(name == "HOME" && *value == '/')
++			env_home = value;
++
+ 		if(name == "LD_LIBRARY_PATH" && *value) {
+ 			env_ld_library_path = value;
+ 		}else if(name == "LD_PRELOAD" && *value) {
+@@ -581,6 +585,21 @@
+ 		libraryPaths->push_back(path);
+ 	}
+ 
++	// Zandex: an account's own libraries come last. The Store installs a
++	// user's dependencies (libc++, SDL2, Qt ...) in ~/.local/lib; only mlibc's
++	// loader looks there, so glibc programs under /Linux never meet them.
++	if (env_home && !rtldConfig.secureRequired) {
++		const char *suffix = "/.local/lib";
++		size_t n = 0, m = 0;
++		while (env_home[n]) n++;
++		while (suffix[m]) m++;
++		auto dir = static_cast<char *>(getAllocator().allocate(n + m + 1));
++		for (size_t i = 0; i < n; i++) dir[i] = env_home[i];
++		for (size_t i = 0; i < m; i++) dir[n + i] = suffix[i];
++		dir[n + m] = 0;
++		libraryPaths->push_back(frg::string_view{dir, n + m});
++	}
++
+ // This is here because libgcc will add a global constructor on glibc Linux
+ // (which is what it believes we are due to the aarch64-linux-gnu toolchain)
+ // in order to check if LSE atomics are supported.
+@@ -605,6 +624,7 @@
+ 
+ #else
+ 	(void)env_ld_library_path;
++	(void)env_home;
+ 	(void)env_ld_preload;
+ 	auto ehdr = reinterpret_cast<elf_ehdr*>(__ehdr_start);
+ 	phdr_pointer = reinterpret_cast<void*>((uintptr_t)ehdr->e_phoff + (uintptr_t)ehdr);
