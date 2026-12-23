@@ -187,6 +187,38 @@ bool posixCallAllowed(Process* process, uint64_t number) {
   return !enforce;
 }
 
+namespace {
+
+uint64_t linuxRange(Process* process, uint64_t op, uint64_t start, uint64_t length) {
+  if (!process || process->abiKind() != KindPosix) return syscall_error(SysErrInvalid);
+  switch (op) {
+    case LinuxRangeAdd: {
+      const uint64_t end = start + length;
+      if (!start || !length || end < start || end > 0x0000800000000000ULL) return syscall_error(SysErrInvalid);
+      const uint64_t r = process->addLinuxRange(start, end);
+      if (r == 0) {
+        auto& con = Console::get();
+        con.drawText("[linux] pid ");
+        con.drawNumber(process->getGroupPID());
+        con.drawText(" (");
+        con.drawText(process->getName());
+        con.drawText("): Linux code range ");
+        con.drawHex(start);
+        con.drawText("-");
+        con.drawHex(end);
+        con.drawText("\n");
+      }
+      return r;
+    }
+    case LinuxRangeRemove: return process->removeLinuxRange(start);
+    case LinuxRangeClear: process->clearLinuxRanges(); return 0;
+    case LinuxRangeCount: return static_cast<uint64_t>(process->linuxRangeCount());
+  }
+  return syscall_error(SysErrInvalid);
+}
+
+} // namespace
+
 uint64_t handleNative(Process* process, uint64_t number, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
   switch (static_cast<NativeCall>(number)) {
@@ -233,6 +265,7 @@ uint64_t handleNative(Process* process, uint64_t number, uint64_t a1, uint64_t a
     case NativeCall::PtyControl: return a2 == 0 ? syscall_error(SysErrInvalid) : Syscall::get().abiPty(a2, a1, a3, a4);
     case NativeCall::HandleControl: return NativeLibcCalls::handleControl(a1, a2, a3, a4);
     case NativeCall::StartupInfo: return NativeLibcCalls::startupInfo(a1, a2, a3);
+    case NativeCall::LinuxRange: return linuxRange(process, a1, a2, a3);
   }
   return syscall_error(SysErrNoSys);
 }

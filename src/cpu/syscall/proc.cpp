@@ -470,6 +470,7 @@ uint64_t Syscall::sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
         Abi::linuxRelease(current->linuxState());
         current->setLinuxState(nullptr);
     }
+    current->clearLinuxRanges();   // the code they named is gone
     current->setName(absolutePath);
 
     uint64_t kernelStack = current->getKernelStack() & ~0xFULL;
@@ -1312,8 +1313,9 @@ extern "C" void saveSyscallState(uint64_t* stack) {
     PerCPUData* cpu = getPerCPU();
     const bool parkedDead = cpu->deferredProcess &&
                             cpu->deferredProcess->getState() == ProcessState::Terminated;
-    // A Linux program's numbers are Linux's (abi/linux.cpp): always locked.
-    if (running && !parkedDead && running->abiKind() != Abi::KindLinux &&
+    // A Linux program's numbers are Linux's (abi/linux.cpp), and so are those
+    // made from a posix process's Linux code ranges: always locked.
+    if (running && !parkedDead && !running->linuxCallFrom(stack[12]) &&
         (syscallRunsWithoutBkl(stack[14]) || cpuTimeOfSelf(stack, running))) {
         running->syscallUnlocked = true;
         // What KernelLock::enter would have done at the outermost entry.

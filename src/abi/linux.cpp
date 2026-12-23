@@ -10,6 +10,11 @@
 // own trees (see linuxHostPath). Translated arguments are built in a per-thread
 // kernel buffer that the kernel's calls accept as user memory for the call's
 // duration (Process::kernelArgLo/Hi).
+//
+// A posix process's Linux code ranges (plans/widevine.md: a glibc library in
+// an mlibc program) come here too. Their table starts with 0-2 only (the fd
+// stash is the posix libc's), and their paths are the system's as they are:
+// no /Linux.
 
 #include <abi/abi.hpp>
 #include <common/krandom.hpp>
@@ -115,7 +120,7 @@ LinuxState* stateOf(Process* p) {
   st = newState();
   if (!st) return nullptr;
   const int count = p->getFdStashCount();
-  if (count >= 0 && p->getFdStash()) {
+  if (p->abiKind() == KindLinux && count >= 0 && p->getFdStash()) {
     const uint64_t* stash = p->getFdStash();
     if (growFds(st, count < 3 ? 3 : count)) {
       for (int i = 0; i < count && i < st->cap; ++i) {
@@ -206,9 +211,12 @@ struct LinuxCalls {
   LinuxState* st;
   uint8_t* scratch;      // kScratchBytes, taken as user memory for the call
   uint64_t used = 0;
+  // Absolute paths are in the Linux tree: a Linux program's. A posix
+  // process's Linux code range sees the system's paths as they are.
+  bool guestTree;
 
   LinuxCalls(Syscall& sys, Process* proc, LinuxState* state, uint8_t* buffer)
-      : s(sys), p(proc), st(state), scratch(buffer) {}
+      : s(sys), p(proc), st(state), scratch(buffer), guestTree(proc->abiKind() == Abi::KindLinux) {}
 
   // A piece of the scratch buffer; nullptr when it is used up.
   void* take(uint64_t bytes) {
@@ -247,7 +255,9 @@ struct LinuxCalls {
     }
     if (empty) *empty = false;
     if (raw[0] == '/') {
-      if (!Abi::linuxHostPath(raw, res, 512)) return Abi::err(SysErrNameTooLong);
+      if (guestTree ? !Abi::linuxHostPath(raw, res, 512) : !Abi::copyText(res, 512, raw)) {
+        return Abi::err(SysErrNameTooLong);
+      }
     } else if (dirfd == -100) {   // AT_FDCWD
       Abi::copyText(res, 512, raw);
     } else {
@@ -891,7 +901,7 @@ struct LinuxCalls {
   }
 
   uint64_t getcwd(uint64_t user, uint64_t size) {
-    const char* g = Abi::guestPath(p->getCwd());
+    const char* g = guestTree ? Abi::guestPath(p->getCwd()) : p->getCwd();
     uint64_t n = 0;
     while (g[n]) ++n;
     if (n + 1 > size) return Abi::uerr(SysErrRange);
@@ -908,7 +918,7 @@ struct LinuxCalls {
     if (Abi::isErr(n)) return n;
     out[n] = '\0';
     // Paths of ours (/proc/self/exe) as the program knows them.
-    const char* g = out[0] == '/' ? Abi::guestPath(out) : out;
+    const char* g = guestTree && out[0] == '/' ? Abi::guestPath(out) : out;
     uint64_t len = 0;
     while (g[len]) ++len;
     if (len > size) len = size;

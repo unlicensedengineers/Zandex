@@ -74,6 +74,18 @@ enum class NativeCall : uint64_t {
   // what a posix-child spawn left the new program (StartupInfoOp).
   HandleControl = 1059,    // (handle, HandleCtl, a, b)
   StartupInfo = 1060,      // (StartupInfoOp, a, b)
+  // Linux code ranges (plans/widevine.md): a posix process's syscalls made
+  // from [start, start + length) take Linux's numbers and structures
+  // (abi/linux.cpp), so a glibc library can run in an mlibc program. At most
+  // Process::kMaxLinuxRanges; a Linux or native process may not.
+  LinuxRange = 1061,       // (LinuxRangeOp, start, length) -> 0, or the count for LinuxRangeCount
+};
+
+enum LinuxRangeOp : uint64_t {
+  LinuxRangeAdd = 1,       // EEXIST if it overlaps one, ENOSPC when all are used
+  LinuxRangeRemove = 2,    // the one starting at `start`; ENOENT if none
+  LinuxRangeClear = 3,
+  LinuxRangeCount = 4,
 };
 
 enum HandleCtl : uint64_t {

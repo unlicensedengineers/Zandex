@@ -107,6 +107,11 @@ struct ProcessSharedState {
     void* abiTask = nullptr;      // abi/task.cpp's Task, with a reference, while it lives
     void* abiNamespace = nullptr; // abi/dir.cpp's Namespace, owned
     void* linuxState = nullptr;   // abi/linux.cpp's LinuxState, owned
+    // Linux code ranges: [start, end) each, end 0 when free. Written under the
+    // big kernel lock; syscall entry reads them without it (linuxCallFrom).
+    uint64_t linuxRangeStart[Process::kMaxLinuxRanges] = {};
+    uint64_t linuxRangeEnd[Process::kMaxLinuxRanges] = {};
+    uint32_t linuxRanges = 0;     // how many are in use
 
     ProcessSharedState()
         : pageTable(nullptr), mmapBase(0x0000600000000000UL), refCount(1), vmaList(nullptr), vmaHint(nullptr) {}
@@ -1310,13 +1315,14 @@ void Process::describeAddress(uint64_t addr, const char** file, uint64_t* offset
     }
 }
 
-void Process::forEachRegion(void (*emit)(void*, uint64_t, uint64_t, uint64_t, bool, const char*, uint64_t),
+void Process::forEachRegion(void (*emit)(void*, uint64_t, uint64_t, uint64_t, bool, const char*, uint64_t, uint64_t),
                             void* ctx) const {
     if (!sharedState) return;
     MmLockGuard mm(&sharedState->mmLock);
     for (VmaRegion* r = sharedState->vmaList; r; r = r->next) {
         const char* path = r->file && r->file->getPath()[0] ? r->file->getPath() : nullptr;
-        emit(ctx, r->start, r->end, r->prot, r->shared, path, path ? r->fileOffset : 0);
+        const uint64_t inode = path && r->file->getNode() ? r->file->getNode()->getInode() : 0;
+        emit(ctx, r->start, r->end, r->prot, r->shared, path, path ? r->fileOffset : 0, inode);
     }
 }
 
@@ -2048,6 +2054,69 @@ void* Process::linuxState() const {
 
 void Process::setLinuxState(void* s) {
     if (sharedState) sharedState->linuxState = s;
+}
+
+uint64_t Process::addLinuxRange(uint64_t start, uint64_t end) {
+    if (!sharedState) return syscall_error(SysErrInvalid);
+    ProcessSharedState* st = sharedState;
+    for (int i = 0; i < kMaxLinuxRanges; ++i) {
+        const uint64_t e = __atomic_load_n(&st->linuxRangeEnd[i], __ATOMIC_ACQUIRE);
+        if (e && st->linuxRangeStart[i] < end && start < e) return syscall_error(SysErrExists);
+    }
+    for (int i = 0; i < kMaxLinuxRanges; ++i) {
+        if (__atomic_load_n(&st->linuxRangeEnd[i], __ATOMIC_ACQUIRE)) continue;
+        // The start first: a reader that sees the end sees its start.
+        __atomic_store_n(&st->linuxRangeStart[i], start, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->linuxRangeEnd[i], end, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&st->linuxRanges, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return syscall_error(SysErrNoSpace);
+}
+
+uint64_t Process::removeLinuxRange(uint64_t start) {
+    if (!sharedState) return syscall_error(SysErrInvalid);
+    ProcessSharedState* st = sharedState;
+    for (int i = 0; i < kMaxLinuxRanges; ++i) {
+        if (!__atomic_load_n(&st->linuxRangeEnd[i], __ATOMIC_ACQUIRE) || st->linuxRangeStart[i] != start) continue;
+        // The end first, so no reader pairs a new start with this end.
+        __atomic_store_n(&st->linuxRangeEnd[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->linuxRangeStart[i], 0, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&st->linuxRanges, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return syscall_error(SysErrNoEntry);
+}
+
+void Process::clearLinuxRanges() {
+    if (!sharedState) return;
+    ProcessSharedState* st = sharedState;
+    for (int i = 0; i < kMaxLinuxRanges; ++i) {
+        __atomic_store_n(&st->linuxRangeEnd[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->linuxRangeStart[i], 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&st->linuxRanges, 0, __ATOMIC_RELEASE);
+}
+
+int Process::linuxRangeCount() const {
+    return sharedState ? static_cast<int>(__atomic_load_n(&sharedState->linuxRanges, __ATOMIC_ACQUIRE)) : 0;
+}
+
+bool Process::linuxCallFrom(uint64_t rip) const {
+    const ProcessSharedState* st = sharedState;
+    if (!st) return false;
+    if (st->abi == Abi::KindLinux) return true;
+    if (!__atomic_load_n(&st->linuxRanges, __ATOMIC_ACQUIRE)) return false;
+    // rip is the instruction after the 2-byte `syscall`: the call itself is
+    // at rip - 2.
+    const uint64_t at = rip - 2;
+    for (int i = 0; i < kMaxLinuxRanges; ++i) {
+        const uint64_t s1 = __atomic_load_n(&st->linuxRangeStart[i], __ATOMIC_ACQUIRE);
+        const uint64_t e = __atomic_load_n(&st->linuxRangeEnd[i], __ATOMIC_ACQUIRE);
+        const uint64_t s2 = __atomic_load_n(&st->linuxRangeStart[i], __ATOMIC_ACQUIRE);
+        if (e && s1 == s2 && at >= s1 && at < e) return true;
+    }
+    return false;
 }
 
 void* Process::abiTask() const {

@@ -1,0 +1,22 @@
+<!doctype html><html><body><video id=v muted autoplay width=320></video>
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@4.12.6/dist/shaka-player.compiled.js"></script>
+<script>
+function log(s){ console.log("WVTEST " + s); }
+(async () => {
+  try {
+    const acc = await navigator.requestMediaKeySystemAccess("com.widevine.alpha",
+      [{initDataTypes:["cenc"], videoCapabilities:[{contentType:"video/mp4; codecs=\"avc1.42E01E\""}]}]);
+    log("access ok " + acc.keySystem);
+    shaka.polyfill.installAll();
+    const player = new shaka.Player();
+    await player.attach(document.getElementById("v"));
+    player.configure({drm:{servers:{"com.widevine.alpha":"https://cwip-shaka-proxy.appspot.com/no_auth"}}});
+    const why = e => (e && e.code !== undefined) ? ("code " + e.code + " category " + e.category + " data " + JSON.stringify(e.data).slice(0, 400)) : String(e);
+    player.addEventListener("error", e => log("shaka error " + why(e.detail)));
+    await player.load("https://storage.googleapis.com/shaka-demo-assets/angel-one-widevine/dash.mpd");
+    log("loaded");
+    const v = document.getElementById("v");
+    setTimeout(() => log("time " + v.currentTime.toFixed(2) + " decoded " + (v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : -1)), 8000);
+  } catch (e) { log("error " + ((e && e.code !== undefined) ? ("code " + e.code + " category " + e.category + " data " + JSON.stringify(e.data).slice(0, 400)) : e)); }
+})();
+</script></body></html>

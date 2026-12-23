@@ -186,6 +186,9 @@ use_aura = true
 proprietary_codecs = true
 ffmpeg_branding = "Chrome"
 v8_enable_sandbox = false
+# Widevine through the component updater (never bundled: Google licenses it);
+# cdm-shim loads it (plans/widevine.md).
+enable_widevine = true
 v8_use_external_startup_data = true
 ${CR_EXTRA_ARGS:-}
 END

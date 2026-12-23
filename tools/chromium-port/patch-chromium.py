@@ -257,6 +257,68 @@ std::unique_ptr<HidService> HidService::Create() {
     ('third_party/webrtc/modules/desktop_capture/BUILD.gn',
      '      "mouse_cursor_monitor_null.cc",'+'\n'+'      "screen_capturer_null.cc",'+'\n'+'      "window_capturer_null.cc",',
      '      "mouse_cursor_monitor_null.cc",'+'\n'+'    ]'+'\n'+'    if (current_toolchain == default_toolchain) {'+'\n'+'      # InstantOS (the target; the host toolchain builds WebRTC too).'+'\n'+'      sources += [ "instantos/capturer_instantos.cc" ]'+'\n'+'    } else {'+'\n'+'      sources += [ "screen_capturer_null.cc", "window_capturer_null.cc" ]'+'\n'+'    }'+'\n'+'    sources += ['),
+    # Widevine (plans/widevine.md): the CDM is a glibc library, which mlibc's
+    # loader cannot take; libzandex-cdm.so beside chrome (tools/chromium-port/
+    # cdm-shim) loads it, binds its imports and names its code to the kernel
+    # as Linux code ranges, and gives back its entry points.
+    ('media/cdm/cdm_module.cc',
+     '#include "base/logging.h"\n',
+     '#include "base/logging.h"\n#if defined(__INSTANTOS__)\n#include "base/base_paths.h"\n#include "base/path_service.h"\n#endif\n'),
+    ('media/cdm/cdm_module.cc',
+     '  library_ = base::ScopedNativeLibrary(cdm_path);\n',
+     '#if defined(__INSTANTOS__)\n'
+     '  base::FilePath shim_path;\n'
+     '  base::PathService::Get(base::DIR_MODULE, &shim_path);\n'
+     '  library_ = base::ScopedNativeLibrary(shim_path.Append("libzandex-cdm.so"));\n'
+     '#else\n'
+     '  library_ = base::ScopedNativeLibrary(cdm_path);\n'
+     '#endif\n'),
+    ('media/cdm/cdm_module.cc',
+     '  initialize_cdm_module_func_ = reinterpret_cast<InitializeCdmModuleFunc>(\n'
+     '      library_.GetFunctionPointer(MAKE_STRING(INITIALIZE_CDM_MODULE)));\n'
+     '  deinitialize_cdm_module_func_ = reinterpret_cast<DeinitializeCdmModuleFunc>(\n'
+     '      library_.GetFunctionPointer("DeinitializeCdmModule"));\n'
+     '  create_cdm_func_ = reinterpret_cast<CreateCdmFunc>(\n'
+     '      library_.GetFunctionPointer("CreateCdmInstance"));\n'
+     '  get_cdm_version_func_ = reinterpret_cast<GetCdmVersionFunc>(\n'
+     '      library_.GetFunctionPointer("GetCdmVersion"));\n',
+     '#if defined(__INSTANTOS__)\n'
+     '  {\n'
+     '    // zandex_cdm.h\n'
+     '    struct ZandexCdm {\n'
+     '      void* initialize_cdm_module;\n'
+     '      void* deinitialize_cdm_module;\n'
+     '      void* create_cdm_instance;\n'
+     '      void* get_cdm_version;\n'
+     '      void* verify_cdm_host;\n'
+     '      uintptr_t base;\n'
+     '    } z = {};\n'
+     '    using ZandexCdmLoad = int (*)(const char*, ZandexCdm*, char*, size_t);\n'
+     '    auto load = reinterpret_cast<ZandexCdmLoad>(\n'
+     '        library_.GetFunctionPointer("zandex_cdm_load"));\n'
+     '    char err[256] = {};\n'
+     '    if (load && load(cdm_path.value().c_str(), &z, err, sizeof(err)) == 0) {\n'
+     '      initialize_cdm_module_func_ =\n'
+     '          reinterpret_cast<InitializeCdmModuleFunc>(z.initialize_cdm_module);\n'
+     '      deinitialize_cdm_module_func_ =\n'
+     '          reinterpret_cast<DeinitializeCdmModuleFunc>(z.deinitialize_cdm_module);\n'
+     '      create_cdm_func_ = reinterpret_cast<CreateCdmFunc>(z.create_cdm_instance);\n'
+     '      get_cdm_version_func_ = reinterpret_cast<GetCdmVersionFunc>(z.get_cdm_version);\n'
+     '    } else {\n'
+     '      LOG(ERROR) << "libzandex-cdm.so could not load " << cdm_path.value()\n'
+     '                 << ": " << (load ? err : "no zandex_cdm_load");\n'
+     '    }\n'
+     '  }\n'
+     '#else\n'
+     '  initialize_cdm_module_func_ = reinterpret_cast<InitializeCdmModuleFunc>(\n'
+     '      library_.GetFunctionPointer(MAKE_STRING(INITIALIZE_CDM_MODULE)));\n'
+     '  deinitialize_cdm_module_func_ = reinterpret_cast<DeinitializeCdmModuleFunc>(\n'
+     '      library_.GetFunctionPointer("DeinitializeCdmModule"));\n'
+     '  create_cdm_func_ = reinterpret_cast<CreateCdmFunc>(\n'
+     '      library_.GetFunctionPointer("CreateCdmInstance"));\n'
+     '  get_cdm_version_func_ = reinterpret_cast<GetCdmVersionFunc>(\n'
+     '      library_.GetFunctionPointer("GetCdmVersion"));\n'
+     '#endif\n'),
 ]
 
 def main():

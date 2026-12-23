@@ -492,10 +492,11 @@ public:
   void logFailedFault(uint64_t addr, bool write, uint64_t start, uint64_t end, uint64_t prot, const char* why,
                       uint64_t offset, int fills, bool filled);
   // Every region of the address space in order, for /proc/PID/maps: its range,
-  // MemoryProt* bits, MAP_SHARED, and the file and offset it maps (path null
-  // for anonymous memory). Under the address space's lock; emit must not sleep.
+  // MemoryProt* bits, MAP_SHARED, and the file, offset and inode it maps
+  // (path null for anonymous memory). Under the address space's lock; emit
+  // must not sleep.
   void forEachRegion(void (*emit)(void* ctx, uint64_t start, uint64_t end, uint64_t prot, bool shared,
-                                 const char* path, uint64_t offset),
+                                 const char* path, uint64_t offset, uint64_t inode),
                      void* ctx) const;
   // One "[hang]" line block for this thread: its state, the syscall it is in
   // and for how long, its user rip/rsp, and the return addresses into program
@@ -634,6 +635,20 @@ public:
   void* abiNamespace() const;
   void* linuxState() const;          // abi/linux.cpp's LinuxState, owned
   void setLinuxState(void* state);
+  // Linux code ranges (plans/widevine.md): a posix process may name a few
+  // ranges of its own code whose syscalls are Linux's (a glibc library such
+  // as the Widevine CDM, loaded into an mlibc program). A syscall whose
+  // return address lies in one goes to abi/linux.cpp. Shared by the threads;
+  // exec clears them.
+  static constexpr int kMaxLinuxRanges = 8;
+  uint64_t addLinuxRange(uint64_t start, uint64_t end);
+  uint64_t removeLinuxRange(uint64_t start);
+  void clearLinuxRanges();
+  int linuxRangeCount() const;
+  // Whether a syscall returning to `rip` is a Linux one: a Linux process's
+  // always, a posix one's from inside one of its ranges. Lock-free (syscall
+  // entry asks before taking the big kernel lock).
+  bool linuxCallFrom(uint64_t rip) const;
   void setAbiNamespace(void* ns);
   void setName(const char* value) {
     if (!value) {

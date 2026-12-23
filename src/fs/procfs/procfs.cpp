@@ -26,6 +26,8 @@ enum Kind : uint32_t {
     KMounts,
     KVersion,
     KFilesystems,
+    KNetDir,
+    KNetUnix,
     KPidDir = 32,
     KPidExe,
     KPidCwd,
@@ -45,7 +47,11 @@ struct Name {
 constexpr Name kRootNames[] = {
     { "self", KSelf },         { "cpuinfo", KCpuInfo }, { "meminfo", KMemInfo }, { "stat", KStat },
     { "uptime", KUptime },     { "loadavg", KLoadAvg }, { "mounts", KMounts },   { "version", KVersion },
-    { "filesystems", KFilesystems },
+    { "filesystems", KFilesystems }, { "net", KNetDir },
+};
+// /proc/net: only what the Widevine CDM reads (plans/widevine.md).
+constexpr Name kNetNames[] = {
+    { "unix", KNetUnix },
 };
 constexpr Name kPidNames[] = {
     { "exe", KPidExe },       { "cwd", KPidCwd },   { "cmdline", KPidCmdline }, { "comm", KPidComm },
@@ -59,6 +65,7 @@ uint32_t pidOf(VNode* node) { return static_cast<uint32_t>(node->getInode() >> 8
 FileType typeOf(Kind kind) {
     switch (kind) {
     case KRoot:
+    case KNetDir:
     case KPidDir: return FileType::Directory;
     case KSelf:
     case KPidExe:
@@ -374,7 +381,8 @@ void pidStat(Text& t, Process* p) {
 // "start-end perms offset dev inode   path".
 void pidMaps(Text& t, Process* p) {
     p->forEachRegion(
-        [](void* ctx, uint64_t start, uint64_t end, uint64_t prot, bool shared, const char* path, uint64_t offset) {
+        [](void* ctx, uint64_t start, uint64_t end, uint64_t prot, bool shared, const char* path, uint64_t offset,
+           uint64_t inode) {
             Text& t = *static_cast<Text*>(ctx);
             const bool none = prot & MemoryProtNone;
             const uint64_t before = t.len;
@@ -382,7 +390,9 @@ void pidMaps(Text& t, Process* p) {
             t.ch(!none && (prot & MemoryProtRead) ? 'r' : '-');
             t.ch(!none && (prot & MemoryProtWrite) ? 'w' : '-');
             t.ch(!none && (prot & MemoryProtExecute) ? 'x' : '-');
-            t.ch(shared ? 's' : 'p').ch(' ').hex(offset, 8).s(" 00:00 0");
+            // A file's device is shown as 08:01 (Linux's first disk), as
+            // programs that read their own mappings expect one.
+            t.ch(shared ? 's' : 'p').ch(' ').hex(offset, 8).s(path ? " 08:01 " : " 00:00 ").n(inode);
             if (path) {
                 while (t.len - before < 73) t.ch(' ');
                 t.s(path);
@@ -403,6 +413,9 @@ bool render(Kind kind, uint32_t pid, Text& t) {
     case KPidMounts: mounts(t); return true;
     case KVersion: t.s("Zandex version 0.1.0 (InstantOS kernel) #1 SMP\n"); return true;
     case KFilesystems: t.s("nodev\tproc\nnodev\tramfs\nnodev\tdevfs\n\text4\n\tvfat\n\tntfs\n"); return true;
+    // AF_UNIX sockets are bound in a kernel table, not the file system: the
+    // header alone, as a system with none would show.
+    case KNetUnix: t.s("Num       RefCount Protocol Flags    Type St Inode Path\n"); return true;
     default: break;
     }
     Process* p = processOf(pid);
@@ -487,6 +500,8 @@ int procReaddir(VNode* node, DirEntry* entries, uint64_t count, uint64_t* read) 
             t.ch('\0');
             if (t.buf) addEntry(entries, count, &used, t.buf, inodeOf(KPidDir, p->getPID()), FileType::Directory);
         }
+    } else if (kind == KNetDir) {
+        for (const Name& n : kNetNames) addEntry(entries, count, &used, n.name, inodeOf(n.kind, 0), typeOf(n.kind));
     } else if (kind == KPidDir) {
         if (!processOf(pidOf(node))) return -1;
         for (const Name& n : kPidNames) {
@@ -511,6 +526,12 @@ VNode* procLookup(VNode* node, const char* name) {
             pid = pid * 10 + static_cast<uint32_t>(*c - '0');
         }
         return processOf(pid) ? makeNode(node, KPidDir, pid) : nullptr;
+    }
+    if (kind == KNetDir) {
+        for (const Name& n : kNetNames) {
+            if (same(name, n.name)) return makeNode(node, n.kind, 0);
+        }
+        return nullptr;
     }
     if (kind == KPidDir && processOf(pidOf(node))) {
         for (const Name& n : kPidNames) {

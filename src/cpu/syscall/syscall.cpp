@@ -772,7 +772,8 @@ extern "C" uint64_t syscallHandler(uint64_t syscall_num, uint64_t arg1, uint64_t
 
     Debug::beginSyscallTrace(current, syscall_num, arg1, arg2, arg3, arg4, arg5);
     uint64_t result;
-    const bool linuxCall = current && current->abiKind() == Abi::KindLinux;
+    // A Linux program's, or one from a posix process's Linux code range.
+    const bool linuxCall = current && current->linuxCallFrom(current->getContext()->rip);
     {
         StorageLock::AllowUnlocked unlocked(!linuxCall && storageMayRunUnlocked(syscall_num));
         getPerCPU()->currentSyscall = syscall_num;
