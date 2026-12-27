@@ -666,6 +666,10 @@ Process::~Process() {
     sharedState = nullptr;
 }
 
+bool Process::isLastThread() const {
+    return !sharedState || sharedState->refCount <= 1;
+}
+
 PageTable* Process::getPageTable() const {
     return sharedState ? sharedState->pageTable : nullptr;
 }

@@ -197,6 +197,8 @@ public:
   // The process's id: its main thread's pid. Threads have pids of their own,
   // but children, wait and the parent are the process's.
   uint32_t getGroupPID() const { return groupPID; }
+  // No other thread of the process is left (each holds the shared state).
+  bool isLastThread() const;
   ProcessState getState() const { return state; }
   void setState(ProcessState s) {
     // Blocking ends a burst (see burstCycles): what it ran stays a quarter,

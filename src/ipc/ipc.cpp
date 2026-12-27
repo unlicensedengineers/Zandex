@@ -129,12 +129,14 @@ void SharedMemoryObject::destroy() {
     delete this;
 }
 
+// A mapping is the process's, whichever of its threads made it: they share the
+// address space, and it stays until the last of them is gone (cleanupProcess).
 uint64_t SharedMemoryObject::mapInto(Process* process) {
     if (!process) {
         return 0;
     }
 
-    int existing = findMappingSlot(process->getPID());
+    int existing = findMappingSlot(process->getGroupPID());
     if (existing >= 0) {
         return mappings[existing].address;
     }
@@ -148,7 +150,7 @@ uint64_t SharedMemoryObject::mapInto(Process* process) {
         VMM::MapRangeInto(process->getPageTable(), address, physBase, alignedSize / PAGE_SIZE, kSharedMapFlags);
     }
 
-    mappings[mappingCount].pid = process->getPID();
+    mappings[mappingCount].pid = process->getGroupPID();
     mappings[mappingCount].address = address;
     mappingCount++;
     return address;
@@ -159,7 +161,7 @@ bool SharedMemoryObject::unmapFrom(Process* process) {
         return false;
     }
 
-    int slot = findMappingSlot(process->getPID());
+    int slot = findMappingSlot(process->getGroupPID());
     if (slot < 0) {
         return false;
     }
@@ -1362,9 +1364,14 @@ void IPCManager::cleanupProcess(Process* process) {
         return;
     }
 
-    for (size_t i = 0; i < MaxSharedObjects; i++) {
-        if (sharedObjects[i]) {
-            sharedObjects[i]->unmapAllFrom(process);
+    // Only with the process's last thread: unmapped when the thread that made it
+    // exited, a mapping vanished under the others (the settings page, mapped by
+    // the first screenshot's thread, crashed the compositor at the second).
+    if (process->isLastThread()) {
+        for (size_t i = 0; i < MaxSharedObjects; i++) {
+            if (sharedObjects[i]) {
+                sharedObjects[i]->unmapAllFrom(process);
+            }
         }
     }
 
