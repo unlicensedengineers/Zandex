@@ -235,6 +235,11 @@ public:
     uint32_t getPitch() const { return display.stride; }
     uint32_t getFramebufferSize() const { return fbSize; }
 
+    // At boot: when the firmware only scales its framebuffer up to the
+    // monitor's mode, scan out at that mode instead and make `screen` the new,
+    // larger framebuffer (intel_gen9_native.cpp). False: nothing changed.
+    bool adoptNativeMode(iFramebuffer& screen);
+
     // The inherited scanout is CPU-coherent, so this is a no-op success.
     bool flush(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 

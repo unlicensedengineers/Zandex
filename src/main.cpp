@@ -1054,6 +1054,9 @@ extern "C" void InstantOS(BootInfo* bootInfo) {
         Console::get().drawText("\n");
         if (gpu.getActiveBackendKind() == GPUBackendKind::IntelGen9) {
             Console::get().drawText("[BOOT] Intel Gen9 display: [ OK ]\n");
+            if (intel_gen9::IntelGen9Driver::get().adoptNativeMode(fb)) {
+                BootSplash::redraw();   // (the new, larger framebuffer)
+            }
         } else {
             Console::get().drawText("[BOOT] VirtIO GPU: unavailable, using boot framebuffer\n");
         }
