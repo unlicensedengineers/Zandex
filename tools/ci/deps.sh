@@ -12,4 +12,6 @@ $SUDO apt-get install -y -q --no-install-recommends \
   autoconf automake libtool bison flex gawk gperf texinfo perl \
   python3 python3-pil git curl wget ca-certificates unzip xz-utils file \
   xorriso mtools dosfstools e2fsprogs parted zstd \
-  libgmp-dev libmpc-dev libmpfr-dev libpng-dev libjpeg-dev
+  libgmp-dev libmpc-dev libmpfr-dev libpng-dev libjpeg-dev \
+  llvm-20-dev libclang-20-dev libclang-cpp20-dev libclc-20-dev libllvmspirvlib-20-dev \
+  libclang-rt-20-dev zlib1g-dev spirv-tools glslang-tools python3-mako python3-yaml

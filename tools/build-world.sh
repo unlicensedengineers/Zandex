@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds Zandex with its ported userland: mlibc, bash, the GNU tools, TLS and
-# curl, e2fsprogs, Lua and TinyCC, then the ISO that bundles them.
+# curl, e2fsprogs, Lua, Mesa and TinyCC, then the ISO that bundles them.
 # Each port is a script in the repo's tools/; this only runs them in
 # dependency order and keeps going when one fails, so one broken port does not
 # cost the rest. Run it on Ubuntu 24.04 (the Zandex WSL distro, or CI:
@@ -74,6 +74,14 @@ step libpng       "$B/mlibc-root/lib/libpng16.a"        tools/build-libpng.sh
 step libjpeg      "$B/mlibc-root/lib/libjpeg.a"         tools/build-libjpeg.sh
 step e2fsprogs    "$B/e2fsprogs/mke2fs"                 tools/build-e2fsprogs.sh
 step lua          "$B/lua/item/files/bin/lua"                          tools/build-lua.sh
+# The GPU: Mesa (OpenGL, Vulkan) and what it needs. libc++ in the sysroot also
+# makes the compositor the mlibc one, and Mesa's headers give that one its GPU
+# drawing: without these the image quietly gets the native compositor, which
+# draws on the CPU only.
+step libcxx       "$B/mlibc-root/lib/libc++.a"          tools/build-libcxx.sh
+step libdrm       "$B/drm-probe/drm-probe"              tools/build-libdrm.sh
+step mesa         "$B/mesa-root/initrd/vk-window"       tools/build-mesa.sh
+step vulkan-loader "$B/vulkan-loader/vk-probe"          tools/build-vulkan-loader.sh
 
 # The ISO, with TinyCC, picking up everything above (cmake looks for each
 # port's output when it configures, so it has to run again).
