@@ -67,6 +67,9 @@ DEFINES="'-D__linux__', '-D__unix__', '-D__unix', '-D__instantos__', '-D_GNU_SOU
 C_FLAGS="'--target=x86_64-unknown-elf', '-nostdlibinc', '-isystem', '$MLIBC_ROOT/include', $DEFINES, '-fPIC', '-fno-stack-protector'"
 CXX_FLAGS="'--target=x86_64-unknown-elf', '-nostdlibinc', '-nostdinc++', '-isystem', '$MLIBC_ROOT/include/c++/v1', '-isystem', '$MLIBC_ROOT/include', $DEFINES, '-fPIC', '-fno-stack-protector'"
 LINK_FLAGS="'--target=x86_64-unknown-elf', '-nostdlib', '-fuse-ld=lld', '-L$MLIBC_ROOT/lib', '-Wl,--dynamic-linker,/lib/mlibc/ld-instantos.so', '-Wl,-rpath,/lib/mlibc', '-lc++', '-lc++abi', '-lunwind', '-lc', '-lm'"
+# has_function_*: mlibc exports these without declaring them (no sys/random.h, no
+# cpu_set_t), so meson would find them and Mesa then fail to compile. Mesa uses
+# /dev/urandom and sysconf() instead, and needs no mincore.
 CROSS="$WORK/instantos-cross.ini"
 cat > "$CROSS" <<EOF
 [binaries]
@@ -79,6 +82,9 @@ pkg-config = 'pkg-config'
 [properties]
 pkg_config_libdir = '$MLIBC_ROOT/lib/pkgconfig'
 needs_exe_wrapper = true
+has_function_getrandom = false
+has_function_sched_getaffinity = false
+has_function_mincore = false
 
 [host_machine]
 system = 'linux'
