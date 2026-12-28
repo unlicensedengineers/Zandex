@@ -40,6 +40,11 @@ QEMU_ACCEL=tcg QEMU_DISPLAY=none USB_MODE=xhci ./run.sh   # headless; WSL has no
 ./run-win.sh                                          # Windows-native QEMU (WHPX) from Git Bash
 DISK_IMG=build/dev-disk.img ./run-win.sh             # the desktop with gcc/g++/make on its root disk (tools/make-dev-disk.sh, in WSL)
 
+# The UI library and seven apps as Windows/Linux/macOS programs (ilibcxx/host/README.md). Not part of the OS build.
+# On Windows from a VS x64 prompt; needs clang and ninja
+cmake -S outside/iUserApps/host -B build/host -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/host && ctest --test-dir build/host
+
 # Kernel only (faster iteration)
 cmake --build build --target INSTANTOS.EFI BOOTX64.EFI mkInitrd_proj
 ```
