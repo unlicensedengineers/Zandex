@@ -57,6 +57,9 @@ constexpr Moved kMoved[] = {
     // Not a moved path: scripts everywhere start with "#!/usr/bin/env NAME"
     // (every npm package's command), and env is in /bin.
     {"/usr/bin/env", "/bin/env", false},
+    // The time zones where libcs, ICU and Python look for them
+    // (tools/gen-zoneinfo.sh); /etc/localtime, settings-manager's link, names one.
+    {"/usr/share/zoneinfo", "/System/Assets/zoneinfo", false},
 };
 
 int gAliases = 0;

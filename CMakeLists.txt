@@ -647,6 +647,14 @@ foreach(icon ${INSTANTOS_ICON_FILES})
     list(APPEND ICON_INITRD_ENTRIES "System/Assets/icons/${icon_name}:${icon}")
 endforeach()
 
+# The time zones Settings offers (tools/gen-zoneinfo.sh), for programs' local
+# time: /System/Assets/zoneinfo, also /usr/share/zoneinfo (fs/layout).
+file(GLOB_RECURSE INSTANTOS_ZONE_FILES CONFIGURE_DEPENDS RELATIVE ${CMAKE_SOURCE_DIR}/assets/zoneinfo
+     ${CMAKE_SOURCE_DIR}/assets/zoneinfo/*)
+foreach(zone ${INSTANTOS_ZONE_FILES})
+    list(APPEND ICON_INITRD_ENTRIES "System/Assets/zoneinfo/${zone}:${CMAKE_SOURCE_DIR}/assets/zoneinfo/${zone}")
+endforeach()
+
 # The desktop apps as bundles (plans/layout.md): /Apps/<Name>/ holds app.json,
 # the program as <name>.app and its icon. /bin/<program> is the old name of
 # each (a kernel alias, fs/layout/layout.cpp).
