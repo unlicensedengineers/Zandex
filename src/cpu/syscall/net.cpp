@@ -3,6 +3,7 @@
 #include <fs/vfs/vfs.hpp>
 #include <drivers/net/net_device.hpp>
 #include <cpu/syscall/tcp_internal.hpp>
+#include <cpu/syscall/netlink.hpp>
 #include <common/string.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <time/tsc_timer.hpp>
@@ -755,6 +756,7 @@ void interfaceChanged() {
         Cereal::get().write(gIface.dnsCount ? formatIpv4(gIface.dns[0], d) : "none");
         Cereal::get().write("\n");
     }
+    netlink::interfacesChanged();
     Scheduler::get().wakeAllBlockedProcesses();
 }
 
@@ -2073,6 +2075,7 @@ void linkTick(NetDevice& net, uint64_t now) {
         }
     }
     gIfaceGeneration++;
+    netlink::interfacesChanged();
     Scheduler::get().wakeAllBlockedProcesses();
 }
 
@@ -2446,6 +2449,34 @@ int netInterfaceAddresses(char (*names)[16], uint32_t* addresses, int max) {
         memset(names[n], 0, 16);
         strncpy(names[n], i.name, 15);
         addresses[n++] = i.cfg.address;
+    }
+    return n;
+}
+
+int netInterfaces(NetInterfaceInfo* list, int max) {
+    int n = 0;
+    if (n < max) {
+        NetInterfaceInfo& lo = list[n++];
+        lo = {};
+        strcpy(lo.name, "lo");
+        lo.index = 1;
+        lo.address = 0x7F000001U;
+        lo.netmask = 0xFF000000U;
+        lo.mtu = 65536;
+        lo.loopback = lo.linkUp = true;
+    }
+    for (auto& i : gIfaces) {
+        if (n >= max) break;
+        if (!i.used) continue;
+        NetInterfaceInfo& e = list[n++];
+        e = {};
+        strncpy(e.name, i.name, 15);
+        e.index = i.ifindex;
+        e.address = i.cfg.address;
+        e.netmask = i.cfg.netmask;
+        e.mtu = kEthernetMtu;
+        i.dev->getMacAddress(e.mac);
+        e.linkUp = i.dev->isLinkUp();
     }
     return n;
 }

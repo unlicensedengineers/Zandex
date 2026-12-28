@@ -87,6 +87,9 @@ struct NetifDesc {
 };
 int netifRegister(const NetifDesc* desc);
 int64_t interfaceIoctl(uint64_t request, uint64_t userIfreq);
+// The stack's interfaces changed (an address, a link): rtnetlink's listeners
+// hear what is different since the last call.
+void interfacesChanged();
 
 } // namespace netlink
 
@@ -102,6 +105,17 @@ int64_t netEthtool(const char* name, uint8_t* buffer, size_t capacity);
 // SIOCGIFCONF's list: the loopback, then every interface with an address
 // (names, IPv4 addresses in host order); returns how many, at most max.
 int netInterfaceAddresses(char (*names)[16], uint32_t* addresses, int max);
+// Every interface, the loopback first, for rtnetlink; returns how many.
+struct NetInterfaceInfo {
+    char name[16];
+    int32_t index;
+    uint32_t address, netmask;   // host order, 0 without one
+    uint32_t mtu;
+    uint8_t mac[6];
+    bool loopback;
+    bool linkUp;
+};
+int netInterfaces(NetInterfaceInfo* list, int max);
 
 namespace netlink {
 

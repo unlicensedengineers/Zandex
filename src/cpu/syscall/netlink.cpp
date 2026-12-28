@@ -510,11 +510,102 @@ int genericRequest(NetlinkSocket* from, const NlMsgHdr* h) {
     return f->receive ? f->receive(f->context, from->portid, h, h->len) : -static_cast<int>(SysErrOperationNotSupported);
 }
 
-// rtnetlink, the least programs ask: dumps answer empty, the rest EOPNOTSUPP.
+// rtnetlink, the least programs ask: dumps of the links and IPv4 addresses
+// (Chromium takes a computer without any for offline), other dumps empty, the
+// rest EOPNOTSUPP; and the changes of both to their groups.
 // Interfaces of modules (netifRegister): at most a few.
 constexpr int kMaxNetifs = 4;
 NetifDesc gNetifs[kMaxNetifs];
 int gNetifCount;
+
+constexpr uint16_t kRtmNewLink = 16, kRtmGetLink = 18, kRtmNewAddr = 20, kRtmDelAddr = 21, kRtmGetAddr = 22;
+constexpr uint32_t kRtnlGroupLink = 1, kRtnlGroupIpv4Ifaddr = 5;
+constexpr int kMaxInterfaces = 9;   // the stack's 8 and the loopback
+
+// The stack's interfaces with the index programs know them by: a module's
+// (wlan0 ...) has the module's, and its links are the module's to describe.
+struct RouteInterface {
+    NetInterfaceInfo info;
+    bool moduleLink;
+};
+
+int routeInterfaces(RouteInterface* list) {
+    auto* infos = new NetInterfaceInfo[kMaxInterfaces];
+    if (!infos) return 0;
+    const int n = netInterfaces(infos, kMaxInterfaces);
+    for (int k = 0; k < n; ++k) {
+        list[k].info = infos[k];
+        list[k].moduleLink = false;
+        for (int i = 0; i < gNetifCount && !list[k].moduleLink; ++i) {
+            if (!gNetifs[i].rtnl || !gNetifs[i].ioctl) continue;
+            uint8_t ifr[40] {};
+            memcpy(ifr, infos[k].name, 15);
+            if (gNetifs[i].ioctl(gNetifs[i].context, 0x8933, ifr) != 0) continue;   // SIOCGIFINDEX
+            memcpy(&list[k].info.index, ifr + 16, 4);
+            list[k].moduleLink = true;
+        }
+    }
+    delete[] infos;
+    return n;
+}
+
+void describeLink(Builder& b, const NetInterfaceInfo& e, uint16_t flags, uint32_t seq, uint32_t portid) {
+    b.length = 0;
+    NlMsgHdr* h = b.begin(kRtmNewLink, flags, seq, portid);
+    struct { uint8_t family, pad; uint16_t type; int32_t index; uint32_t flags, change; } link {};
+    link.type = e.loopback ? 772 : 1;   // ARPHRD_LOOPBACK, ARPHRD_ETHER
+    link.index = e.index;
+    // UP, then LOOPBACK or BROADCAST | MULTICAST, and with a link RUNNING | LOWER_UP.
+    link.flags = 0x1 | (e.loopback ? 0x8 : 0x1002) | (e.linkUp ? 0x10040 : 0);
+    if (void* p = b.put(sizeof(link))) memcpy(p, &link, sizeof(link));
+    b.str(3, e.name);                   // IFLA_IFNAME
+    b.u32(4, e.mtu);                    // IFLA_MTU
+    b.attr(1, e.mac, 6);                // IFLA_ADDRESS
+    const uint8_t state = e.loopback ? 0 : e.linkUp ? 6 : 2;
+    b.attr(16, &state, 1);              // IFLA_OPERSTATE: unknown, up, down
+    b.end(h);
+}
+
+void describeAddress(Builder& b, const NetInterfaceInfo& e, uint16_t type, uint16_t flags, uint32_t seq, uint32_t portid) {
+    b.length = 0;
+    NlMsgHdr* h = b.begin(type, flags, seq, portid);
+    struct { uint8_t family, prefix, flags, scope; int32_t index; } address {};
+    address.family = 2;                 // AF_INET
+    address.prefix = static_cast<uint8_t>(__builtin_popcount(e.netmask));
+    address.flags = 0x80;               // IFA_F_PERMANENT
+    address.scope = e.loopback ? 254 : 0;
+    address.index = e.index;
+    if (void* p = b.put(sizeof(address))) memcpy(p, &address, sizeof(address));
+    const uint32_t ip = __builtin_bswap32(e.address), broadcast = __builtin_bswap32(e.address | ~e.netmask);
+    b.u32(1, ip);                       // IFA_ADDRESS
+    b.u32(2, ip);                       // IFA_LOCAL
+    if (!e.loopback) b.u32(4, broadcast);   // IFA_BROADCAST
+    b.str(3, e.name);                   // IFA_LABEL
+    b.end(h);
+}
+
+// The stack's part of a RTM_GETLINK or RTM_GETADDR dump.
+void dumpInterfaces(NetlinkSocket* from, const NlMsgHdr* h) {
+    const uint8_t family = h->len > kHdrLen ? reinterpret_cast<const uint8_t*>(h)[kHdrLen] : 0;
+    if (h->type == kRtmGetAddr && family != 0 && family != 2) return;   // (no IPv6)
+    auto* b = new Builder;
+    auto* list = new RouteInterface[kMaxInterfaces];
+    if (b && list) {
+        const int n = routeInterfaces(list);
+        for (int k = 0; k < n; ++k) {
+            if (h->type == kRtmGetLink) {
+                if (list[k].moduleLink) continue;
+                describeLink(*b, list[k].info, kNlmFMulti, h->seq, from->portid);
+            } else {
+                if (list[k].info.address == 0) continue;
+                describeAddress(*b, list[k].info, kRtmNewAddr, kNlmFMulti, h->seq, from->portid);
+            }
+            enqueue(from, b->buffer, b->length, 0, 0);
+        }
+    }
+    delete[] list;
+    delete b;
+}
 
 int routeRequest(NetlinkSocket* from, const NlMsgHdr* h) {
     const bool dump = (h->flags & kNlmFDump) == kNlmFDump;
@@ -532,7 +623,8 @@ int routeRequest(NetlinkSocket* from, const NlMsgHdr* h) {
         if (r != kNoDev && r != kNotSupported) return r;
         if (r == kNoDev) result = kNoDev;
     }
-    if (dump && (h->type & 3) == 2) {   // RTM_GET*: what modules sent, then the end
+    if (dump && (h->type & 3) == 2) {   // RTM_GET*: what modules sent, the stack's own, then the end
+        if (h->type == kRtmGetLink || h->type == kRtmGetAddr) dumpInterfaces(from, h);
         sendDone(from, h);
         return 1;
     }
@@ -893,6 +985,43 @@ int multicast(int protocol, uint32_t group, const void* message, size_t length) 
         }
     }
     return reached;
+}
+
+void interfacesChanged() {
+    static RouteInterface known[kMaxInterfaces];
+    static int knownCount = 0;
+    auto* b = new Builder;
+    auto* now = new RouteInterface[kMaxInterfaces];
+    if (!b || !now) {
+        delete b;
+        delete[] now;
+        return;
+    }
+    const int n = routeInterfaces(now);
+    for (int k = 0; k < n; ++k) {
+        const NetInterfaceInfo& e = now[k].info;
+        const NetInterfaceInfo* before = nullptr;
+        for (int i = 0; i < knownCount; ++i) {
+            if (known[i].info.index == e.index) before = &known[i].info;
+        }
+        if (!now[k].moduleLink && (!before || before->linkUp != e.linkUp)) {
+            describeLink(*b, e, 0, 0, 0);
+            multicast(kNetlinkRoute, kRtnlGroupLink, b->buffer, b->length);
+        }
+        if (before && before->address == e.address && before->netmask == e.netmask) continue;
+        if (before && before->address != 0) {
+            describeAddress(*b, *before, kRtmDelAddr, 0, 0, 0);
+            multicast(kNetlinkRoute, kRtnlGroupIpv4Ifaddr, b->buffer, b->length);
+        }
+        if (e.address != 0) {
+            describeAddress(*b, e, kRtmNewAddr, 0, 0, 0);
+            multicast(kNetlinkRoute, kRtnlGroupIpv4Ifaddr, b->buffer, b->length);
+        }
+    }
+    for (int k = 0; k < n; ++k) known[k] = now[k];
+    knownCount = n;
+    delete b;
+    delete[] now;
 }
 
 int netifRegister(const NetifDesc* desc) {
