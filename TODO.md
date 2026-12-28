@@ -251,7 +251,7 @@ libavif, libwebp, curl with HTTP/2-3, sqlite3, simdutf, mimalloc, llvm-libc, ...
       every page of a range and shot down the TLB for each (72 s, and the boot CPU out for up to
       6 s: now `NextMappedIn` and batches), RLIMIT_STACK read as unlimited.
       Not there: clone()-based spawn (posix_spawn instead, so die_with_parent is not honoured),
-      pkeys, seccomp/landlock, inotify, libedit.
+      pkeys, seccomp/landlock, libedit.
 - [x] 4. All libraries and services. DONE 2026-11-25: `GUI=1 build-ladybird.sh Hub WebContent
       RequestServer ImageDecoder Compositor MediaServer AudioServer VideoDecoderServer SystemProbe`;
       `Hub --headless=screenshot|text URL` (the Hub needs no UI in headless mode) renders a local
@@ -259,7 +259,7 @@ libavif, libwebp, curl with HTTP/2-3, sqlite3, simdutf, mimalloc, llvm-libc, ...
       HTTPS in the OS. It wants `FONTCONFIG_FILE` (`fonts.conf`) and `SSL_CERT_FILE` in the
       environment. Found on the way: fstat of a socket, `memfd_create("")`. Left out: the sandbox
       (renderers run unsandboxed), crash reports, WebGL (no ANGLE), WebRTC (tokio wants epoll and
-      eventfd), gamepads, audio output, notifications, process statistics, inotify. Fonts cover
+      eventfd), gamepads, audio output, notifications, process statistics, inotify (the system has it since 2026-12-28). Fonts cover
       Latin and Cyrillic only.
 - [x] 5. The front end. DONE 2026-11-25: `tools/ladybird-port/ui` (README.md there): the browser in
       the window's process, tabs, address bar, page input, alerts, `<select>`, context menus, find,
@@ -274,7 +274,7 @@ libavif, libwebp, curl with HTTP/2-3, sqlite3, simdutf, mimalloc, llvm-libc, ...
         kept once for every process that maps it (`src/memory/file_cache.cpp`): the browser with two
         tabs takes about 450 MiB instead of 1,230 (2026-11-25). The main program and ld.so are still
         read by the kernel's loader, a copy each.
-      - MAP_SHARED ext4 files shared between processes; inotify, epoll/eventfd (then WebRTC)
+      - MAP_SHARED ext4 files shared between processes; use the system's epoll, eventfd and inotify (then WebRTC)
       - [x] sound (audio plan step 8, 2026-11-28): the AudioServer's `INSTANTOS` backend
         (`tools/ladybird-port/audioserver`) plays each tab's mix as an audio-manager stream (48 kHz
         stereo float, opened while it plays). `run-sound-suite.sh` on hippo (KVM): a WAV, Ogg/Opus,
@@ -494,7 +494,7 @@ WSL; keep the Windows `build/` tree lean (C: is tight).
 - [ ] More items: GNU tools, curl, tcc, NetSurf, drivers split out of the image; Ladybird, gcc, Lua 5.4.8 (`tools/build-lua.sh`, `tools/run-lua-check.sh`) and Ninja 1.13.1 (`tools/build-ninja.sh`, `tools/run-ninja-check.sh`) are published
 - [ ] Tiles (`outside/iUserApps/tiles`, the sliding number puzzle; `tools/run-tiles-check.sh` 21/21): not pinned, and its title bar and taskbar tile show the generic app icon (`title_icon_index` in `surface.cpp` knows a fixed list of titles; better: the bundle's own `app.json` icon); the PC has not run it
 - [ ] ncurses 6.6 and readline 8.3 are published (`tools/build-ncurses.sh`, `tools/run-ncurses-check.sh`), Lua's prompt uses readline. Git 2.56.1 is published (`tools/build-git.sh`, `tools/run-git-check.sh` 32/32 from the Store; no Perl/Python commands, no ssh:// until an ssh client exists, no pager or editor in the OS yet). Next: nano, less, an ssh client
-- [x] The Terminal as an xterm (12-04): `TERM=xterm-256color`, the emulator in `outside/iUserApps/terminal/src/vt.hpp` (81 unit cases; the same screens as tmux for vim, nano, less, a curses program, a shell and random sequences, `test/compare.sh`), the window checked in the OS by `tools/run-terminal-check.sh` (46 checks: colours and joined lines on screendumps, the alternate screen, a scroll region, the keys' bytes, the answers, the curses demo with its keys, a maximize). Open: scrollback, mouse reporting, the window title from OSC 0/2, glyphs beyond the UI font's set (ASCII, Latin-1, a few symbols; others are a small box, wide ones too), italic, the keypad's application mode; the PC not tried
+- [x] The Terminal as an xterm (12-04): `TERM=xterm-256color`, the emulator in `outside/iUserApps/terminal/src/vt.hpp` (81 unit cases; the same screens as tmux for vim, nano, less, a curses program, a shell and random sequences, `test/compare.sh`), the window checked in the OS by `tools/run-terminal-check.sh` (46 checks: colours and joined lines on screendumps, the alternate screen, a scroll region, the keys' bytes, the answers, the curses demo with its keys, a maximize). Since 2026-12-28: 5,000 lines of scrollback (the wheel, Shift+PageUp/PageDown/Home/End, a scroll bar, selecting and finding in it) and the mouse for programs that ask (modes 1000, 1002, 1003 and 1006; Shift keeps it for the window). Open: the window title from OSC 0/2, glyphs beyond the UI font's set (ASCII, Latin-1, a few symbols; others are a small box, wide ones too), italic, the keypad's application mode; the PC not tried
 - [ ] mlibc: `ptsname()` and `tcgetwinsize()` have no InstantOS sysdep (they abort)
 - [x] Unicode (12-04): the UI library draws any character (a glyph cache per font, fallback to the Noto fonts of `tools/fetch-fonts.sh`: symbols, maths, emoji, Chinese, Japanese, Korean, Armenian, Georgian, Thai), `TextEdit` and the terminal take wide and combining characters, mlibc's wide-character classes, case maps and `wcwidth` cover Unicode 15, its codeset is UTF-8 and `en_US.UTF-8` is a locale (`LANG` set in sessions); curses writes ✓ and →. Checks: `tools/run-font-fixtures.sh`, the Terminal check's Unicode part (58/58), ncurses 20/20
   - [ ] No shaping or bidi: Arabic, Hebrew and the Indic scripts are not drawn right (no fonts for them either); combining marks are placed by the mark's own glyph offset, not GPOS; emoji are monochrome, no sequences (flags, skin tones, ZWJ)
@@ -517,7 +517,7 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [x] epoll and eventfd in the kernel (`src/cpu/syscall/epoll.cpp`), 38 checks (`tools/epoll-test`), WHPX and KVM.
 - [x] Node.js 24.23.0 (`tools/node-port`) builds and runs in the OS (12-04, KVM, 5/5): start, files, timers, zlib, crypto, modules, Intl; child processes, pipes, kill, signal handlers, worker threads; TCP, HTTP, fetch, UDP, unix sockets.
 - [x] npm 11.21.3 in the OS (12-04): installs from the real registry over HTTPS (needed `preadv`/`pwritev`, `tools/mlibc/instantos-uio.patch`, and the `InetConfigured` sysdep for getaddrinfo's AI_ADDRCONFIG).
-- [ ] Node, still open: `os.cpus()` is empty (no `/proc/cpuinfo`), `fs.watch` (inotify answers ENOSYS), start-up takes ~0.3 s without the snapshot.
+- [ ] Node, still open: `os.cpus()` is empty (no `/proc/cpuinfo`), start-up takes ~0.3 s without the snapshot.
 - [ ] A loopback TCP stream's queue has no limit (a long write is queued whole, in 64 KiB pieces): add backpressure.
 - [ ] A child's stderr printed nothing after exec in `tools/node-port/probe.c` (fd 2 kept, fds 0/1 a socket): look.
 - [ ] Node's start-up snapshot (left out of the cross build; make it in the OS or under KVM).
@@ -536,7 +536,7 @@ The user's order: V8, Node.js, then a Chromium-based browser (YouTube refuses La
 - [x] Sound in Chromium (12-06): `media/audio/instantos` streams through audio-manager; the kernel's missing `FIONREAD` made the audio service read silence. `run-sound.sh` 4/4 (Web Audio, H.264+AAC video, MP3) under KVM.
 - [x] Zero-copy GPU drawing in Chromium (12-06): `--use-gl=egl`, Mesa's EGL on the InstantOS platform, frames as dma-bufs to the compositor; the launcher's default with a GPU node. Falls back to the CPU without a GPU (checked in QEMU); the PC run (iris) is the user's.
 - [x] The GPU process out of process: it draws into the browser's windows through the kernel's `WindowShare` (192; the owner process or one it started; `InstantOSDrawingTarget`), the launcher dropped `--in-process-gpu`; a crashed GPU process is replaced and the page draws on (`gpu_crash_check.py`, 8/8 under KVM: crash after 30 s, browser notices, new GPU process in 6 s), `--use-gl=egl` without a GPU node falls back to the CPU (`egl_fallback_check.py`, 4/4). Needed the kernel to close a dead process's sockets before its reap (Chromium reaps only after the Mojo socket's EOF). Store item ITEM_REV 4.
-- [ ] Chromium, next: run the GPU paths on the PC (`egl`, then `vulkan`); YouTube with sound; the slow first start under WHPX (4 min to the first window with 2 vCPUs), `/proc/self/maps`, inotify, netlink; test the popups (menus, omnibox list, `pages/select.html`), real sites in chrome, the clipboard, the cursor shape, text input beyond the US layout, video and sound. Popups' rounded corners draw black (alpha forced opaque); bubbles cannot take the keyboard.
+- [ ] Chromium, next: run the GPU paths on the PC (`egl`, then `vulkan`); YouTube with sound; the slow first start under WHPX (4 min to the first window with 2 vCPUs), `/proc/self/maps`, netlink; test the popups (menus, omnibox list, `pages/select.html`), real sites in chrome, the clipboard, the cursor shape, text input beyond the US layout, video and sound. Popups' rounded corners draw black (alpha forced opaque); bubbles cannot take the keyboard.
 - [ ] The timer tick polls xHCI registers every tick under the big kernel lock: costly MMIO exits under nested KVM (8% of a Chromium start's samples on hippo); poll less often when the controller's interrupts work.
 
 ## Screen capture and sharing (started 2026-12-06)

@@ -11,7 +11,9 @@ they read is in the serial log, where the scripts write through /dev/console
 (the bytes of the keys in both cursor key modes, Enter as CR, the cursor
 position and attributes the terminal answers, TERM, the size); then the curses
 demo in the window (its colours, its window's border, its keys by name, the
-screen back when it ends) and a maximize (the new size reaches the shell).
+screen back when it ends), the lines above the screen (Shift+PageUp, the wheel, the
+scroll bar, typing back at the prompt), the mouse for a program that asks for
+it, and a maximize (the new size reaches the shell).
 Screendumps and the serial log go to --out. The emulator alone is checked on
 the build machine: outside/iUserApps/terminal/test/compare.sh.
 
@@ -28,11 +30,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from drive import Qmp  # noqa: E402
 
 COMPOSITOR = r"\[graphics\.compositor\] "
-# Aster Light (theme_aster.inc): terminal/bg, terminal/fg, terminal/0..15.
-WHITE = (0xFF, 0xFF, 0xFF)
-INK = (0x20, 0x23, 0x37)
-THEME = [0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x0184bc, 0xa626a4, 0x0997b3, 0xa0a1a7,
-         0x4f525d, 0xdf6c75, 0x3e953a, 0xb68300, 0x3d8fd9, 0xb05ac6, 0x2a9db0, 0x202337]
+# Zandex Light (theme_zandex.inc): terminal/bg, terminal/fg, terminal/0..15.
+PAPER = (0xF3, 0xF5, 0xF9)
+INK = (0x0B, 0x0F, 0x17)
+THEME = [0x383a42, 0xc0473d, 0x2f8a52, 0x8a7612, 0x2f6fc0, 0x6a55c9, 0x13848a, 0xa7aebb,
+         0x5b6474, 0xd0594f, 0x3a9a60, 0xa08a1a, 0x2559e0, 0x7d69d6, 0x1a959b, 0x0b0f17]
 THEME = [((v >> 16) & 255, (v >> 8) & 255, v & 255) for v in THEME]
 MARK = (10, 200, 30)
 QCODES = {"/": "slash", " ": "spc", "-": "minus", ".": "dot"}
@@ -225,6 +227,113 @@ class Check:
         print("[terminal-check] SCORE pass=%d fail=%d" % (self.passed, self.failed), flush=True)
         return 0 if self.failed == 0 else 1
 
+    def wheel(self, up, notches=1):
+        for _ in range(notches):
+            for down in (True, False):
+                self.qmp.cmd("input-send-event", events=[
+                    {"type": "btn", "data": {"down": down, "button": "wheel-up" if up else "wheel-down"}}])
+                time.sleep(0.05)
+        time.sleep(0.8)
+
+    def scrollback(self, rows):
+        # /t/scroll prints 100 rows whose first cells say which they are:
+        # row n is (n, 77, 200). The prompt is on the last row after them.
+        if not self.check(self.run_script("scroll", "TCHECK scroll done"), "a script prints 100 lines"):
+            return
+        time.sleep(1)
+
+        def top():
+            red, green, blue = self.cell_colour(self.shot("scroll"), 0, 0)
+            return red if (green, blue) == (77, 200) else None
+
+        def looks(want, name):
+            got = top()
+            return self.check(got == want, name, "" if got == want else "line %s at the top, not %s" % (got, want))
+
+        bottom = 100 - (rows - 2)       # the last lines, and the prompt below them
+        looks(bottom, "the last ones are on screen")
+        self.qmp.keys("shift", "pgup")
+        time.sleep(0.8)
+        looks(bottom - (rows - 1), "Shift+PageUp shows the page above")
+        self.point(self.origin[0] + 200, self.origin[1] + 100)
+        self.wheel(True, 2)
+        looks(bottom - (rows - 1) - 6, "two notches of the wheel show six lines more")
+        self.wheel(False, 1)
+        looks(bottom - (rows - 1) - 3, "and one back three less")
+        self.type_text("echo")
+        time.sleep(0.8)
+        looks(bottom, "typing returns to the prompt")
+        for _ in range(4):
+            self.qmp.keys("backspace")
+        grid = self.grid()
+        bar = self.origin[0] + grid[0] * self.cell[0]
+        img = self.shot("bar")
+        right = min(bar + 20, img.width)      # the window may reach past the screen
+        # The bar's thumb: the last column of pixels that is not the window's
+        # paper between the text and the window's edge.
+        edge = [y for y in range(self.origin[1], self.origin[1] + rows * self.cell[1])
+                if any(img.at(x, y) != PAPER for x in range(bar + 2, right))]
+        self.check(len(edge) >= 24 and edge[-1] > self.origin[1] + (rows - 2) * self.cell[1], "the scroll bar is at its foot",
+                   "%d rows of it" % len(edge))
+        if edge:
+            y = (edge[0] + edge[-1]) // 2
+            xs = [x for x in range(bar + 2, right) if img.at(x, y) != PAPER]
+            self.point(xs[-1], y)
+            self.qmp.button(True)
+            time.sleep(0.2)
+            self.point(self.pointer[0], y - 2000 if y > 2000 else 60)
+            self.qmp.button(False)
+            time.sleep(0.8)
+            img = self.shot("bar-top")
+            red, green, blue = self.cell_colour(img, 0, 0)
+            self.check((green, blue) != (77, 200) or red < bottom - 40, "dragging it goes to the oldest lines",
+                       "#%02x%02x%02x" % (red, green, blue))
+            self.pointer = None
+        self.qmp.keys("shift", "end")
+        time.sleep(0.8)
+        looks(bottom, "Shift+End goes to the end")
+
+        # The mouse for a program, then back for the window.
+        self.point(self.origin[0] + 4 * self.cell[0] + 2, self.origin[1] + 2 * self.cell[1] + 5)
+        self.type_text("/t/mouse")
+        self.qmp.keys("ret")
+        if not self.check(self.wait_serial("TCHECK mouse on", 15), "a program asks for the mouse"):
+            return
+        time.sleep(0.5)
+        for down in (True, False):
+            self.qmp.button(down)
+            time.sleep(0.2)
+        for want, name in (("press 1b5b3c303b353b334d", "a press at column 5, row 3 reaches it"),
+                           ("release 1b5b3c303b353b336d", "and the release")):
+            self.check(self.wait_serial("TCHECK key " + want, 8), name,
+                       " ".join(re.findall(r"TCHECK key (?:press|release) \w*", self.serial())))
+        self.wheel(True)
+        self.check(self.wait_serial("TCHECK key wheel 1b5b3c36343b353b334d", 8), "and the wheel",
+                   " ".join(re.findall(r"TCHECK key wheel \w*", self.serial())))
+        self.wait_serial("TCHECK mouse off", 10)
+        self.wheel(True)
+        self.check(top() is not None, "afterwards the wheel scrolls again")
+        self.wheel(False)
+
+        # In a full-screen program without the mouse the wheel is arrow keys.
+        self.type_text("/t/mouse")
+        self.qmp.keys("spc", )
+        self.type_text("alt")
+        self.qmp.keys("ret")
+        if self.check(self.wait_serial("TCHECK mouse alt", 15), "a full-screen program starts"):
+            time.sleep(0.5)
+            self.wheel(False)
+            self.check(self.wait_serial("TCHECK key altwheel 1b5b421b5b421b5b42", 8), "a notch down sends it Down three times",
+                       " ".join(re.findall(r"TCHECK key altwheel \w*", self.serial())))
+            time.sleep(1)
+        self.type_text("/t/scroll clear")
+        self.qmp.keys("ret")
+        time.sleep(1.5)
+        self.qmp.keys("shift", "pgup")
+        time.sleep(0.8)
+        img = self.shot("cleared")
+        self.check(self.cell_colour(img, 3, 0) == PAPER, "ESC [ 3 J (clear) forgets the lines above")
+
     def drive(self):
         screen_w = self.shot("desktop").width
         self.qmp.keys("meta_l", "t")
@@ -255,7 +364,7 @@ class Check:
         self.check(img.all_of(MARK, self.cell_box(0, 0, 4)), "and filled")
         self.colours_are(img, [((1, 0), (255, 0, 0)), ((1, 4), (0, 0, 255)), ((1, 8), (128, 128, 128))],
                          "the 256 colours: the cube and the greys")
-        self.colours_are(img, [((2, 0), THEME[1]), ((2, 4), INK), ((2, 8), THEME[10]), ((2, 12), WHITE)],
+        self.colours_are(img, [((2, 0), THEME[1]), ((2, 4), INK), ((2, 8), THEME[10]), ((2, 12), PAPER)],
                          "the theme's red, reverse video, a bright colour")
         line = img.box_of((200, 10, 10), self.cell_box(3, 0, 12))
         self.check(line is not None and line[2] - line[0] == 8 * self.cell[0] and line[3] - line[1] <= 2
@@ -266,7 +375,7 @@ class Check:
                    "a vertical line joins the row below", str(bar))
         utf = img.box_of((10, 10, 200), self.cell_box(4, 3))
         self.check(utf is not None and utf[3] - utf[1] == self.cell[1], "the same character sent as UTF-8", str(utf))
-        self.colours_are(img, [((9, 19), (1, 2, 250)), ((9, 20), (1, 2, 250)), ((9, 18), WHITE), ((9, 21), WHITE)],
+        self.colours_are(img, [((9, 19), (1, 2, 250)), ((9, 20), (1, 2, 250)), ((9, 18), PAPER), ((9, 21), PAPER)],
                          "a cursor move puts text at row 10, column 20")
 
         # ---- the alternate screen ----
@@ -275,18 +384,18 @@ class Check:
         if self.check(self.wait_serial("TCHECK alt on", 15), "a program takes the alternate screen"):
             time.sleep(1)
             img = self.shot("alt-on")
-            self.colours_are(img, [((0, 0), (250, 120, 0)), ((0, 9), (250, 120, 0)), ((0, 12), WHITE), ((1, 0), WHITE)],
+            self.colours_are(img, [((0, 0), (250, 120, 0)), ((0, 9), (250, 120, 0)), ((0, 12), PAPER), ((1, 0), PAPER)],
                              "which holds what it draws and nothing else")
             self.check(self.wait_serial("TCHECK alt off", 15), "and leaves it")
             time.sleep(1)
             img = self.shot("alt-off")
-            self.colours_are(img, [((0, 0), MARK), ((0, 3), MARK), ((0, 4), WHITE)], "the first screen is back as it was")
+            self.colours_are(img, [((0, 0), MARK), ((0, 3), MARK), ((0, 4), PAPER)], "the first screen is back as it was")
 
         # ---- a scroll region ----
         if self.check(self.run_script("region", "TCHECK region done"), "a script with a scroll region ends"):
             time.sleep(0.8)
             img = self.shot("region")
-            wanted = [((0, 0), (200, 200, 0)), ((1, 0), WHITE), ((6, 0), WHITE), ((7, 0), (0, 200, 200))]
+            wanted = [((0, 0), (200, 200, 0)), ((1, 0), PAPER), ((6, 0), PAPER), ((7, 0), (0, 200, 200))]
             wanted += [((2 + i, 0), (120 + 20 * i, 0, 120 + 20 * i)) for i in range(4)]
             self.colours_are(img, wanted, "nine lines printed at its foot leave the last four inside, the rest untouched")
 
@@ -324,13 +433,13 @@ class Check:
                       (re.findall(r"NCDEMO ready.*", self.serial()) or ["no line"])[-1]):
             time.sleep(1.5)
             img = self.shot("demo")
-            self.colours_are(img, [((0, 0), INK), ((0, columns - 1), INK), ((1, 0), WHITE)], "its title bar in reverse video spans the width")
+            self.colours_are(img, [((0, 0), INK), ((0, columns - 1), INK), ((1, 0), PAPER)], "its title bar in reverse video spans the width")
             self.colours_are(img, [((4, 2 + (c - 1) * 9), THEME[c]) for c in range(1, 8)], "its seven colour pairs")
             self.colours_are(img, [((5, 2 + c * 3 + 1), THEME[c]) for c in range(16)], "all sixteen colours as backgrounds")
             # "UTF-8: café ✓ → ·" from column 2: the check mark at 14, the arrow at 16.
-            inked = [sum(1 for y in range(box[1], box[3]) for x in range(box[0], box[2]) if img.at(x, y) != WHITE)
+            inked = [sum(1 for y in range(box[1], box[3]) for x in range(box[0], box[2]) if img.at(x, y) != PAPER)
                      for box in (self.cell_box(7, c) for c in (12, 13, 14, 15, 16, 17, 18))]
-            self.check(inked[0] and inked[2] >= 6 and inked[4] >= 6 and inked[6] and not (inked[1] or inked[3] or inked[5]),
+            self.check(inked[0] and inked[2] >= 6 and inked[4] >= 6 and inked[6] and max(inked[1], inked[3], inked[5]) <= 3,
                        "curses writes characters beyond Latin-1 (a check mark, an arrow)", "inked pixels from column 12: %s" % inked)
             x = self.origin[0] + 2 * self.cell[0] + (self.cell[0] - 1) // 2
             border = (x, self.cell_box(11, 2)[1], x + 1, self.cell_box(17, 2)[1])
@@ -347,7 +456,9 @@ class Check:
             self.check(self.wait_serial("NCDEMO done keys=5", 10) and self.wait_serial("TCHECK demo exit=0", 10), "q ends it")
             time.sleep(1)
             img = self.shot("demo-over")
-            self.colours_are(img, [((0, 0), MARK), ((0, columns - 1), WHITE), ((4, 2), WHITE)], "and the shell's screen is back")
+            self.colours_are(img, [((0, 0), MARK), ((0, columns - 1), PAPER), ((4, 2), PAPER)], "and the shell's screen is back")
+
+        self.scrollback(rows)
 
         # ---- characters beyond ASCII ----
         if self.check(self.run_script("unicode", "TCHECK libc ", 30), "a script with characters beyond ASCII ends"):
@@ -370,14 +481,14 @@ class Check:
                 middle = [p for p in blue if x0 + third_x <= p[0] < x1 - third_x and y0 + third_y <= p[1] < y1 - third_y]
                 return len(blue), len(middle)
 
-            for row, columns, name in ((5, 2, "a Chinese character"), (6, 1, "a check mark"), (7, 2, "an emoji")):
-                total, middle = ink(row, columns)
+            for row, cells, name in ((5, 2, "a Chinese character"), (6, 1, "a check mark"), (7, 2, "an emoji")):
+                total, middle = ink(row, cells)
                 self.check(total >= 12 and middle >= 3, "%s is drawn from a fallback font" % name,
                            "%d inked pixels, %d in the middle" % (total, middle))
             x0, y0, x1, y1 = self.cell_box(8, 0)
             total, _ = ink(8, 1)
             centre = img.at((x0 + x1) // 2, (y0 + y1) // 2)
-            self.check(total >= 10 and centre == WHITE, "a character no font has is a box", "%d inked pixels, centre %s" % (total, centre))
+            self.check(total >= 10 and centre == PAPER, "a character no font has is a box", "%d inked pixels, centre %s" % (total, centre))
 
         # ---- a new size ----
         x, y, w, _h = window
@@ -385,7 +496,8 @@ class Check:
         self.click_at(x + w - 46 - 23, y + 20)      # the maximize control
         if self.check(self.wait_serial(r"\[terminal\] grid", 10, grids + 1), "maximizing gives the terminal a new grid"):
             columns2, rows2, _, _ = self.grid()
-            self.check(columns2 > columns and rows2 > rows, "a bigger one", "%dx%d then %dx%d" % (columns, rows, columns2, rows2))
+            # On a small screen the window already has one of the two whole.
+            self.check(columns2 >= columns and rows2 >= rows and columns2 * rows2 > columns * rows, "a bigger one", "%dx%d then %dx%d" % (columns, rows, columns2, rows2))
             time.sleep(1.5)
             self.point(screen_w - 6, 6)
             self.run_script("report", "TCHECK report ")

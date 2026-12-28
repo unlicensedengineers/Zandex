@@ -1,0 +1,17 @@
+#!/bin/bash
+# The mouse as a program sees it: a click and a notch of the wheel, or (alt)
+# a notch in the alternate screen without the mouse modes.
+if [ "$1" = alt ]; then
+  printf '\033[?1049h'
+  echo "TCHECK mouse alt" > /dev/console
+  /t/tty-helper read altwheel 9
+  printf '\033[?1049l'
+  exit
+fi
+printf '\033[?1000h\033[?1006h'
+echo "TCHECK mouse on" > /dev/console
+/t/tty-helper read press 9
+/t/tty-helper read release 9
+/t/tty-helper read wheel 10
+printf '\033[?1006l\033[?1000l'
+echo "TCHECK mouse off" > /dev/console

@@ -1,0 +1,5 @@
+#!/bin/bash
+# 100 lines, each marked with its number as a colour, for the scrollback.
+if [ "$1" = clear ]; then printf '\033[H\033[2J\033[3J'; exit; fi
+for ((i = 1; i <= 100; i++)); do printf '\033[48;2;%d;77;200m    \033[m line %d\n' $i $i; done
+echo "TCHECK scroll done" > /dev/console

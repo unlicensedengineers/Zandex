@@ -31,7 +31,7 @@ LF="--target=x86_64-unknown-elf -pie -nostdlib -fuse-ld=lld -L$S/lib -Wl,--dynam
 clang $CF $LF tools/terminal-check/tty-helper.c -lc -o $w/stage/t/tty-helper
 clang $CF $LF tools/ncurses-port/nc-demo.c -l:libpanelw.a -l:libncursesw.a -lc -o $w/stage/t/nc-demo
 cp tools/terminal-check/t/* $w/stage/t/
-sed -i "s/\r$//" $w/stage/t/colours $w/stage/t/alt $w/stage/t/region $w/stage/t/keys $w/stage/t/report $w/stage/t/demo $w/stage/t/unicode $w/stage/t/notepad
+sed -i "s/\r$//" $w/stage/t/colours $w/stage/t/alt $w/stage/t/region $w/stage/t/keys $w/stage/t/report $w/stage/t/demo $w/stage/t/unicode $w/stage/t/notepad $w/stage/t/scroll $w/stage/t/mouse
 chmod 755 $w/stage/t/*
 truncate -s 256M $w/disk.img
 mke2fs -q -F -b 4096 -O "has_journal,extent,filetype,sparse_super,^metadata_csum,^64bit,^uninit_bg,^dir_index" \
