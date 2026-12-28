@@ -240,6 +240,16 @@ public:
     // larger framebuffer (intel_gen9_native.cpp). False: nothing changed.
     bool adoptNativeMode(iFramebuffer& screen);
 
+    // Resolutions while running (intel_gen9_native.cpp): the link keeps the
+    // monitor's mode and pipe A's scaler fits a smaller picture into it,
+    // keeping its shape. The largest one is the size the boot ended with;
+    // false when this display is not set up simply enough for it.
+    bool displayMaximum(uint32_t* width, uint32_t* height);
+    // Only while nobody presents (before displayAcquire). `screen` becomes
+    // the framebuffer of the new size, black.
+    bool setDisplayMode(uint32_t width, uint32_t height, iFramebuffer& screen);
+
+
     // The inherited scanout is CPU-coherent, so this is a no-op success.
     bool flush(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
@@ -634,6 +644,20 @@ private:
 
     // Presentation (intel_gen9_display.cpp).
     GpuBuffer* scanout[kScanoutBuffers] = {};
+
+    // What an update of pipe A writes (intel_gen9_native.cpp).
+    struct PipeState {
+        uint32_t source, scaler, scalerPos, scalerSize, phaseV, phaseH;
+        uint32_t planeSize, planeStride, watermark;
+        uint64_t surface;
+    };
+    PipeState readPipe();
+    bool applyPipe(const PipeState& state);
+    bool pipeUnderran();
+    const char* pipeNotSimple();
+    DisplayMode largest = {};        // the mode the boot ended with; every buffer is made for it
+    PipeState largestPipe = {};
+    void noteLargestMode();
     uint32_t displayOwner = 0;          // pid of the compositor, 0 if none
     uint64_t presentedSurface = ~0ULL;  // what plane A shows outside a test (~0: the firmware's)
     bool displayTestActive = false;

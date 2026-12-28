@@ -444,7 +444,10 @@ public:
     uint32_t getMaxHeight() const { return maxHeight; }
     
     // Display mode management
+    // Any size up to the one of the boot (getLargestMode), whose memory it
+    // uses; the picture is black after it.
     bool setMode(uint32_t width, uint32_t height);
+    void getLargestMode(uint32_t* width, uint32_t* height) const { *width = largestWidth; *height = largestHeight; }
     void getMode(uint32_t* width, uint32_t* height);
     
     // Framebuffer access
@@ -651,6 +654,8 @@ private:
     uint32_t maxHeight;
     uint32_t currentWidth;
     uint32_t currentHeight;
+    uint32_t largestWidth = 0;    // what the framebuffer's memory was made for
+    uint32_t largestHeight = 0;
     uint32_t fallbackWidth;
     uint32_t fallbackHeight;
     uint32_t numCapsets;

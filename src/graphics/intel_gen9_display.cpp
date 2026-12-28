@@ -61,7 +61,9 @@ bool IntelGen9Driver::displayAcquire(Process* owner, uint64_t userBase, uint64_t
     if (!initializeGtt()) {
         return false;
     }
-    const uint64_t bytes = static_cast<uint64_t>(display.stride) * display.height;
+    // Made for the largest mode, so a change of resolution keeps them.
+    noteLargestMode();
+    const uint64_t bytes = static_cast<uint64_t>(largest.stride) * largest.height;
     if (bytes > userStride) {
         return false;
     }

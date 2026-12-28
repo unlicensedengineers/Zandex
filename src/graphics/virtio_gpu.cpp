@@ -688,6 +688,8 @@ void VirtIOGPUDriver::setFallbackDisplayMode(uint32_t width, uint32_t height) {
 
 bool VirtIOGPUDriver::createResource(bool allowBlobScanout) {
     fbSize = currentWidth * currentHeight * 4;
+    largestWidth = currentWidth;
+    largestHeight = currentHeight;
     blobScanoutActive = false;
 
     // Blob-based scanout is intentionally not used at boot.
@@ -786,8 +788,42 @@ bool VirtIOGPUDriver::setMode(uint32_t width, uint32_t height) {
     if (width == currentWidth && height == currentHeight) {
         return true;
     }
+    if (!initialized || blobScanoutActive || !framebuffer || width == 0 || height == 0 || width > largestWidth ||
+        height > largestHeight) {
+        return false;
+    }
 
-    return false;
+    // A resource of the new size over the same memory takes the scanout.
+    const uint32_t oldId = resourceId, oldWidth = currentWidth, oldHeight = currentHeight, oldSize = fbSize;
+    memset(framebuffer, 0, static_cast<uint64_t>(largestWidth) * largestHeight * 4);
+    VirtIOGPUResourceCreate2D request = {};
+    VirtIOGPUCtrlHdr response = {};
+    initializeHeader(&request.hdr, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+    request.resource_id = allocateResourceId();
+    request.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+    request.width = width;
+    request.height = height;
+    if (!sendCommand(&request, sizeof(request), &response, sizeof(response)) ||
+        response.type != VIRTIO_GPU_RESP_OK_NODATA) {
+        return false;
+    }
+    resourceId = request.resource_id;
+    currentWidth = width;
+    currentHeight = height;
+    fbSize = width * height * 4;
+    if (!attachBacking() || !setScanout()) {
+        unrefResource(resourceId);
+        resourceId = oldId;
+        currentWidth = oldWidth;
+        currentHeight = oldHeight;
+        fbSize = oldSize;
+        setScanout();
+        return false;
+    }
+    detachResourceBacking(oldId);
+    unrefResource(oldId);
+    flush(0, 0, width, height);
+    return true;
 }
 
 void VirtIOGPUDriver::getMode(uint32_t* width, uint32_t* height) {

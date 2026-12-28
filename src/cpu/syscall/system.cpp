@@ -429,6 +429,10 @@ EmulatedDisplay s_emulated = {};
 uint64_t emulatedDisplay(iFramebuffer* fb, Process* current, DisplayCommand command, uint64_t arg) {
     const uint64_t pitchBytes = fb->getPitch() * 4;
     const uint64_t bytes = pitchBytes * fb->getHeight();
+    // The buffers are made for the largest mode, so SetMode keeps them.
+    uint32_t largestWidth = 0, largestHeight = 0;
+    VirtIOGPUDriver::get().getLargestMode(&largestWidth, &largestHeight);
+    const uint64_t largestBytes = static_cast<uint64_t>(largestWidth) * largestHeight * 4;
     switch (command) {
         case DisplayCommand::Acquire: {
             if (!Syscall::isValidUserPointer(arg, sizeof(DisplayBuffersInfo))) {
@@ -440,7 +444,7 @@ uint64_t emulatedDisplay(iFramebuffer* fb, Process* current, DisplayCommand comm
                 return syscall_error(SysErrNoDevice);
             }
             info = {};
-            const uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+            const uint64_t pages = ((bytes > largestBytes ? bytes : largestBytes) + PAGE_SIZE - 1) / PAGE_SIZE;
             if (pages * PAGE_SIZE > USER_SCANOUT_STRIDE) {
                 return syscall_error(SysErrNoDevice);
             }
@@ -481,6 +485,7 @@ uint64_t emulatedDisplay(iFramebuffer* fb, Process* current, DisplayCommand comm
             auto* screen = reinterpret_cast<uint8_t*>(fb->getRaw());
             for (uint64_t page = 0; page < s_emulated.pageCount; ++page) {
                 const uint64_t offset = page * PAGE_SIZE;
+                if (offset >= bytes) break;
                 const uint64_t count = bytes - offset < PAGE_SIZE ? bytes - offset : PAGE_SIZE;
                 memcpy(screen + offset, reinterpret_cast<const void*>(VMM::PhysToVirt(s_emulated.frames[arg][page])),
                        count);
@@ -496,15 +501,87 @@ uint64_t emulatedDisplay(iFramebuffer* fb, Process* current, DisplayCommand comm
             return 0;
         case DisplayCommand::ExportBuffer:
             return syscall_error(SysErrNoDevice);   // the emulated buffers are not GPU memory
+        case DisplayCommand::Modes:
+        case DisplayCommand::SetMode:
+            break;   // (sys_display's)
     }
     return syscall_error(SysErrInvalid);
 }
 
 } // namespace
 
+namespace {
+
+// The largest size SetMode takes on this display; false where it cannot change.
+bool largestDisplayMode(uint32_t* width, uint32_t* height) {
+    intel_gen9::IntelGen9Driver& intel = intel_gen9::IntelGen9Driver::get();
+    if (intel.isInitialized()) {
+        return intel.displayMaximum(width, height);
+    }
+    VirtIOGPUDriver& gpu = VirtIOGPUDriver::get();
+    iFramebuffer* fb = Console::get().getFramebuffer();
+    if (!gpu.isInitialized() || !fb || gpu.getFramebuffer() != fb->getRaw()) {
+        return false;
+    }
+    gpu.getLargestMode(width, height);
+    return *width != 0;
+}
+
+uint64_t displayModes(uint64_t arg) {
+    iFramebuffer* fb = Console::get().getFramebuffer();
+    if (!fb) {
+        return syscall_error(SysErrNoDevice);
+    }
+    DisplayModesInfo info = {};
+    info.width = fb->getWidth();
+    info.height = fb->getHeight();
+    if (!largestDisplayMode(&info.maxWidth, &info.maxHeight)) {
+        info.maxWidth = info.maxHeight = 0;
+    }
+    return Syscall::isValidUserPointer(arg, sizeof(info)) && Syscall::copyToUser(arg, &info, sizeof(info))
+        ? 0 : syscall_error(SysErrInvalid);
+}
+
+uint64_t setDisplayMode(uint32_t width, uint32_t height) {
+    iFramebuffer* fb = Console::get().getFramebuffer();
+    uint32_t maxWidth = 0, maxHeight = 0;
+    if (!fb || !largestDisplayMode(&maxWidth, &maxHeight)) {
+        return syscall_error(SysErrNoDevice);
+    }
+    const bool isLargest = width == maxWidth && height == maxHeight;
+    if (!isLargest && (width < kDisplayMinWidth || height < kDisplayMinHeight || width > maxWidth || height > maxHeight ||
+                       (width & 1) || (height & 1))) {
+        return syscall_error(SysErrInvalid);
+    }
+    intel_gen9::IntelGen9Driver& intel = intel_gen9::IntelGen9Driver::get();
+    bool ok;
+    if (intel.isInitialized()) {
+        ok = intel.setDisplayMode(width, height, *fb);
+    } else {
+        VirtIOGPUDriver& gpu = VirtIOGPUDriver::get();
+        ok = gpu.setMode(width, height);
+        if (ok) {
+            fb->switchToVirtIO(gpu.getFramebuffer(), width, height, gpu.getPitch());
+        }
+    }
+    if (!ok) {
+        return syscall_error(SysErrBusy);
+    }
+    BootSplash::redraw();   // (at boot: the picture at its new size)
+    return 0;
+}
+
+} // namespace
+
 uint64_t Syscall::sys_display(uint64_t command, uint64_t arg) {
+    if (command == static_cast<uint64_t>(DisplayCommand::Modes)) {
+        return displayModes(arg);
+    }
     if (!currentProcessOwnsFramebuffer()) {
         return syscall_error(SysErrPermission);
+    }
+    if (command == static_cast<uint64_t>(DisplayCommand::SetMode)) {
+        return setDisplayMode(static_cast<uint32_t>(arg), static_cast<uint32_t>(arg >> 32));
     }
     Process* current = Scheduler::get().getCurrentProcess();
     intel_gen9::IntelGen9Driver& gpu = intel_gen9::IntelGen9Driver::get();
@@ -541,6 +618,9 @@ uint64_t Syscall::sys_display(uint64_t command, uint64_t arg) {
             const int64_t handle = gpu.displayExportBuffer(static_cast<uint32_t>(arg));
             return static_cast<uint64_t>(handle);   // a handle, or -errno
         }
+        case DisplayCommand::Modes:
+        case DisplayCommand::SetMode:
+            break;   // (above)
     }
     return syscall_error(SysErrInvalid);
 }
