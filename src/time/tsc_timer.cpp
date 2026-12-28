@@ -112,6 +112,25 @@ uint64_t lapic_calibrate_tsc_frequency() {
     return best;
 }
 
+// Skylake and Kaby Lake give the TSC's ratio to the crystal in leaf 0x15 but
+// not the crystal, which is 24 MHz (Intel's SDM, leaf 0x15's table). Leaf
+// 0x16 is only the marketing frequency: an i3-6100's TSC runs at 3696 MHz,
+// not 3700, and its clock lost a second every 15 minutes.
+uint32_t unreported_crystal_hz() {
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cpuid_read(0, 0, eax, ebx, ecx, edx);
+    if (ebx != 0x756E6547U) {   // "Genu"ineIntel
+        return 0;
+    }
+    cpuid_read(1, 0, eax, ebx, ecx, edx);
+    const uint32_t family = (eax >> 8) & 0xF;
+    const uint32_t model = ((eax >> 4) & 0xF) | (((eax >> 16) & 0xF) << 4);
+    if (family == 6 && (model == 0x4E || model == 0x5E || model == 0x8E || model == 0x9E)) {
+        return 24000000;
+    }
+    return 0;
+}
+
 uint64_t cpuid_tsc_frequency_candidate() {
     const uint32_t max_leaf = cpuid_max_basic_leaf();
     uint32_t eax = 0;
@@ -121,6 +140,9 @@ uint64_t cpuid_tsc_frequency_candidate() {
 
     if (max_leaf >= 0x15) {
         cpuid_read(0x15, 0, eax, ebx, ecx, edx);
+        if (ecx == 0) {
+            ecx = unreported_crystal_hz();
+        }
         if (eax != 0 && ebx != 0 && ecx != 0) {
             const uint64_t crystal_hz = ecx;
             const uint64_t numerator = ebx;
