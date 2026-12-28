@@ -1345,6 +1345,10 @@ uint64_t LinuxCalls::dispatch(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3,
       LX_FD(i1, ep);
       return evt::sysEpoll(2, ep, a2, a3, msFromTimespec(a4));
     }
+    case 253: return install(s.sys_inotify(0, 0, 0, 0));
+    case 294: return install(s.sys_inotify(0, a1, 0, 0));
+    case 254: { LX_FD(i1, h); LX_PATH(-100, a2, host); return s.sys_inotify(1, h, ptr(host), a3); }
+    case 255: { LX_FD(i1, h); return s.sys_inotify(2, h, a2, 0); }
     case 284: return install(evt::sysEventFd(a1, 0));
     case 290: return install(evt::sysEventFd(a1, a2));
     case 322: return execve(a2, a3, a4, i1, a5);   // execveat

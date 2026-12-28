@@ -13,6 +13,7 @@
 #include <drivers/usb/ohci.hpp>
 #include <fs/vfs/vfs.hpp>
 #include <fs/file_locks.hpp>
+#include <fs/inotify.hpp>
 #include <graphics/console.hpp>
 #include <interrupts/keyboard.hpp>
 #include <ipc/ipc.hpp>
@@ -629,6 +630,14 @@ PipeEndpoint* pipeEndpointFromHandle(Process* current, uint64_t handle) {
         return nullptr;
     }
     return pipeEndpoint(node);
+}
+
+// The O_NONBLOCK of an eventfd or inotify descriptor, or nullptr.
+bool* eventNonBlockFlag(Process* current, uint64_t handle) {
+    HandleEntry* entry = current ? current->getHandle(handle) : nullptr;
+    if (!entry || entry->type != HandleType::File) return nullptr;
+    auto* fd = reinterpret_cast<FileDescriptor*>(entry->object);
+    return fd ? evt::nonBlockFlag(fd->getNode()) : nullptr;
 }
 
 int16_t pollPipe(PipeEndpoint* endpoint, int16_t events) {
@@ -1287,6 +1296,7 @@ static uint64_t readFromFile(Process* current, uint64_t fileHandle, uint64_t buf
                 return syscall_error(SysErrInterrupted);
             }
             VNode* node = fileFd->getNode();
+            if (Inotify::isNode(node)) return syscall_error(SysErrInvalid);   // no room for one event
             return syscall_error(node && node->getType() == FileType::Directory ? SysErrIsDirectory : SysErrBadFile);
         }
         if (bytesRead == 0) {
@@ -1296,7 +1306,8 @@ static uint64_t readFromFile(Process* current, uint64_t fileHandle, uint64_t buf
             return syscall_error(SysErrInvalid);
         }
         total += static_cast<uint64_t>(bytesRead);
-        if (static_cast<uint64_t>(bytesRead) != toRead) {
+        // (inotify's queue may be empty now: another read would sleep.)
+        if (static_cast<uint64_t>(bytesRead) != toRead || Inotify::isNode(fileFd->getNode())) {
             break;
         }
     }
@@ -1876,6 +1887,39 @@ uint64_t Syscall::sys_rmdir(uint64_t path) {
 
     int result = VFS::get().rmdir(pathname);
     return result == 0 ? 0 : syscall_error(SysErrNoEntry);
+}
+
+// Inotify (199): (op, a, b, c), fs/inotify.hpp.
+uint64_t Syscall::sys_inotify(uint64_t op, uint64_t a, uint64_t b, uint64_t c) {
+    switch (op) {
+        case Inotify::OpCreate: return Inotify::create(a);
+        case Inotify::OpRemove: return Inotify::remove(a, static_cast<int32_t>(b));
+        case Inotify::OpAdd: break;
+        default: return syscall_error(SysErrInvalid);
+    }
+    if (const uint64_t error = Inotify::check(a)) return error;
+    char pathname[256];
+    uint64_t error = 0;
+    bool requiresDirectory = false;
+    if (!copyUserPathOrError(b, pathname, error, &requiresDirectory)) {
+        return error;
+    }
+    if (pathParentDeniesSearch(pathname)) {
+        return syscall_error(SysErrAccess);
+    }
+    if (trailingSlashRejectsNonDirectory(pathname, requiresDirectory)) {
+        return syscall_error(SysErrNotDirectory);
+    }
+    VNode* node = VFS::get().lookup(pathname, (c & Inotify::DontFollow) == 0);
+    if (!node) {
+        return missingPathError(pathname);
+    }
+    FileStats stats {};
+    const bool readable = !node->ops || !node->ops->stat || node->ops->stat(node, &stats) != 0 ||
+                          (stats.mode & kModeReadBits) != 0;
+    const uint64_t result = readable ? Inotify::add(a, node, static_cast<uint32_t>(c)) : syscall_error(SysErrAccess);
+    VFS::releaseNode(node);
+    return result;
 }
 
 uint64_t Syscall::sys_unlink(uint64_t path) {
@@ -2509,6 +2553,9 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
                     flags |= kOpenNonBlock;
                 }
             }
+            if (const bool* nonBlock = eventNonBlockFlag(current, handle); nonBlock && *nonBlock) {
+                flags |= kOpenNonBlock;
+            }
             HandleEntry* entry = current->getHandle(handle);
             if (unixsock::isUnixEntry(entry) ? unixsock::isNonBlocking(entry->object)
                                              : (entry && entry->type == HandleType::Socket && socketIsNonBlocking(entry->object))) {
@@ -2521,6 +2568,9 @@ uint64_t Syscall::sys_fcntl(uint64_t handle, uint64_t command, uint64_t value) {
             // FIFOs and sockets; persist it there and accept/ignore the rest.
             if (PipeEndpoint* ep = pipeEndpointFromHandle(current, handle)) {
                 ep->nonBlock = (value & kOpenNonBlock) != 0;
+            }
+            if (bool* nonBlock = eventNonBlockFlag(current, handle)) {
+                *nonBlock = (value & kOpenNonBlock) != 0;
             }
             if (HandleEntry* entry = current->getHandle(handle); unixsock::isUnixEntry(entry)) {
                 unixsock::setNonBlocking(entry->object, (value & kOpenNonBlock) != 0);
@@ -2655,6 +2705,9 @@ uint64_t Syscall::sys_ioctl(uint64_t handle, uint64_t request, uint64_t arg) {
             if (n && n->getType() == FileType::Pipe) {
                 PipeEndpoint* endpoint = pipeEndpoint(n);
                 count = endpoint && endpoint->pipe ? endpoint->pipe->size : 0;
+                known = true;
+            } else if (Inotify::isNode(n)) {
+                count = Inotify::readableBytes(n);
                 known = true;
             } else if (PtyDevice* m = n ? ptyDeviceFromMasterNode(n) : nullptr) {
                 count = m->readableBytes(true);

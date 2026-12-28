@@ -48,6 +48,7 @@ const char* posixOnlyName(uint64_t number) {
     case Ioctl: return "ioctl";
     case Epoll: return "epoll";
     case EventFd: return "eventfd";
+    case Inotify: return "inotify";
     case FdTableStash: return "fd-table-stash";
     case FdTableFetch: return "fd-table-fetch";
     default: return nullptr;

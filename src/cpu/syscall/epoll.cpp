@@ -17,6 +17,7 @@
 #include <cpu/process/scheduler.hpp>
 #include <cpu/syscall/epoll.hpp>
 #include <cpu/syscall/syscall.hpp>
+#include <fs/inotify.hpp>
 #include <fs/vfs/vfs.hpp>
 #include <time/tsc_timer.hpp>
 
@@ -463,15 +464,22 @@ uint64_t sysEventFd(uint64_t initial, uint64_t flags) {
 }
 
 bool isEventNode(VNode* node) {
-    return node && (node->ops == &gEpollOps || node->ops == &gCounterOps);
+    return node && (node->ops == &gEpollOps || node->ops == &gCounterOps || Inotify::isNode(node));
 }
 
 bool isCounterNode(VNode* node) {
     return node && node->ops == &gCounterOps;
 }
 
+bool* nonBlockFlag(VNode* node) {
+    if (Inotify::isNode(node)) return Inotify::nonBlockFlag(node);
+    auto* counter = isCounterNode(node) ? reinterpret_cast<Counter*>(node->getData()) : nullptr;
+    return counter ? &counter->nonBlock : nullptr;
+}
+
 int16_t poll(Process* current, VNode* node, int16_t events) {
     int16_t revents = 0;
+    if (Inotify::isNode(node)) return Inotify::readableBytes(node) ? events & kIn : 0;
     if (node->ops == &gCounterOps) {
         auto* counter = reinterpret_cast<Counter*>(node->getData());
         if (!counter) return 0;
@@ -490,7 +498,7 @@ int16_t poll(Process* current, VNode* node, int16_t events) {
 
 const void* channel(VNode* node) {
     // An epoll's readiness is its interests': any event may change it.
-    return node->ops == &gCounterOps ? node->getData() : nullptr;
+    return node->ops == &gCounterOps || Inotify::isNode(node) ? node->getData() : nullptr;
 }
 
 }  // namespace evt

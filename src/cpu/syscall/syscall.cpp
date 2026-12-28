@@ -443,6 +443,8 @@ uint64_t Syscall::handle(uint64_t syscall_num, uint64_t arg1, uint64_t arg2, uin
             return sys_getitimer(arg1, arg2);
         case PosixTimer:
             return sys_posix_timer(arg1, arg2, arg3, arg4, arg5);
+        case Inotify:
+            return sys_inotify(arg1, arg2, arg3, arg4);
         case GetUnixTimeNs:
             return sys_get_unix_time_ns();
         case SetUnixTime:

@@ -470,6 +470,12 @@ VNode* RamFS::nodeLookup(VNode* node, const char* name) {
     
     RamFSNode* ramNode = (RamFSNode*)node->getData();
     if (!ramNode || ramNode->type != FileType::Directory) return nullptr;
+    // "." and "..": a relative symlink's (paths themselves come without them).
+    if (ramfsNameIsDotOrDotDot(name)) {
+        RamFSNode* target = name[1] == '.' && ramNode->parent ? ramNode->parent : ramNode;
+        VNode* root = node->getFS()->getRoot();
+        return target == root->getData() ? root : makeVNode(node->getFS(), target, node->ops);
+    }
     
     RamFSNode* child = ramNode->firstChild;
     while (child) {

@@ -725,6 +725,7 @@ enum class SyscallNumber : uint64_t {
     PWrite,                // 196: (handle, buffer, count, offset) write at offset; the handle's own offset stays (pwrite)
     NetLinkInfo,           // 197: (name, NetLinkInfo*) a NIC's driver, speed and duplex; name null or "" for the one in use
     PosixTimer,            // 198: (op, a, b, c, d) POSIX timers: 0 create(clock, sigevent*) -> id, 1 settime(id, flags, new*, old*), 2 gettime(id, out*), 3 getoverrun(id), 4 delete(id)
+    Inotify,               // 199: (op, a, b, c) Linux's inotify: 0 create(flags) -> handle, 1 add(handle, path, mask) -> wd, 2 remove(handle, wd)
 };
 
 // Vmo (193): memory as an object held by handle (<instantos/vmo.h>). A new
@@ -1526,6 +1527,7 @@ private:
     uint64_t sys_recvfrom(uint64_t socket, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t address_out);
     uint64_t sys_gettime_ns();
     uint64_t sys_setitimer(uint64_t which, uint64_t new_value, uint64_t old_value);
+    uint64_t sys_inotify(uint64_t op, uint64_t a, uint64_t b, uint64_t c);
     uint64_t sys_posix_timer(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
     uint64_t sys_getitimer(uint64_t which, uint64_t value);
     uint64_t sys_get_unix_time_ns();

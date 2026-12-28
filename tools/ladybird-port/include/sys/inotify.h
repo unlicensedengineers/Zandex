@@ -1,5 +1,5 @@
-/* inotify's interface, as on Linux. InstantOS has no file change notification
-   yet: inotify_init fails with ENOSYS and callers fall back (or report it). */
+/* inotify's interface, as on Linux: the kernel's src/fs/inotify.cpp through
+   mlibc's sysdeps. */
 #ifndef _SYS_INOTIFY_H
 #define _SYS_INOTIFY_H
 #include <fcntl.h>

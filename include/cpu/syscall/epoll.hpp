@@ -21,10 +21,11 @@ uint64_t sysEpoll(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 // The EventFd syscall (191): (initial value, flags: EFD_SEMAPHORE 1, O_NONBLOCK, O_CLOEXEC) -> handle
 uint64_t sysEventFd(uint64_t initial, uint64_t flags);
 
-// For poll (fs.cpp): is this node one of ours, what a poll on it reports, and
+// For poll (fs.cpp): is this node one of ours (or inotify's, fs/inotify.hpp), what a poll on it reports, and
 // the object whose changes end a wait on it.
 bool isEventNode(VNode* node);
 bool isCounterNode(VNode* node);   // an eventfd (read and written without the big kernel lock)
+bool* nonBlockFlag(VNode* node);   // an eventfd's or inotify's O_NONBLOCK, for fcntl; else nullptr
 int16_t poll(Process* current, VNode* node, int16_t events);
 const void* channel(VNode* node);
 

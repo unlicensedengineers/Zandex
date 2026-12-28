@@ -135,6 +135,14 @@ protected:
     bool readOnly = false;
 };
 
+// Where a path's last component is: an entry of the directory `inode` of `fs`
+// (fs null: the root of a mount, which is nobody's entry).
+struct PathPlace {
+    FileSystem* fs = nullptr;
+    uint64_t inode = 0;
+    char name[256];
+};
+
 class FileDescriptor {
 public:
     FileDescriptor(VNode* node, int flags, const char* path = nullptr);
@@ -150,6 +158,11 @@ public:
     // such as pipes/sockets). Used by the fd->path syscall so libc can resolve
     // the *at family (openat/unlinkat/...) and fchdir against a real dirfd.
     const char* getPath() const { return path; }
+    // The directory entry it was opened by, for inotify (fs/inotify.hpp).
+    void setPlace(const PathPlace& place);
+    FileSystem* dirFS = nullptr;
+    uint64_t dirInode = 0;
+    const char* entryName = nullptr;   // into path, or allocated when a symlink led elsewhere
     
 private:
     VNode* node;
@@ -277,7 +290,8 @@ public:
     FileSystem* rootFileSystem() const { return rootFS; }
     
 private:
-    VNode* resolvePath(const char* path, char* lastComponent, bool followFinal = true, int symlinkDepth = 0);
+    VNode* resolvePath(const char* path, char* lastComponent, bool followFinal = true, int symlinkDepth = 0,
+                       PathPlace* place = nullptr);
     void setLastError(int error) { lastError = error; }
     void splitPath(const char* path, char* parent, char* name);
     FileSystem* findMount(const char* path, char* relativePath);

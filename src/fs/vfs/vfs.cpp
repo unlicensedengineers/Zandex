@@ -1,6 +1,8 @@
 #include <fs/vfs/vfs.hpp>
 #include <fs/file_locks.hpp>
+#include <fs/inotify.hpp>
 #include <abi/abi.hpp>
+#include <common/string.hpp>
 #include <graphics/console.hpp>
 #include <memory/heap.hpp>
 #include <fs/storage/storage_lock.hpp>
@@ -40,6 +42,60 @@ constexpr int kErrReadOnly = 30;     // EROFS
 bool onReadOnlyFs(VNode* node) {
     return node && node->getFS() && node->getFS()->isReadOnly();
 }
+
+// ---- inotify: what is reported, and by whom it is named ----
+
+uint32_t dirFlag(VNode* node) {
+    return node->getType() == FileType::Directory ? static_cast<uint32_t>(Inotify::IsDir) : 0;
+}
+
+// Something happened to a file: its own watches hear it, and its directory's
+// with the entry's name.
+void report(VNode* node, FileSystem* dirFS, uint64_t dirInode, const char* name, uint32_t events) {
+    if (!Inotify::wants(events) || !node || !node->getFS()) return;
+    events |= dirFlag(node);
+    if (dirFS && name) Inotify::post(dirFS, dirInode, events, name);
+    Inotify::post(node->getFS(), node->getInode(), events);
+}
+
+void report(FileDescriptor* fd, uint32_t events) {
+    if (Inotify::wants(events)) report(fd->getNode(), fd->dirFS, fd->dirInode, fd->entryName, events);
+}
+
+void report(VNode* node, const PathPlace& place, uint32_t events) {
+    report(node, place.fs, place.inode, place.name, events);
+}
+
+void reportEntry(VNode* directory, const char* name, uint32_t events, uint32_t cookie = 0) {
+    Inotify::post(directory->getFS(), directory->getInode(), events, name, cookie);
+}
+
+// A directory's entry as it was before it is renamed, replaced or removed;
+// only looked up while something is watched.
+struct EntryBefore {
+    FileSystem* fs = nullptr;
+    uint64_t inode = 0;
+    uint32_t links = 0;
+    bool directory = false;
+
+    EntryBefore(VNode* parent, const char* name) {
+        if (!Inotify::wants(~0u) || !parent->ops || !parent->ops->lookup) return;
+        NodeRef node(parent->ops->lookup(parent, name));
+        if (!node.node) return;
+        FileStats stats {};
+        if (node.node->ops && node.node->ops->stat && node.node->ops->stat(node.node, &stats) == 0) links = stats.links;
+        fs = node.node->getFS();
+        inode = node.node->getInode();
+        directory = node.node->getType() == FileType::Directory;
+    }
+    uint32_t flag() const { return directory ? static_cast<uint32_t>(Inotify::IsDir) : 0; }
+    // This name of it went.
+    void unlinked() const {
+        if (!fs) return;
+        if (!directory) Inotify::post(fs, inode, Inotify::Attrib);
+        if (directory || links <= 1) Inotify::gone(fs, inode);
+    }
+};
 
 bool pathIsRoot(const char* path) {
     return path && path[0] == '/' && path[1] == '\0';
@@ -125,7 +181,30 @@ FileDescriptor::FileDescriptor(VNode* node, int flags, const char* fdPath)
     path[i] = '\0';
 }
 
+void FileDescriptor::setPlace(const PathPlace& place) {
+    if (!place.fs) return;
+    uint64_t start = 0;
+    for (uint64_t i = 0; path[i]; ++i) {
+        if (path[i] == '/') start = i + 1;
+    }
+    uint64_t length = 0;
+    while (place.name[length]) length++;
+    if (memcmp(path + start, place.name, length + 1) == 0) {
+        entryName = path + start;
+    } else {
+        auto* copy = static_cast<char*>(kmalloc(length + 1));
+        if (!copy) return;
+        memcpy(copy, place.name, length + 1);
+        entryName = copy;
+    }
+    dirFS = place.fs;
+    dirInode = place.inode;
+}
+
 FileDescriptor::~FileDescriptor() {
+    if (entryName && (entryName < path || entryName >= path + sizeof(path))) {
+        kfree(const_cast<char*>(entryName));
+    }
     if (node) {
         node->refCount--;
         if (node->refCount == 0) {
@@ -461,6 +540,7 @@ int VFS::detach(const char* path) {
         while (mp->path[i] && mp->path[i] == path[i]) i++;
         if (mp->path[i] == '\0' && path[i] == '\0') {
             *link = mp->next;
+            Inotify::unmounted(mp->fs);
             kfree(mp);
             return 0;
         }
@@ -577,7 +657,8 @@ FileSystem* VFS::findMount(const char* path, char* relativePath) {
     return rootFS ? rootFS : &mountRoot();
 }
 
-VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal, int symlinkDepth) {
+VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal, int symlinkDepth,
+                        PathPlace* place) {
     if (symlinkDepth == 0) setLastError(0);
     // A symlink restarts the walk here with its target rather than recursing:
     // each level held ~1.5 KiB of path buffers, so a loop of links overflowed
@@ -585,6 +666,7 @@ VNode* VFS::resolvePath(const char* path, char* lastComponent, bool followFinal,
     // kMaxSymlinkDepth.
     char walk[256];
 restart:
+    if (place) place->fs = nullptr;
     if (!initialized) {
         setLastError(kErrNoEntry);
         return nullptr;
@@ -656,6 +738,11 @@ restart:
             return nullptr;
         }
 
+        if (isLast && place) {
+            place->fs = current->getFS();
+            place->inode = current->getInode();
+            copyPath(place->name, token);
+        }
         VNode* child = current->ops->lookup(current, token);
         releaseNode(current);   // each component is the previous lookup's node
         current = nullptr;
@@ -751,7 +838,9 @@ restart:
 int VFS::open(const char* path, int flags, FileDescriptor** fd, uint32_t mode) {
     if (!initialized || !fd) return -1;
     
-    VNode* node = resolvePath(path, nullptr, (flags & kOpenNoFollow) == 0);
+    PathPlace place;
+    bool created = false;
+    VNode* node = resolvePath(path, nullptr, (flags & kOpenNoFollow) == 0, 0, &place);
     if (!node) {
         if ((flags & kOpenCreate) == 0) return -1;
 
@@ -772,9 +861,15 @@ int VFS::open(const char* path, int flags, FileDescriptor** fd, uint32_t mode) {
             // (15 parallel gcc's whose mkstemps picked the same name). Report
             // EEXIST then, so mkstemps tries another name, or open that file
             // when O_EXCL is not set, as POSIX's O_CREAT does.
-            node = resolvePath(path, nullptr, (flags & kOpenNoFollow) == 0);
+            node = resolvePath(path, nullptr, (flags & kOpenNoFollow) == 0, 0, &place);
             if (!node) return -1;
             if ((flags & kOpenExclusive) != 0) { releaseNode(node); return -kErrExists; }
+        } else {
+            created = true;
+            place.fs = parentNode->getFS();
+            place.inode = parentNode->getInode();
+            copyPath(place.name, name);
+            reportEntry(parentNode, name, Inotify::Create);
         }
     } else if ((flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive)) {
         releaseNode(node);
@@ -800,6 +895,11 @@ int VFS::open(const char* path, int flags, FileDescriptor** fd, uint32_t mode) {
     }
 
     *fd = new FileDescriptor(node, flags, path);   // released at the last close
+    if (*fd) {
+        (*fd)->setPlace(place);
+        if ((flags & kOpenTruncate) && !created && node->getType() == FileType::Regular) report(*fd, Inotify::Modify);
+        report(*fd, Inotify::Open);
+    }
     return 0;
 }
 
@@ -823,6 +923,7 @@ int VFS::close(FileDescriptor* fd) {
     }
     
     FileLocks::descriptorFreed(fd);
+    report(fd, (fd->getFlags() & kOpenAccessModeMask) ? Inotify::CloseWrite : Inotify::CloseNoWrite);
     VNode* node = fd->getNode();
     // Read the owner first: a pipe or pty node's close deletes the node.
     FileSystem* owner = node ? node->getFS() : nullptr;
@@ -885,8 +986,8 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size, int64_t at) {
                                              offset + static_cast<uint64_t>(result));
         if (more > 0) result += more;
     }
-    // (A pipe with nothing to read right now is no failure.)
-    if (result < 0 && node->getType() != FileType::Pipe) {
+    // (A pipe, eventfd or inotify with nothing to read right now is no failure.)
+    if (result < 0 && node->getType() != FileType::Pipe && node->getFS()) {
         Console::get().drawText("[VFS] read op failed fs=");
         Console::get().drawText(node->getFS() ? node->getFS()->getName() : "<null>");
         Console::get().drawText(" type=");
@@ -902,6 +1003,7 @@ int64_t VFS::read(FileDescriptor* fd, void* buffer, uint64_t size, int64_t at) {
     if (result > 0 && at < 0) {
         fd->setOffset(fd->getOffset() + result);
     }
+    if (result > 0) report(fd, Inotify::Access);
     
     return result;
 }
@@ -934,6 +1036,7 @@ int64_t VFS::write(FileDescriptor* fd, const void* buffer, uint64_t size, int64_
     if (result > 0 && at < 0) {
         fd->setOffset(fd->getOffset() + result);
     }
+    if (result > 0) report(fd, Inotify::Modify);
     
     return result;
 }
@@ -988,19 +1091,24 @@ int VFS::truncate(FileDescriptor* fd, uint64_t size) {
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->truncate) return -1;
 
-    return node->ops->truncate(node, size);
+    const int rc = node->ops->truncate(node, size);
+    if (rc == 0) report(fd, Inotify::Modify);
+    return rc;
 }
 
 int VFS::truncate(const char* path, uint64_t size) {
     if (!initialized) return -1;
 
-    VNode* node = resolvePath(path, nullptr);
+    PathPlace place;
+    VNode* node = resolvePath(path, nullptr, true, 0, &place);
     NodeRef nodeRef(node);
     if (!node || node->getType() != FileType::Regular) return -1;
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->truncate) return -1;
 
-    return node->ops->truncate(node, size);
+    const int rc = node->ops->truncate(node, size);
+    if (rc == 0) report(node, place, Inotify::Modify);
+    return rc;
 }
 
 int VFS::chmod(FileDescriptor* fd, uint32_t mode) {
@@ -1010,18 +1118,23 @@ int VFS::chmod(FileDescriptor* fd, uint32_t mode) {
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chmod) return -1;
 
-    return node->ops->chmod(node, mode);
+    const int rc = node->ops->chmod(node, mode);
+    if (rc == 0) report(fd, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::chmod(const char* path, uint32_t mode) {
     if (!initialized) return -1;
 
-    VNode* node = resolvePath(path, nullptr);
+    PathPlace place;
+    VNode* node = resolvePath(path, nullptr, true, 0, &place);
     NodeRef nodeRef(node);
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chmod) return -1;
 
-    return node->ops->chmod(node, mode);
+    const int rc = node->ops->chmod(node, mode);
+    if (rc == 0) report(node, place, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::utime(FileDescriptor* fd, uint64_t atime, uint64_t mtime) {
@@ -1031,18 +1144,23 @@ int VFS::utime(FileDescriptor* fd, uint64_t atime, uint64_t mtime) {
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->utime) return -1;
 
-    return node->ops->utime(node, atime, mtime);
+    const int rc = node->ops->utime(node, atime, mtime);
+    if (rc == 0) report(fd, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::utime(const char* path, uint64_t atime, uint64_t mtime, bool follow) {
     if (!initialized) return -1;
 
-    VNode* node = resolvePath(path, nullptr, follow);
+    PathPlace place;
+    VNode* node = resolvePath(path, nullptr, follow, 0, &place);
     NodeRef nodeRef(node);
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->utime) return -1;
 
-    return node->ops->utime(node, atime, mtime);
+    const int rc = node->ops->utime(node, atime, mtime);
+    if (rc == 0) report(node, place, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::stat(const char* path, FileStats* stats) {
@@ -1075,12 +1193,15 @@ int VFS::statfs(FileDescriptor* fd, FsStats* stats) {
 
 int VFS::chown(const char* path, uint32_t uid, uint32_t gid, bool followSymlink) {
     if (!initialized || !path) { setLastError(kErrNoEntry); return -1; }
-    VNode* node = resolvePath(path, nullptr, followSymlink);
+    PathPlace place;
+    VNode* node = resolvePath(path, nullptr, followSymlink, 0, &place);
     NodeRef nodeRef(node);
     if (!node) { setLastError(kErrNoEntry); return -1; }
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node->ops || !node->ops->chown) { setLastError(kErrNoSys); return -1; }
-    return node->ops->chown(node, uid, gid);
+    const int rc = node->ops->chown(node, uid, gid);
+    if (rc == 0) report(node, place, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::chown(FileDescriptor* fd, uint32_t uid, uint32_t gid) {
@@ -1088,7 +1209,9 @@ int VFS::chown(FileDescriptor* fd, uint32_t uid, uint32_t gid) {
     VNode* node = fd->getNode();
     if (onReadOnlyFs(node)) { setLastError(kErrReadOnly); return -kErrReadOnly; }
     if (!node || !node->ops || !node->ops->chown) { setLastError(kErrNoSys); return -1; }
-    return node->ops->chown(node, uid, gid);
+    const int rc = node->ops->chown(node, uid, gid);
+    if (rc == 0) report(fd, Inotify::Attrib);
+    return rc;
 }
 
 int VFS::mknod(const char* path, uint32_t mode, uint64_t dev) {
@@ -1112,6 +1235,7 @@ int VFS::mknod(const char* path, uint32_t mode, uint64_t dev) {
         releaseNode(result);
     }
     if (rc != 0) setLastError(kErrNoEntry);
+    else reportEntry(parentNode, name, Inotify::Create);
     return rc;
 }
 
@@ -1188,6 +1312,7 @@ int VFS::create(const char* path, uint32_t mode) {
     VNode* newNode = nullptr;
     const int rc = parentNode->ops->create(parentNode, name, mode, &newNode);
     releaseNode(newNode);
+    if (rc == 0) reportEntry(parentNode, name, Inotify::Create);
     return rc;
 }
 
@@ -1208,6 +1333,7 @@ int VFS::mkdir(const char* path, uint32_t mode) {
     VNode* newNode = nullptr;
     const int rc = parentNode->ops->mkdir(parentNode, name, mode, &newNode);
     releaseNode(newNode);
+    if (rc == 0) reportEntry(parentNode, name, Inotify::Create | Inotify::IsDir);
     return rc;
 }
 
@@ -1225,7 +1351,13 @@ int VFS::unlink(const char* path) {
 
     if (!parentNode->ops || !parentNode->ops->unlink) return -1;
     
-    return parentNode->ops->unlink(parentNode, name);
+    const EntryBefore entry(parentNode, name);
+    const int rc = parentNode->ops->unlink(parentNode, name);
+    if (rc == 0) {
+        reportEntry(parentNode, name, Inotify::Delete | entry.flag());
+        entry.unlinked();
+    }
+    return rc;
 }
 
 int VFS::rmdir(const char* path) {
@@ -1242,7 +1374,13 @@ int VFS::rmdir(const char* path) {
 
     if (!parentNode->ops || !parentNode->ops->rmdir) return -1;
     
-    return parentNode->ops->rmdir(parentNode, name);
+    const EntryBefore entry(parentNode, name);
+    const int rc = parentNode->ops->rmdir(parentNode, name);
+    if (rc == 0) {
+        reportEntry(parentNode, name, Inotify::Delete | entry.flag());
+        entry.unlinked();
+    }
+    return rc;
 }
 
 int VFS::rename(const char* oldPath, const char* newPath) {
@@ -1268,8 +1406,18 @@ int VFS::rename(const char* oldPath, const char* newPath) {
     if (oldParentNode->getFS() != newParentNode->getFS()) { setLastError(kErrCrossDevice); return -1; }
     if (!oldParentNode->ops || !oldParentNode->ops->rename) { setLastError(kErrNoSys); return -1; }
 
+    const EntryBefore moved(oldParentNode, oldName);
+    const EntryBefore replaced(newParentNode, newName);
     int rc = oldParentNode->ops->rename(oldParentNode, oldName, newParentNode, newName);
     if (rc != 0) setLastError(kErrNoEntry);
+    // Two names of one file: nothing moved.
+    if (rc == 0 && moved.fs && !(replaced.fs && replaced.inode == moved.inode)) {
+        const uint32_t cookie = Inotify::nextCookie();
+        reportEntry(oldParentNode, oldName, Inotify::MovedFrom | moved.flag(), cookie);
+        reportEntry(newParentNode, newName, Inotify::MovedTo | moved.flag(), cookie);
+        replaced.unlinked();
+        Inotify::post(moved.fs, moved.inode, Inotify::MoveSelf | moved.flag());
+    }
     return rc;
 }
 
@@ -1298,7 +1446,13 @@ int VFS::link(const char* oldPath, const char* newPath) {
     }
     if (!oldParentNode->ops || !oldParentNode->ops->link) return -1;
 
-    return oldParentNode->ops->link(oldParentNode, oldName, newParentNode, newName);
+    const int rc = oldParentNode->ops->link(oldParentNode, oldName, newParentNode, newName);
+    if (rc == 0) {
+        const EntryBefore linked(newParentNode, newName);
+        if (linked.fs) Inotify::post(linked.fs, linked.inode, Inotify::Attrib);
+        reportEntry(newParentNode, newName, Inotify::Create);
+    }
+    return rc;
 }
 
 int VFS::symlink(const char* target, const char* linkPath) {
@@ -1317,5 +1471,6 @@ int VFS::symlink(const char* target, const char* linkPath) {
     VNode* newNode = nullptr;
     const int rc = parentNode->ops->symlink(parentNode, name, target, &newNode);
     releaseNode(newNode);
+    if (rc == 0) reportEntry(parentNode, name, Inotify::Create);
     return rc;
 }
