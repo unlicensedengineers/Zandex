@@ -99,6 +99,9 @@ public:
 
     void commit(uint32_t x, uint32_t y, uint32_t widthValue, uint32_t heightValue);
     bool consumeCommit();
+    // For a new compositor (process `pid`): what an earlier one had mapped is
+    // gone with it, and what a window shows is due again, whole.
+    void redeliverTo(uint32_t pid);
     uint32_t getDirtyX() const { return dirtyX; }
     uint32_t getDirtyY() const { return dirtyY; }
     uint32_t getDirtyWidth() const { return dirtyWidth; }
@@ -286,6 +289,7 @@ public:
 
     void wakeQueueWaiters();
     void cleanupProcess(Process* process);
+    void redeliverSurfaces(Process* compositor);
 
     void forgetSharedObject(SharedMemoryObject* object);
     void forgetSurface(SurfaceObject* object);

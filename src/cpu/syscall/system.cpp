@@ -3,6 +3,7 @@
 #include <cpu/syscall/syscall.hpp>
 #include <cpu/cereal/cereal.hpp>
 #include <cpu/process/scheduler.hpp>
+#include <ipc/ipc.hpp>
 #include <cpu/user/session.hpp>
 #include <cpu/user/user.hpp>
 #include <interrupts/timer.hpp>
@@ -402,6 +403,7 @@ uint64_t Syscall::sys_fb_map() {
     // over what is there, the full bar).
     BootSplash::progress(1000);
     BootSplash::finish();
+    IPCManager::get().redeliverSurfaces(Scheduler::get().getCurrentProcess());
 
     return userBase;
 }

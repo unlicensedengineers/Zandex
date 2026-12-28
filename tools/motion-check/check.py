@@ -50,6 +50,8 @@ def difference(a, b, box):
 
 
 class Check:
+    LOGIN = ("-fw_cfg", "name=opt/instantos/autologin,string=root")   # who is signed in
+
     def __init__(self, args):
         self.args = args
         self.serial_path = os.path.join(args.out, "motion.serial.log")
@@ -155,7 +157,7 @@ class Check:
                "-audiodev", "none,id=snd0", "-device", "ich9-intel-hda", "-device", "hda-output,audiodev=snd0",
                "-m", "2G", "-smp", "2", "-display", "none", "-monitor", "none",
                "-qmp", "%s,server=on,wait=off" % qmp_addr,
-               "-fw_cfg", "name=opt/instantos/autologin,string=root",
+               *self.LOGIN,
                "-serial", "file:%s" % self.serial_path, "-no-reboot"]
         cmd += ["-accel", "whpx,kernel-irqchip=off"] if a.whpx else ["-accel", "kvm", "-cpu", "max,+tsc"]
         qemu = subprocess.Popen(cmd)

@@ -298,6 +298,16 @@ void SurfaceObject::commit(uint32_t x, uint32_t y, uint32_t widthValue, uint32_t
     committed = true;
 }
 
+void SurfaceObject::redeliverTo(uint32_t pid) {
+    if (mappedPid != pid) {
+        mappedPid = 0;
+        mappedAddress = 0;
+    }
+    if (isAttached()) {
+        commit(0, 0, width, height);
+    }
+}
+
 bool SurfaceObject::consumeCommit() {
     if (!committed) {
         return false;
@@ -1387,6 +1397,17 @@ void IPCManager::cleanupProcess(Process* process) {
     for (size_t i = 0; i < MaxPendingRequests; i++) {
         if (requests[i].used && requests[i].ownerPID == process->getPID()) {
             requests[i].used = false;
+        }
+    }
+}
+
+// login starts the compositor again after a crash: windows outlive it, but it
+// learns their pixels from commits, which a program that is not drawing would
+// not make again. Nothing to do at the first start (no surfaces yet).
+void IPCManager::redeliverSurfaces(Process* compositor) {
+    for (size_t i = 0; compositor && i < MaxSurfaces; i++) {
+        if (surfaces[i]) {
+            surfaces[i]->redeliverTo(compositor->getPID());
         }
     }
 }
