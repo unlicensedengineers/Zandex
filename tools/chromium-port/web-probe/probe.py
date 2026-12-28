@@ -157,16 +157,19 @@ def trace(events, begun):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso"); ap.add_argument("--disk"); ap.add_argument("--out", required=True)
-    ap.add_argument("--host-browser", help="this Windows browser in a fresh profile instead of the VM: the control")
+    ap.add_argument("--host-browser", help="this browser of the computer running this (Windows, or Linux under xvfb-run) in a fresh profile instead of the VM: the control")
     ap.add_argument("--port", type=int, default=45700); ap.add_argument("--video", default="aqz-KE-bpKQ")
     ap.add_argument("--seconds", type=int, default=65)
+    ap.add_argument("--facts", action="store_true", help="only facts.js, all a page can tell, into OUT/facts.json")
+    ap.add_argument("--memory", default="4G", help="the VM's")
     ap.add_argument("variants", nargs="*", default=["skew=0"])
     a = ap.parse_args()
     q = r"C:\Program Files\qemu"
     os.makedirs(a.out, exist_ok=True)
     out = os.path.abspath(a.out)
     vars_fd, serial = os.path.join(out, "vars.fd"), os.path.join(out, "serial.log")
-    open(vars_fd, "wb").write(open(q + r"\share\edk2-i386-vars.fd", "rb").read())
+    if not a.host_browser:
+        open(vars_fd, "wb").write(open(q + r"\share\edk2-i386-vars.fd", "rb").read())
     open(serial, "wb").close()
     if a.host_browser:
         vm = subprocess.Popen([a.host_browser, "--remote-debugging-port=%d" % a.port, "--remote-allow-origins=*",
@@ -182,7 +185,7 @@ def main():
         "-audiodev", "none,id=snd0", "-device", "ich9-intel-hda", "-device", "hda-output,audiodev=snd0",
         "-netdev", "user,id=n,hostfwd=tcp:127.0.0.1:%d-:9223" % a.port, "-device", "virtio-net-pci,disable-legacy=on,netdev=n",
         "-fw_cfg", "name=opt/instantos/autologin,string=root", "-qmp", "tcp:127.0.0.1:%d,server=on,wait=off" % (a.port + 1),
-        "-m", "4G", "-smp", "4", "-display", "none", "-monitor", "none", "-serial", "file:" + serial, "-no-reboot",
+        "-m", a.memory, "-smp", "4", "-display", "none", "-monitor", "none", "-serial", "file:" + serial, "-no-reboot",
         "-accel", "whpx,kernel-irqchip=off"])
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", a.port + 2), Guest)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -200,6 +203,13 @@ def main():
         if page is None:
             say("chrome did not answer"); return 1
         say("chrome answers")
+        if a.facts:
+            page.call("Page.navigate", url="https://example.com/"); time.sleep(6)
+            here = os.path.dirname(os.path.abspath(__file__))
+            facts = page.eval(open(os.path.join(here, "facts.js"), encoding="utf-8").read())
+            json.dump(facts, open(os.path.join(out, "facts.json"), "w", encoding="utf-8"), indent=1)
+            say("%d facts in %s" % (len(facts), os.path.join(out, "facts.json")))
+            return 0
         page.call("Page.navigate", url="https://www.youtube.com/robots.txt"); time.sleep(8)
         host0 = time.time(); facts = page.eval(FACTS)
         say(json.dumps(facts, indent=1))
