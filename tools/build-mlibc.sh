@@ -90,6 +90,8 @@ fi
 # 64-bit times and footers, POSIX rules; tools/run-tz-fixtures.sh); mktime uses
 # the zone and normalizes its tm, and tm_yday was a day late after February,
 # which made gnulib's mktime (date -s) a day off.
+# instantos-pow.patch: pow is musl 1.2.5's (0.54 ULP); the old one missed the
+# last digit in nearly 10 % of random calls, which web pages see (JavaScript's Math.pow).
 for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instantos-threads.patch" \
              "$ROOT/tools/mlibc/instantos-mm.patch" "$ROOT/tools/mlibc/instantos-posix.patch" \
              "$ROOT/tools/mlibc/instantos-net.patch" "$ROOT/tools/mlibc/instantos-string.patch" \
@@ -101,7 +103,7 @@ for FIXES in "$ROOT/tools/mlibc/instantos-fixes.patch" "$ROOT/tools/mlibc/instan
              "$ROOT/tools/mlibc/instantos-spawn.patch" "$ROOT/tools/mlibc/instantos-origin.patch" \
              "$ROOT/tools/mlibc/instantos-alloc.patch" "$ROOT/tools/mlibc/instantos-strtod.patch" \
              "$ROOT/tools/mlibc/instantos-public-malloc.patch" "$ROOT/tools/mlibc/instantos-home-lib.patch" \
-             "$ROOT/tools/mlibc/instantos-time.patch"; do
+             "$ROOT/tools/mlibc/instantos-time.patch" "$ROOT/tools/mlibc/instantos-pow.patch"; do
   if git -C "$MLIBC_SOURCE_DIR" apply --check "$FIXES" 2>/dev/null; then
     git -C "$MLIBC_SOURCE_DIR" apply "$FIXES"
   elif ! git -C "$MLIBC_SOURCE_DIR" apply --check --reverse "$FIXES" 2>/dev/null; then
