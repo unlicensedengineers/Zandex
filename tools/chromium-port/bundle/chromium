@@ -33,7 +33,10 @@ case "$mode" in
 esac
 extra=
 [ -f "$config/chromium-flags.conf" ] && extra=$(sed 's/#.*//' "$config/chromium-flags.conf")
+# Chromium lists mice through udev, which Zandex has not, so pages were told
+# there is no pointer (CSS "pointer: none", "hover: none"): it is a mouse.
+pointer="--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2"
 # $gpu and $extra split into words on purpose.
-exec "$d/chrome" --ozone-platform=instantos $gpu \
+exec "$d/chrome" --ozone-platform=instantos $gpu "$pointer" \
   --no-sandbox --no-zygote --no-first-run --no-default-browser-check \
   --password-store=basic $extra "$@"
